@@ -100,11 +100,13 @@ pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
         .iter()
         .map(|m| i64::from(m.y) + i64::from(m.height))
         .max()?;
+    let x1 = i32::try_from(x1).ok()?;
+    let y1 = i32::try_from(y1).ok()?;
     Some((
         i32::try_from(x0).ok()?,
         i32::try_from(y0).ok()?,
-        i32::try_from(x1 - x0).ok()?,
-        i32::try_from(y1 - y0).ok()?,
+        i32::try_from(i64::from(x1) - x0).ok()?,
+        i32::try_from(i64::from(y1) - y0).ok()?,
     ))
 }
 
