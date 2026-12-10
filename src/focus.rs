@@ -32,7 +32,10 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut cls);
         let class = from_wide(&cls[..n.max(0) as usize]);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
             return None;
         }
         // normal (maximized) windows have a title bar; games don't

@@ -6,7 +6,9 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Output};
 use std::{thread, time::Duration};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -51,7 +53,9 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
-            params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            params
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             SW_SHOWNORMAL,
         )
@@ -67,7 +71,11 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
 pub fn shell_open(target: &str) -> Result<()> {
     let t = target.trim().trim_matches('"');
     let path = std::path::Path::new(t);
-    let dir = if path.is_file() { path.parent().and_then(|p| p.to_str()) } else { None };
+    let dir = if path.is_file() {
+        path.parent().and_then(|p| p.to_str())
+    } else {
+        None
+    };
     shell_execute("open", t, None, dir)
 }
 
@@ -75,7 +83,8 @@ pub fn shell_open(target: &str) -> Result<()> {
 pub fn restart_as_admin() -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or_else(|| anyhow!("bad exe path"))?;
-    shell_execute("runas", exe, Some("--elevated"), None).map_err(|e| anyhow!("{e} (UAC cancelled?)"))
+    shell_execute("runas", exe, Some("--elevated"), None)
+        .map_err(|e| anyhow!("{e} (UAC cancelled?)"))
 }
 
 /// Returns true if we are the only instance. With `wait`, retry for a few seconds
@@ -125,7 +134,11 @@ unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 fn find_window(own_process_only: bool) -> Option<HWND> {
     let mut f = Find {
-        pid: if own_process_only { Some(std::process::id()) } else { None },
+        pid: if own_process_only {
+            Some(std::process::id())
+        } else {
+            None
+        },
         title: WINDOW_TITLE.encode_utf16().collect(),
         found: None,
     };
@@ -155,11 +168,16 @@ pub fn hide_main_window() {
 }
 
 fn run_quiet(cmd: &str, args: &[&str]) -> Result<Output> {
-    Ok(Command::new(cmd).args(args).creation_flags(0x0800_0000).output()?)
+    Ok(Command::new(cmd)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()?)
 }
 
 fn ok(cmd: &str, args: &[&str]) -> bool {
-    run_quiet(cmd, args).map(|o| o.status.success()).unwrap_or(false)
+    run_quiet(cmd, args)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 pub fn startup_enabled() -> bool {
@@ -173,16 +191,33 @@ pub fn set_startup(enable: bool) -> Result<String> {
     let cmdline = format!("\"{exe}\" --tray");
     if enable {
         if is_elevated() {
-            let o = run_quiet("schtasks", &["/Create", "/TN", TASK, "/TR", &cmdline, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])?;
+            let o = run_quiet(
+                "schtasks",
+                &[
+                    "/Create", "/TN", TASK, "/TR", &cmdline, "/SC", "ONLOGON", "/RL", "HIGHEST",
+                    "/F",
+                ],
+            )?;
             if !o.status.success() {
-                bail!("schtasks failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+                bail!(
+                    "schtasks failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
             }
             let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
             Ok("will start with Windows as administrator (no UAC prompt)".into())
         } else {
-            let o = run_quiet("reg", &["add", RUN_KEY, "/v", TASK, "/t", "REG_SZ", "/d", &cmdline, "/f"])?;
+            let o = run_quiet(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", TASK, "/t", "REG_SZ", "/d", &cmdline, "/f",
+                ],
+            )?;
             if !o.status.success() {
-                bail!("reg add failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+                bail!(
+                    "reg add failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
             }
             Ok("will start with Windows (normal user; restart as admin and re-tick for admin start)".into())
         }
@@ -191,7 +226,9 @@ pub fn set_startup(enable: bool) -> Result<String> {
         let task_gone = !had_task || ok("schtasks", &["/Delete", "/TN", TASK, "/F"]);
         let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
         if !task_gone {
-            bail!("could not remove the scheduled task - restart as administrator and untick again");
+            bail!(
+                "could not remove the scheduled task - restart as administrator and untick again"
+            );
         }
         Ok("start with Windows disabled".into())
     }

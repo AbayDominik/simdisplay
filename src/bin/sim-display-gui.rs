@@ -28,11 +28,136 @@ fn monitor_label(monitors: &[MonitorState], path: &Option<String>, none_label: &
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Layouts,
+    Games,
+    Automation,
+    Settings,
+    Activity,
+}
+
+fn monitor_map(ui: &mut egui::Ui, monitors: &[MonitorState], height: f32, id_salt: &str) {
+    let width = ui.available_width().max(160.0);
+    let (canvas, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(canvas);
+    painter.rect_filled(canvas, 8.0, egui::Color32::from_rgb(23, 28, 35));
+
+    let connected: Vec<_> = monitors
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .collect();
+    if connected.is_empty() {
+        painter.text(
+            canvas.center(),
+            egui::Align2::CENTER_CENTER,
+            "No monitor layout available",
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_rgb(155, 165, 178),
+        );
+        return;
+    }
+
+    let min_x = connected.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
+    let min_y = connected.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
+    let max_x = connected
+        .iter()
+        .map(|m| i64::from(m.x) + i64::from(m.width))
+        .max()
+        .unwrap_or(min_x + 1);
+    let max_y = connected
+        .iter()
+        .map(|m| i64::from(m.y) + i64::from(m.height))
+        .max()
+        .unwrap_or(min_y + 1);
+    let span_w = (max_x - min_x).max(1) as f32;
+    let span_h = (max_y - min_y).max(1) as f32;
+    let inner = canvas.shrink(16.0);
+    let scale = (inner.width() / span_w).min(inner.height() / span_h);
+    let map_size = egui::vec2(span_w * scale, span_h * scale);
+    let origin = inner.center() - map_size * 0.5;
+    let colors = [
+        egui::Color32::from_rgb(56, 117, 184),
+        egui::Color32::from_rgb(46, 151, 139),
+        egui::Color32::from_rgb(145, 105, 190),
+        egui::Color32::from_rgb(190, 125, 65),
+    ];
+
+    for (index, monitor) in connected.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            origin
+                + egui::vec2(
+                    (i64::from(monitor.x) - min_x) as f32 * scale,
+                    (i64::from(monitor.y) - min_y) as f32 * scale,
+                ),
+            egui::vec2(monitor.width as f32 * scale, monitor.height as f32 * scale),
+        );
+        let primary = monitor.x == 0 && monitor.y == 0;
+        let fill = colors[index % colors.len()];
+        painter.rect_filled(rect, 5.0, fill.gamma_multiply(0.58));
+        painter.rect_stroke(
+            rect,
+            5.0,
+            egui::Stroke::new(
+                if primary { 2.0_f32 } else { 1.0_f32 },
+                if primary {
+                    egui::Color32::from_rgb(245, 190, 90)
+                } else {
+                    fill
+                },
+            ),
+        );
+        if rect.width() >= 72.0 && rect.height() >= 42.0 {
+            painter.text(
+                rect.center() - egui::vec2(0.0, 7.0),
+                egui::Align2::CENTER_CENTER,
+                format!("Display {}", index + 1),
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            );
+            painter.text(
+                rect.center() + egui::vec2(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{} x {}", monitor.width, monitor.height),
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_rgb(215, 224, 233),
+            );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", index + 1),
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            );
+        }
+        let hit = ui.interact(
+            rect,
+            ui.make_persistent_id(("monitor-map", id_salt, index)),
+            egui::Sense::hover(),
+        );
+        hit.on_hover_text(format!(
+            "{}\n{} x {} @ {} Hz\nPosition: {}, {}\nScale: {}%{}",
+            monitor.name,
+            monitor.width,
+            monitor.height,
+            monitor.refresh,
+            monitor.x,
+            monitor.y,
+            monitor.scale,
+            if primary { "\nPrimary display" } else { "" }
+        ));
+    }
+}
+
 struct App {
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
     hide_pending: Option<Instant>,
+    page: Page,
     monitors: Vec<MonitorState>,
+    last_monitor_refresh: Instant,
     startup_on: bool,
     exclude_text: String,
     exclude_loaded: bool,
@@ -57,11 +182,24 @@ struct App {
 
 impl App {
     fn new(shared: SharedRef, tray_ok: Arc<AtomicBool>, start_hidden: bool) -> Self {
+        let monitors = match display::capture() {
+            Ok(monitors) => monitors,
+            Err(e) => {
+                engine::log(&shared, format!("could not read connected monitors: {e:#}"));
+                Vec::new()
+            }
+        };
         App {
             shared,
             tray_ok,
-            hide_pending: if start_hidden { Some(Instant::now()) } else { None },
-            monitors: display::capture().unwrap_or_default(),
+            hide_pending: if start_hidden {
+                Some(Instant::now())
+            } else {
+                None
+            },
+            page: Page::Overview,
+            monitors,
+            last_monitor_refresh: Instant::now(),
             startup_on: sys::startup_enabled(),
             exclude_text: String::new(),
             exclude_loaded: false,
@@ -93,11 +231,28 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(500));
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        ctx.request_repaint_after(if focused {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(3)
+        });
+        if focused
+            && matches!(self.page, Page::Overview | Page::Layouts)
+            && self.last_monitor_refresh.elapsed() >= Duration::from_secs(2)
+        {
+            self.refresh_monitors();
+            self.last_monitor_refresh = Instant::now();
+        }
         let sh = self.shared.clone();
         let (cfg, status, logs, elevated) = {
             let g = engine::lock(&sh);
-            (g.cfg.clone(), g.status.clone(), g.log.iter().cloned().collect::<Vec<String>>(), g.elevated)
+            (
+                g.cfg.clone(),
+                g.status.clone(),
+                g.log.iter().cloned().collect::<Vec<String>>(),
+                g.elevated,
+            )
         };
         let tray_ok = self.tray_ok.load(Ordering::Relaxed);
         if !self.exclude_loaded {
@@ -120,39 +275,146 @@ impl eframe::App for App {
             }
         }
 
+        egui::SidePanel::left("sim-display-navigation")
+            .resizable(false)
+            .exact_width(188.0)
+            .show(ctx, |ui| {
+                ui.add_space(12.0);
+                ui.heading("SIM DISPLAY");
+                ui.small("MONITOR CONTROL");
+                ui.add_space(18.0);
+                ui.small("WORKSPACE");
+                for (page, label) in [
+                    (Page::Overview, "Overview"),
+                    (Page::Layouts, "Display layouts"),
+                    (Page::Games, "Game rules"),
+                ] {
+                    if ui.selectable_label(self.page == page, label).clicked() {
+                        self.page = page;
+                    }
+                }
+                ui.add_space(12.0);
+                ui.small("PREFERENCES");
+                for (page, label) in [
+                    (Page::Automation, "Fullscreen automation"),
+                    (Page::Settings, "Settings"),
+                    (Page::Activity, "Activity log"),
+                ] {
+                    if ui.selectable_label(self.page == page, label).clicked() {
+                        self.page = page;
+                    }
+                }
+                ui.add_space(24.0);
+                ui.separator();
+                ui.label(format!(
+                    "{} monitors  /  {} profiles",
+                    self.monitors.len(),
+                    cfg.profiles.len()
+                ));
+            });
+
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                // ------------------------------------------------ header
-                ui.horizontal(|ui| {
-                    ui.heading("Sim Display");
-                    ui.label(format!("status: {status}"));
+            let (title, subtitle) = match self.page {
+                Page::Overview => ("Overview", "Your display setup at a glance"),
+                Page::Layouts => ("Display layouts", "Preview and switch saved monitor arrangements"),
+                Page::Games => ("Game rules", "Choose what happens when each game starts"),
+                Page::Automation => ("Fullscreen automation", "Control automatic monitor isolation"),
+                Page::Settings => ("Settings", "Tune startup and detection behavior"),
+                Page::Activity => ("Activity log", "Recent actions and recovery messages"),
+            };
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading(title);
+                    ui.label(subtitle);
                 });
-                ui.horizontal(|ui| {
-                    if elevated {
-                        ui.colored_label(egui::Color32::from_rgb(78, 201, 176), "running as administrator");
-                    } else {
-                        ui.label("not running as administrator");
-                        if ui.button("Restart as administrator").clicked() {
-                            match sys::restart_as_admin() {
-                                Ok(()) => std::process::exit(0),
-                                Err(e) => engine::log(&sh, format!("{e:#}")),
-                            }
-                        }
-                    }
-                    if ui.button("Enable all monitors / restore layout").clicked() {
-                        engine::send(&sh, Cmd::Revert);
-                    }
-                    if ui.button("Quit app").clicked() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Quit").clicked() {
                         std::process::exit(0);
                     }
+                    if ui.button("Restore displays").clicked() {
+                        engine::send(&sh, Cmd::Revert);
+                    }
+                    let status_color = if status == "idle" {
+                        egui::Color32::from_rgb(116, 190, 145)
+                    } else {
+                        egui::Color32::from_rgb(245, 190, 90)
+                    };
+                    ui.colored_label(status_color, format!("● {status}"));
                 });
-                if tray_ok {
-                    ui.label("Closing this window hides it to the tray icon. Quit app exits completely.");
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if self.page == Page::Overview {
+                    let style = ui.style().clone();
+                    ui.columns(4, |columns| {
+                        let metrics = [
+                            ("CONNECTED DISPLAYS", self.monitors.len().to_string()),
+                            ("SAVED LAYOUTS", cfg.profiles.len().to_string()),
+                            ("GAME RULES", cfg.rules.len().to_string()),
+                            (
+                                "GAME WATCHER",
+                                if cfg.watcher_enabled { "On" } else { "Off" }.to_string(),
+                            ),
+                        ];
+                        for (column, (label, value)) in columns.iter_mut().zip(metrics) {
+                            egui::Frame::group(&style).show(column, |ui| {
+                                ui.small(label);
+                                ui.heading(value);
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("Current monitor arrangement");
+                            if ui.button("Refresh").clicked() {
+                                self.refresh_monitors();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        monitor_map(ui, &self.monitors, 220.0, "overview-live");
+                        ui.small("Gold outline marks the primary display. Hover over a screen for details.");
+                        ui.horizontal_wrapped(|ui| {
+                            for monitor in &self.monitors {
+                                ui.label(format!(
+                                    "{}  {} x {} @ {} Hz",
+                                    monitor.name, monitor.width, monitor.height, monitor.refresh
+                                ));
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Manage layouts").clicked() {
+                            self.page = Page::Layouts;
+                        }
+                        if ui.button("Configure game rules").clicked() {
+                            self.page = Page::Games;
+                        }
+                        if !elevated {
+                            ui.label("Some games may need administrator access.");
+                        }
+                    });
+                    if !elevated {
+                        ui.horizontal(|ui| {
+                            ui.label("Not running as administrator.");
+                            if ui.button("Restart as administrator").clicked() {
+                                match sys::restart_as_admin() {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(e) => engine::log(&sh, format!("{e:#}")),
+                                }
+                            }
+                        });
+                    }
+                    if tray_ok {
+                        ui.small("Closing this window hides it in the system tray.");
+                    }
                 }
-                ui.separator();
 
                 // ------------------------------------------------ settings
-                egui::CollapsingHeader::new("Settings").default_open(true).show(ui, |ui| {
+                if self.page == Page::Settings {
+                    egui::CollapsingHeader::new("General").default_open(true).show(ui, |ui| {
                     let mut watch = cfg.watcher_enabled;
                     if ui.checkbox(&mut watch, "Watch for games").changed() {
                         modify(&sh, |c| c.watcher_enabled = watch);
@@ -186,10 +448,17 @@ impl eframe::App for App {
                             modify(&sh, |c| c.launch_timeout_s = l);
                         }
                     });
-                });
+                    ui.add_space(8.0);
+                    ui.small(format!(
+                        "Low overhead: process scans every {} ms; focus checks twice per second. UI redraw slows when unfocused.",
+                        cfg.poll_ms.max(250)
+                    ));
+                    });
+                }
 
                 // ------------------------------------------------ auto fullscreen
-                egui::CollapsingHeader::new("Automatic: fullscreen game -> other monitors off").default_open(true).show(
+                if self.page == Page::Automation {
+                    egui::CollapsingHeader::new("Automatic: fullscreen game -> other monitors off").default_open(true).show(
                     ui,
                     |ui| {
                         let fs = cfg.fullscreen.clone();
@@ -228,9 +497,22 @@ impl eframe::App for App {
                             modify(&sh, move |c| c.fullscreen.exclude = list);
                         }
                     },
-                );
+                    );
+                }
 
                 // ------------------------------------------------ monitors
+                if self.page == Page::Layouts {
+                    ui.heading("Connected displays");
+                    ui.label("The preview preserves the relative position and size of each display.");
+                    if ui.button("Refresh displays").clicked() {
+                        self.refresh_monitors();
+                    }
+                    ui.add_space(8.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        monitor_map(ui, &self.monitors, 210.0, "layouts-live");
+                    });
+                    ui.small("Gold outline marks the primary display. Hover over a screen for details.");
+                    ui.add_space(10.0);
                 egui::CollapsingHeader::new("Monitors (live)").default_open(false).show(ui, |ui| {
                     if ui.button("Refresh").clicked() {
                         self.refresh_monitors();
@@ -252,9 +534,17 @@ impl eframe::App for App {
 
                 // ------------------------------------------------ profiles
                 ui.heading("Profiles");
+                if cfg.profiles.is_empty() {
+                    ui.label("No saved layouts yet. Capture your current arrangement below.");
+                }
                 for (name, p) in &cfg.profiles {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong(name);
+                        ui.label(format!("{} display(s)", p.monitors.len()));
+                    });
+                    monitor_map(ui, &p.monitors, 150.0, name);
+                    ui.horizontal(|ui| {
                         if ui.button("Apply now").clicked() {
                             engine::send(&sh, Cmd::Apply(name.clone()));
                         }
@@ -271,8 +561,10 @@ impl eframe::App for App {
                             m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
                         ));
                     }
+                    });
                 }
                 ui.horizontal(|ui| {
+                    ui.label("Save current as");
                     ui.text_edit_singleline(&mut self.cap_name);
                     if ui.button("Capture current layout").clicked() && !self.cap_name.is_empty() {
                         match display::capture() {
@@ -287,6 +579,7 @@ impl eframe::App for App {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label("Triple profile");
                     ui.text_edit_singleline(&mut self.sim_name);
                     ui.add(egui::DragValue::new(&mut self.sim_w).range(640..=7680));
                     ui.label("x");
@@ -306,13 +599,22 @@ impl eframe::App for App {
                 });
                 ui.label("Tip: capture 'desktop' first, while your normal layout is active, then create the triple.");
                 ui.separator();
+                }
 
                 // ------------------------------------------------ rules
-                ui.heading("Game rules");
+                if self.page == Page::Games {
+                ui.horizontal(|ui| {
+                    ui.heading("Configured games");
+                    ui.label(format!("{}", cfg.rules.len()));
+                });
+                if cfg.rules.is_empty() {
+                    ui.label("No game rules yet. Add one below to automate a game's display setup.");
+                }
                 for (i, r) in cfg.rules.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut en = r.enabled;
-                        if ui.checkbox(&mut en, "").changed() {
+                        if ui.checkbox(&mut en, "Enabled").changed() {
                             modify(&sh, move |c| {
                                 if let Some(r) = c.rules.get_mut(i) {
                                     r.enabled = en;
@@ -320,7 +622,7 @@ impl eframe::App for App {
                             });
                         }
                         ui.strong(&r.exe);
-                        if r.launch.as_deref().map_or(false, |l| !l.trim().is_empty()) && ui.button("Launch").clicked() {
+                        if r.launch.as_deref().is_some_and(|l| !l.trim().is_empty()) && ui.button("Launch").clicked() {
                             engine::send(&sh, Cmd::Launch(r.exe.clone()));
                         }
                         if r.window.is_some() && ui.button("Window now").clicked() {
@@ -352,9 +654,10 @@ impl eframe::App for App {
                         r.wants_revert(),
                         r.restore_on_alt_tab
                     ));
+                    });
                 }
                 ui.add_space(6.0);
-                ui.label("Add rule");
+                egui::CollapsingHeader::new("Add a game rule").default_open(true).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("exe:");
                     ui.text_edit_singleline(&mut self.rule_exe);
@@ -434,15 +737,24 @@ impl eframe::App for App {
                     self.rule_exe.clear();
                     self.rule_launch.clear();
                 }
+                });
                 ui.separator();
+                }
 
                 // ------------------------------------------------ log
+                if self.page == Page::Activity {
                 ui.heading("Log");
-                egui::ScrollArea::vertical().id_salt("log").max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
+                if logs.is_empty() {
+                    ui.label("No events have been recorded yet.");
+                }
+                egui::ScrollArea::vertical().id_salt("log").max_height(600.0).stick_to_bottom(true).show(ui, |ui| {
                     for l in &logs {
-                        ui.monospace(l);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.monospace(l);
+                        });
                     }
                 });
+                }
             });
         });
     }
@@ -466,12 +778,21 @@ fn main() -> Result<(), eframe::Error> {
     tray::spawn(shared.clone(), tray_ok.clone());
 
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 760.0]).with_title(sys::WINDOW_TITLE),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1080.0, 820.0])
+            .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
     eframe::run_native(
         sys::WINDOW_TITLE,
         opts,
-        Box::new(move |_cc| Ok(Box::new(App::new(shared, tray_ok, start_hidden)))),
+        Box::new(move |cc| {
+            let mut visuals = egui::Visuals::dark();
+            visuals.selection.bg_fill = egui::Color32::from_rgb(34, 111, 101);
+            visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
+            visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
+            cc.egui_ctx.set_visuals(visuals);
+            Ok(Box::new(App::new(shared, tray_ok, start_hidden)))
+        }),
     )
 }
