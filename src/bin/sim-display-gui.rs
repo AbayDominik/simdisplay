@@ -346,6 +346,60 @@ impl eframe::App for App {
 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if self.page == Page::Overview {
+                    if cfg.profiles.is_empty() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("Set up your first display profile");
+                            ui.label("No Rust or command-line setup is needed. Start here:");
+                            ui.add_space(6.0);
+                            ui.label("1. Save your current desktop so you can restore it later.");
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(&mut self.cap_name);
+                                if ui.button("Capture desktop").clicked() && !self.cap_name.trim().is_empty() {
+                                    match display::capture() {
+                                        Ok(monitors) => {
+                                            let name = self.cap_name.trim().to_string();
+                                            modify(&sh, move |c| {
+                                                c.profiles.insert(
+                                                    name.clone(),
+                                                    Profile { name, monitors },
+                                                );
+                                            });
+                                        }
+                                        Err(e) => engine::log(&sh, format!("capture failed: {e:#}")),
+                                    }
+                                }
+                            });
+                            if self.monitors.len() == 3 {
+                                ui.label("2. Optionally create a three-screen game layout.");
+                                ui.horizontal(|ui| {
+                                    ui.text_edit_singleline(&mut self.sim_name);
+                                    if ui.button("Create triple profile").clicked()
+                                        && !self.sim_name.trim().is_empty()
+                                    {
+                                        match display::sim_triple(
+                                            self.sim_name.trim(),
+                                            self.sim_w,
+                                            self.sim_h,
+                                            self.sim_hz,
+                                        ) {
+                                            Ok(profile) => {
+                                                let name = self.sim_name.trim().to_string();
+                                                modify(&sh, move |c| {
+                                                    c.profiles.insert(name, profile);
+                                                });
+                                            }
+                                            Err(e) => engine::log(&sh, format!("triple failed: {e:#}")),
+                                        }
+                                    }
+                                });
+                            }
+                            ui.label("3. Add a game rule to switch layouts automatically.");
+                            if ui.button("Set up a game rule").clicked() {
+                                self.page = Page::Games;
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
                     let style = ui.style().clone();
                     ui.columns(4, |columns| {
                         let metrics = [
