@@ -1,1 +1,5 @@
 /target/
+/dist/
+/portable/
+/sim-display-*.zip
+/sim-display-checksums.sha256
