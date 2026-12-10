@@ -1,0 +1,94 @@
+use anyhow::{bail, Context, Result};
+use sim_display::display::{self, Profile};
+use sim_display::{config, engine};
+use std::{thread, time::Duration};
+
+fn print_layout(v: &[display::MonitorState]) {
+    for m in v {
+        println!("{:<22} {}x{} @{}Hz  pos({},{})  scale {}%", m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale);
+    }
+}
+
+fn parse_res(s: &str) -> Result<(u32, u32)> {
+    let (w, h) = s.split_once(['x', 'X']).context("resolution must look like 1920x1080")?;
+    Ok((w.parse()?, h.parse()?))
+}
+
+fn main() -> Result<()> {
+    sim_display::init_process();
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = config::load()?;
+    match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["current"] => print_layout(&display::capture()?),
+        ["list"] => {
+            for (n, p) in &cfg.profiles {
+                println!("[{n}]");
+                print_layout(&p.monitors);
+            }
+            for r in &cfg.rules {
+                println!(
+                    "rule: {} -> '{}' (revert: {}, isolate: {}, alt-tab restore: {}, window: {})",
+                    r.exe, r.profile, r.revert_on_exit, r.isolate, r.restore_on_alt_tab, r.window.is_some()
+                );
+            }
+        }
+        ["capture", name] => {
+            let p = Profile { name: name.to_string(), monitors: display::capture()? };
+            print_layout(&p.monitors);
+            cfg.profiles.insert(name.to_string(), p);
+            config::save(&cfg)?;
+            println!("saved '{name}'");
+        }
+        ["sim-triple", name, rest @ ..] if rest.len() <= 2 => {
+            let hz: u32 = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(240);
+            let (w, h) = rest.get(1).map(|s| parse_res(s)).transpose()?.unwrap_or((1920, 1080));
+            let p = display::sim_triple(name, w, h, hz)?;
+            print_layout(&p.monitors);
+            cfg.profiles.insert(name.to_string(), p);
+            config::save(&cfg)?;
+            println!("saved '{name}'");
+        }
+        ["apply", name] => {
+            let p = cfg.profiles.get(*name).with_context(|| format!("no profile '{name}'"))?;
+            if display::apply(p)? {
+                println!("applied '{name}'");
+            } else {
+                println!("'{name}' was already active");
+            }
+        }
+        // like Win+P "PC screen only": keep one monitor (default: primary), switch the rest off
+        ["isolate"] => display::isolate(&display::primary_device_path()?)?,
+        ["isolate", needle] => {
+            let n = needle.to_lowercase();
+            let m = display::enumerate()?
+                .into_iter()
+                .find(|m| m.friendly.to_lowercase().contains(&n) || m.gdi.to_lowercase().contains(&n))
+                .with_context(|| format!("no active monitor matches '{needle}'"))?;
+            display::isolate(&m.device_path)?;
+            println!("kept {}", m.friendly);
+        }
+        // like Win+P "Extend": switch everything back on
+        ["enable-all"] => {
+            display::enable_all()?;
+            println!("all monitors on");
+        }
+        ["run"] => {
+            let sh = engine::new_shared();
+            engine::spawn(sh.clone());
+            let mut seen = 0u64;
+            loop {
+                thread::sleep(Duration::from_millis(400));
+                let g = engine::lock(&sh);
+                let new = (g.log_count - seen) as usize;
+                for l in g.log.iter().skip(g.log.len().saturating_sub(new)) {
+                    println!("{l}");
+                }
+                seen = g.log_count;
+            }
+        }
+        _ => bail!(
+            "usage: sim-display current | list | capture <name> | sim-triple <name> [hz] [WxH] | apply <name> | isolate [monitor] | enable-all | run"
+        ),
+    }
+    Ok(())
+}

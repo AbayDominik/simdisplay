@@ -1,0 +1,198 @@
+//! Small Windows helpers: elevation, ShellExecute, single instance, startup entry, own window.
+use anyhow::{anyhow, bail, Result};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Output};
+use std::{thread, time::Duration};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WINDOW_TITLE: &str = "Sim Display";
+const TASK: &str = "SimDisplay";
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>) -> Result<()> {
+    let verb = wide(verb);
+    let file = wide(file);
+    let params = params.map(wide);
+    let dir = dir.map(wide);
+    let r = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = r.0 as isize;
+    if code <= 32 {
+        bail!("ShellExecute failed (code {code})");
+    }
+    Ok(())
+}
+
+/// Open an exe / shortcut / URL like double-clicking it.
+pub fn shell_open(target: &str) -> Result<()> {
+    let t = target.trim().trim_matches('"');
+    let path = std::path::Path::new(t);
+    let dir = if path.is_file() { path.parent().and_then(|p| p.to_str()) } else { None };
+    shell_execute("open", t, None, dir)
+}
+
+/// Relaunch this exe with a UAC prompt. The caller should exit when this returns Ok.
+pub fn restart_as_admin() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or_else(|| anyhow!("bad exe path"))?;
+    shell_execute("runas", exe, Some("--elevated"), None).map_err(|e| anyhow!("{e} (UAC cancelled?)"))
+}
+
+/// Returns true if we are the only instance. With `wait`, retry for a few seconds
+/// (used when an old instance is just shutting down for an elevated restart).
+pub fn single_instance(wait: bool) -> bool {
+    let tries = if wait { 24 } else { 1 };
+    for i in 0..tries {
+        let h = unsafe { CreateMutexW(None, false, w!("Local\\SimDisplayGui")) };
+        if h.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return true; // keep the handle open for the lifetime of the process
+        }
+        if let Ok(h) = h {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        if i + 1 < tries {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    false
+}
+
+struct Find {
+    pid: Option<u32>,
+    title: Vec<u16>,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let f = &mut *(lparam.0 as *mut Find);
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(hwnd, &mut buf);
+    if n > 0 && buf[..n as usize] == f.title[..] {
+        if let Some(p) = f.pid {
+            let mut wp = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut wp));
+            if wp != p {
+                return TRUE;
+            }
+        }
+        f.found = Some(hwnd);
+        return FALSE;
+    }
+    TRUE
+}
+
+fn find_window(own_process_only: bool) -> Option<HWND> {
+    let mut f = Find {
+        pid: if own_process_only { Some(std::process::id()) } else { None },
+        title: WINDOW_TITLE.encode_utf16().collect(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find as isize));
+    }
+    f.found
+}
+
+/// Show + focus the main window. `own` = this process, otherwise another running instance.
+pub fn show_main_window(own: bool) {
+    if let Some(h) = find_window(own) {
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+pub fn hide_main_window() {
+    if let Some(h) = find_window(true) {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn run_quiet(cmd: &str, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(cmd).args(args).creation_flags(0x0800_0000).output()?)
+}
+
+fn ok(cmd: &str, args: &[&str]) -> bool {
+    run_quiet(cmd, args).map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub fn startup_enabled() -> bool {
+    ok("schtasks", &["/Query", "/TN", TASK]) || ok("reg", &["query", RUN_KEY, "/v", TASK])
+}
+
+/// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
+/// Not elevated: normal per-user Run entry.
+pub fn set_startup(enable: bool) -> Result<String> {
+    let exe = std::env::current_exe()?.display().to_string();
+    let cmdline = format!("\"{exe}\" --tray");
+    if enable {
+        if is_elevated() {
+            let o = run_quiet("schtasks", &["/Create", "/TN", TASK, "/TR", &cmdline, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])?;
+            if !o.status.success() {
+                bail!("schtasks failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
+            Ok("will start with Windows as administrator (no UAC prompt)".into())
+        } else {
+            let o = run_quiet("reg", &["add", RUN_KEY, "/v", TASK, "/t", "REG_SZ", "/d", &cmdline, "/f"])?;
+            if !o.status.success() {
+                bail!("reg add failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            Ok("will start with Windows (normal user; restart as admin and re-tick for admin start)".into())
+        }
+    } else {
+        let had_task = ok("schtasks", &["/Query", "/TN", TASK]);
+        let task_gone = !had_task || ok("schtasks", &["/Delete", "/TN", TASK, "/F"]);
+        let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
+        if !task_gone {
+            bail!("could not remove the scheduled task - restart as administrator and untick again");
+        }
+        Ok("start with Windows disabled".into())
+    }
+}
