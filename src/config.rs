@@ -1,7 +1,13 @@
 use crate::display::Profile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 fn yes() -> bool {
@@ -79,9 +85,20 @@ impl Default for FullscreenCfg {
             restore_on_alt_tab: true,
             keep: None,
             exclude: [
-                "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
-                "vlc.exe", "mpv.exe", "wmplayer.exe", "potplayermini64.exe", "mstsc.exe",
-                "explorer.exe", "powerpnt.exe", "applicationframehost.exe",
+                "chrome.exe",
+                "msedge.exe",
+                "firefox.exe",
+                "brave.exe",
+                "opera.exe",
+                "vivaldi.exe",
+                "vlc.exe",
+                "mpv.exe",
+                "wmplayer.exe",
+                "potplayermini64.exe",
+                "mstsc.exe",
+                "explorer.exe",
+                "powerpnt.exe",
+                "applicationframehost.exe",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -140,6 +157,37 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(dir()?.join("log.txt"))
 }
 
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path
+        .file_name()
+        .context("file path has no name")?
+        .to_string_lossy();
+    let temp_path = path.with_file_name(format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result: Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result.with_context(|| format!("atomically writing {}", path.display()))
+}
+
 pub fn load() -> Result<Config> {
     let p = config_path()?;
     if p.exists() {
@@ -149,7 +197,8 @@ pub fn load() -> Result<Config> {
     // import profiles saved by milestone 1
     let old = dir()?.join("profiles.json");
     if old.exists() {
-        if let Ok(m) = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(old)?) {
+        if let Ok(m) = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(old)?)
+        {
             c.profiles = m;
         }
     }
@@ -157,11 +206,33 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn save(c: &Config) -> Result<()> {
-    fs::write(config_path()?, serde_json::to_string_pretty(c)?)?;
-    Ok(())
+    write_atomic(&config_path()?, &serde_json::to_vec_pretty(c)?)
 }
 
 pub fn timestamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("sim-display-test-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

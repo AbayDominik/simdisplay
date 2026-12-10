@@ -5,12 +5,17 @@ use std::{thread, time::Duration};
 
 fn print_layout(v: &[display::MonitorState]) {
     for m in v {
-        println!("{:<22} {}x{} @{}Hz  pos({},{})  scale {}%", m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale);
+        println!(
+            "{:<22} {}x{} @{}Hz  pos({},{})  scale {}%",
+            m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
+        );
     }
 }
 
 fn parse_res(s: &str) -> Result<(u32, u32)> {
-    let (w, h) = s.split_once(['x', 'X']).context("resolution must look like 1920x1080")?;
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .context("resolution must look like 1920x1080")?;
     Ok((w.parse()?, h.parse()?))
 }
 

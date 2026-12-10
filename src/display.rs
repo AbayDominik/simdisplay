@@ -36,9 +36,16 @@ fn query_paths() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE
             .context("GetDisplayConfigBufferSizes")?;
         let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![zeroed(); np as usize];
         let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![zeroed(); nm as usize];
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
-            .ok()
-            .context("QueryDisplayConfig")?;
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .context("QueryDisplayConfig")?;
         paths.truncate(np as usize);
         modes.truncate(nm as usize);
         Ok((paths, modes))
@@ -53,7 +60,9 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String, String)> {
         s.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         s.header.adapterId = p.sourceInfo.adapterId;
         s.header.id = p.sourceInfo.id;
-        if DisplayConfigGetDeviceInfo(&mut s as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) != 0 {
+        if DisplayConfigGetDeviceInfo(&mut s as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+            != 0
+        {
             return None;
         }
         let mut t: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
@@ -61,7 +70,9 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String, String)> {
         t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         t.header.adapterId = p.targetInfo.adapterId;
         t.header.id = p.targetInfo.id;
-        if DisplayConfigGetDeviceInfo(&mut t as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) != 0 {
+        if DisplayConfigGetDeviceInfo(&mut t as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+            != 0
+        {
             return None;
         }
         Some((
@@ -77,7 +88,13 @@ pub fn enumerate() -> Result<Vec<Active>> {
     let mut out = Vec::new();
     for p in &paths {
         if let Some((gdi, device_path, friendly)) = names_for(p) {
-            out.push(Active { adapter: p.sourceInfo.adapterId, source_id: p.sourceInfo.id, gdi, device_path, friendly });
+            out.push(Active {
+                adapter: p.sourceInfo.adapterId,
+                source_id: p.sourceInfo.id,
+                gdi,
+                device_path,
+                friendly,
+            });
         }
     }
     Ok(out)
@@ -90,7 +107,8 @@ pub fn capture() -> Result<Vec<MonitorState>> {
         let name = to_wide(&m.gdi);
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
-        let ok = unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) };
+        let ok =
+            unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) };
         if !ok.as_bool() {
             bail!("EnumDisplaySettings failed for {}", m.gdi);
         }
@@ -118,7 +136,13 @@ pub fn supported_refresh(gdi: &str, w: u32, h: u32) -> Vec<u32> {
     loop {
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
-        let ok = unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) };
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(name.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(i),
+                &mut dm,
+            )
+        };
         if !ok.as_bool() {
             break;
         }
@@ -134,7 +158,11 @@ pub fn supported_refresh(gdi: &str, w: u32, h: u32) -> Vec<u32> {
 fn apply_inner(profile: &Profile) -> Result<()> {
     let mut cur = enumerate()?;
     // some wanted monitors are switched off (isolated)? turn everything back on first
-    if profile.monitors.iter().any(|t| !cur.iter().any(|c| c.device_path == t.device_path)) {
+    if profile
+        .monitors
+        .iter()
+        .any(|t| !cur.iter().any(|c| c.device_path == t.device_path))
+    {
         enable_all()?;
         cur = enumerate()?;
     }
@@ -151,12 +179,21 @@ fn apply_inner(profile: &Profile) -> Result<()> {
     for (m, t) in &plan {
         let rates = supported_refresh(&m.gdi, t.width, t.height);
         if rates.is_empty() {
-            bail!("{}: {}x{} is not a supported resolution", t.name, t.width, t.height);
+            bail!(
+                "{}: {}x{} is not a supported resolution",
+                t.name,
+                t.width,
+                t.height
+            );
         }
         if !rates.iter().any(|&r| r.abs_diff(t.refresh) <= 1) {
             bail!(
                 "{}: {}x{} @{}Hz not supported. Refresh rates available at that resolution: {:?}",
-                t.name, t.width, t.height, t.refresh, rates
+                t.name,
+                t.width,
+                t.height,
+                t.refresh,
+                rates
             );
         }
     }
@@ -176,15 +213,30 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         }
         let name = to_wide(&m.gdi);
         let r = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm as *const DEVMODEW), HWND::default(), flags, None)
+            ChangeDisplaySettingsExW(
+                PCWSTR(name.as_ptr()),
+                Some(&dm as *const DEVMODEW),
+                HWND::default(),
+                flags,
+                None,
+            )
         };
         if r != DISP_CHANGE_SUCCESSFUL {
-            bail!("{}: {}x{}@{} rejected (DISP_CHANGE {})", t.name, t.width, t.height, t.refresh, r.0);
+            bail!(
+                "{}: {}x{}@{} rejected (DISP_CHANGE {})",
+                t.name,
+                t.width,
+                t.height,
+                t.refresh,
+                r.0
+            );
         }
     }
 
     // 2) commit all of them at once
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None) };
+    let r = unsafe {
+        ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+    };
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }
@@ -197,7 +249,8 @@ fn apply_inner(profile: &Profile) -> Result<()> {
             .iter()
             .find(|c| c.device_path == t.device_path)
             .ok_or_else(|| anyhow!("monitor vanished after mode change: {}", t.name))?;
-        dpi::set_scale(m.adapter, m.source_id, t.scale).with_context(|| format!("scaling {}", t.name))?;
+        dpi::set_scale(m.adapter, m.source_id, t.scale)
+            .with_context(|| format!("scaling {}", t.name))?;
     }
     Ok(())
 }
@@ -205,17 +258,18 @@ fn apply_inner(profile: &Profile) -> Result<()> {
 /// Apply a profile. Returns Ok(false) if that layout was already active.
 /// If anything fails halfway, the previous layout is restored.
 pub fn apply(profile: &Profile) -> Result<bool> {
-    let before = capture().ok();
-    if let Some(b) = &before {
-        if layout::same_layout(b, &profile.monitors) {
-            return Ok(false);
-        }
+    let before = capture()?;
+    if layout::same_layout(&before, &profile.monitors) {
+        return Ok(false);
     }
     match apply_inner(profile) {
         Ok(()) => Ok(true),
         Err(e) => {
-            if let Some(b) = before {
-                let _ = apply_inner(&Profile { name: "rollback".into(), monitors: b });
+            if let Err(rollback) = apply_inner(&Profile {
+                name: "rollback".into(),
+                monitors: before,
+            }) {
+                return Err(e.context(format!("rollback also failed: {rollback:#}")));
             }
             Err(e)
         }
@@ -225,7 +279,10 @@ pub fn apply(profile: &Profile) -> Result<bool> {
 /// 3 monitors side by side at w x h (middle primary at 0,0), 100% scale.
 pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
     let cur = capture()?;
-    Ok(Profile { name: name.to_string(), monitors: layout::sim_triple_layout(&cur, w, h, refresh)? })
+    Ok(Profile {
+        name: name.to_string(),
+        monitors: layout::sim_triple_layout(&cur, w, h, refresh)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +301,10 @@ pub fn primary_device_path() -> Result<String> {
 
 /// Map a GDI name (\\.\DISPLAY2) to the stable monitor device path.
 pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
-    Ok(enumerate()?.into_iter().find(|a| a.gdi.eq_ignore_ascii_case(gdi)).map(|a| a.device_path))
+    Ok(enumerate()?
+        .into_iter()
+        .find(|a| a.gdi.eq_ignore_ascii_case(gdi))
+        .map(|a| a.device_path))
 }
 
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
@@ -285,7 +345,8 @@ pub fn isolate(keep: &str) -> Result<()> {
         thread::sleep(Duration::from_millis(1500));
         return Ok(());
     }
-    legacy_detach(keep).with_context(|| format!("SetDisplayConfig failed ({r}) and the fallback failed too"))
+    legacy_detach(keep)
+        .with_context(|| format!("SetDisplayConfig failed ({r}) and the fallback failed too"))
 }
 
 /// Fallback: detach via ChangeDisplaySettingsEx (width = height = 0).
@@ -306,13 +367,21 @@ fn legacy_detach(keep: &str) -> Result<()> {
         }
         let name = to_wide(&m.gdi);
         let r = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm as *const DEVMODEW), HWND::default(), flags, None)
+            ChangeDisplaySettingsExW(
+                PCWSTR(name.as_ptr()),
+                Some(&dm as *const DEVMODEW),
+                HWND::default(),
+                flags,
+                None,
+            )
         };
         if r != DISP_CHANGE_SUCCESSFUL {
             bail!("detach {} rejected (DISP_CHANGE {})", m.friendly, r.0);
         }
     }
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None) };
+    let r = unsafe {
+        ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+    };
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }

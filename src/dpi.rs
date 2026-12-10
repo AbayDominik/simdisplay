@@ -36,7 +36,9 @@ fn query(adapter: LUID, source_id: u32) -> Result<DpiGet> {
         cur_rel: 0,
         max_rel: 0,
     };
-    let r = unsafe { DisplayConfigGetDeviceInfo(&mut p as *mut DpiGet as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) };
+    let r = unsafe {
+        DisplayConfigGetDeviceInfo(&mut p as *mut DpiGet as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    };
     if r != 0 {
         bail!("DisplayConfigGetDeviceInfo(DPI) failed: {r}");
     }
@@ -57,8 +59,13 @@ pub fn set_scale(adapter: LUID, source_id: u32, percent: u32) -> Result<()> {
     if rel == p.cur_rel {
         return Ok(());
     }
-    let set = DpiSet { header: header(-4, size_of::<DpiSet>(), adapter, source_id), rel };
-    let r = unsafe { DisplayConfigSetDeviceInfo(&set as *const DpiSet as *const DISPLAYCONFIG_DEVICE_INFO_HEADER) };
+    let set = DpiSet {
+        header: header(-4, size_of::<DpiSet>(), adapter, source_id),
+        rel,
+    };
+    let r = unsafe {
+        DisplayConfigSetDeviceInfo(&set as *const DpiSet as *const DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    };
     if r != 0 {
         bail!("DisplayConfigSetDeviceInfo(DPI) failed: {r}");
     }
