@@ -1,8 +1,7 @@
 //! Background engine.
-//!  * rules:      known game exe starts -> layout profile (+ optionally only one monitor on) + window rule;
-//!                exit (or alt-tab, if enabled) -> everything back
-//!  * auto mode:  any fullscreen game in the foreground -> every other monitor off; alt-tab / exit -> back on
-//!  * commands:   apply / restore / launch / test buttons from the GUI, tray and CLI
+//! - Rules: a known game starts -> apply its profile and window rule; restore on exit or alt-tab.
+//! - Auto mode: a fullscreen foreground app -> turn other monitors off; restore on alt-tab or exit.
+//! - Commands: apply, restore, launch, and test actions from the GUI, tray, and CLI.
 use crate::config::{self, Config, Rule};
 use crate::display::{self, from_wide, Profile};
 use crate::{focus, sys, window};
@@ -46,18 +45,32 @@ pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
 pub fn new_shared() -> SharedRef {
     // keep the log file small
     if let Ok(p) = config::log_path() {
-        if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        if std::fs::metadata(&p)
+            .map(|m| m.len() > 512 * 1024)
+            .unwrap_or(false)
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
-    Arc::new(Mutex::new(Shared {
-        cfg: config::load().unwrap_or_default(),
+    let (cfg, load_error) = match config::load() {
+        Ok(cfg) => (cfg, None),
+        Err(e) => (Config::default(), Some(format!("{e:#}"))),
+    };
+    let shared = Arc::new(Mutex::new(Shared {
+        cfg,
         log: VecDeque::new(),
         log_count: 0,
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
-    }))
+    }));
+    if let Some(error) = load_error {
+        log(
+            &shared,
+            format!("configuration load failed; defaults are in use: {error}"),
+        );
+    }
+    shared
 }
 
 pub fn send(s: &SharedRef, c: Cmd) {
@@ -67,7 +80,11 @@ pub fn send(s: &SharedRef, c: Cmd) {
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
     let line = format!("{}  {}", config::timestamp(), msg.as_ref());
     if let Ok(p) = config::log_path() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
             let _ = writeln!(f, "{line}");
         }
     }
@@ -144,7 +161,9 @@ fn revert_exists() -> bool {
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
 pub fn revert(sh: &SharedRef) {
-    let Ok(path) = config::revert_path() else { return };
+    let Ok(path) = config::revert_path() else {
+        return;
+    };
     if !path.exists() {
         return;
     }
@@ -163,19 +182,45 @@ pub fn revert(sh: &SharedRef) {
     }
 }
 
-fn save_revert(sh: &SharedRef) {
-    let Ok(p) = config::revert_path() else { return };
+fn save_revert(sh: &SharedRef) -> bool {
+    let p = match config::revert_path() {
+        Ok(p) => p,
+        Err(e) => {
+            log(sh, format!("could not locate recovery file: {e:#}"));
+            return false;
+        }
+    };
     if p.exists() {
-        return;
+        if read_revert().is_some() {
+            return true;
+        }
+        log(
+            sh,
+            "existing revert.json is unreadable; refusing to change the display layout",
+        );
+        return false;
     }
     match display::capture() {
         Ok(m) => {
-            let prev = Profile { name: "previous".into(), monitors: m };
-            if let Err(e) = std::fs::write(&p, serde_json::to_string_pretty(&prev).unwrap_or_default()) {
-                log(sh, format!("could not save current layout: {e}"));
+            let prev = Profile {
+                name: "previous".into(),
+                monitors: m,
+            };
+            match serde_json::to_vec_pretty(&prev)
+                .map_err(anyhow::Error::from)
+                .and_then(|contents| config::write_atomic(&p, &contents))
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    log(sh, format!("could not save current layout: {e:#}"));
+                    false
+                }
             }
         }
-        Err(e) => log(sh, format!("could not read current layout: {e:#}")),
+        Err(e) => {
+            log(sh, format!("could not read current layout: {e:#}"));
+            false
+        }
     }
 }
 
@@ -226,21 +271,27 @@ impl Engine {
     /// Switch to the game layout: save the current one, apply the profile, switch other monitors off.
     fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) {
         let sh = &self.sh;
-        if rule.wants_revert() {
-            save_revert(sh);
+        if rule.wants_revert() && !save_revert(sh) {
+            return;
         }
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
                 Some(p) => match display::apply(p) {
                     Ok(true) => log(sh, format!("applied '{}'", rule.profile)),
                     Ok(false) => log(sh, format!("'{}' was already active", rule.profile)),
-                    Err(e) => log(sh, format!("apply failed: {e:#}")),
+                    Err(e) => {
+                        log(sh, format!("apply failed: {e:#}"));
+                        return;
+                    }
                 },
-                None => log(sh, format!("profile '{}' does not exist", rule.profile)),
+                None => {
+                    log(sh, format!("profile '{}' does not exist", rule.profile));
+                    return;
+                }
             }
         }
-        if rule.isolate {
-            isolate_keep(sh, rule.keep_monitor.clone());
+        if rule.isolate && !isolate_keep(sh, rule.keep_monitor.clone()) && rule.wants_revert() {
+            revert(sh);
         }
     }
 
@@ -255,10 +306,17 @@ impl Engine {
         if revert_exists() {
             let cfg = lock(&self.sh).cfg.clone();
             let running = processes()
-                .map(|p| cfg.rules.iter().any(|r| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&r.exe))))
+                .map(|p| {
+                    cfg.rules
+                        .iter()
+                        .any(|r| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&r.exe)))
+                })
                 .unwrap_or(false);
             if !running {
-                log(&self.sh, "found a saved layout from a previous session, restoring");
+                log(
+                    &self.sh,
+                    "found a saved layout from a previous session, restoring",
+                );
                 revert(&self.sh);
             }
         }
@@ -308,17 +366,26 @@ impl Engine {
                 }
             }
             Cmd::Isolate(keep) => {
-                save_revert(&sh);
-                isolate_keep(&sh, keep);
+                if save_revert(&sh) && !isolate_keep(&sh, keep) {
+                    revert(&sh);
+                }
             }
             Cmd::Launch(exe) => {
-                let Some(rule) = cfg.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(&exe)).cloned() else {
+                let Some(rule) = cfg
+                    .rules
+                    .iter()
+                    .find(|r| r.exe.eq_ignore_ascii_case(&exe))
+                    .cloned()
+                else {
                     return log(&sh, format!("no rule for {exe}"));
                 };
                 let Some(target) = rule.launch.clone().filter(|t| !t.trim().is_empty()) else {
                     return log(&sh, format!("rule {exe} has no launch target"));
                 };
-                if processes().map(|p| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&exe))).unwrap_or(false) {
+                if processes()
+                    .map(|p| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&exe)))
+                    .unwrap_or(false)
+                {
                     return log(&sh, format!("{exe} is already running"));
                 }
                 log(&sh, format!("launching {exe}: switching displays first"));
@@ -327,7 +394,10 @@ impl Engine {
                     Ok(()) => {
                         log(&sh, format!("started {target}"));
                         set_status(&sh, format!("waiting for {exe}"));
-                        self.pending = Some(Pending { rule, since: Instant::now() });
+                        self.pending = Some(Pending {
+                            rule,
+                            since: Instant::now(),
+                        });
                     }
                     Err(e) => {
                         log(&sh, format!("launch failed: {e:#}"));
@@ -338,13 +408,19 @@ impl Engine {
                 }
             }
             Cmd::ApplyWindow(exe) => {
-                let Some(w) = cfg.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(&exe)).and_then(|r| r.window.clone())
+                let Some(w) = cfg
+                    .rules
+                    .iter()
+                    .find(|r| r.exe.eq_ignore_ascii_case(&exe))
+                    .and_then(|r| r.window.clone())
                 else {
                     return log(&sh, format!("rule {exe} has no window rule"));
                 };
-                let pid = processes()
-                    .ok()
-                    .and_then(|p| p.into_iter().find(|(_, n)| n.eq_ignore_ascii_case(&exe)).map(|(pid, _)| pid));
+                let pid = processes().ok().and_then(|p| {
+                    p.into_iter()
+                        .find(|(_, n)| n.eq_ignore_ascii_case(&exe))
+                        .map(|(pid, _)| pid)
+                });
                 match pid {
                     None => log(&sh, format!("{exe} is not running")),
                     Some(pid) => match window::apply(pid, &w) {
@@ -365,7 +441,8 @@ impl Engine {
         }
         self.cand = None;
 
-        let launched_by_us = matches!(&self.pending, Some(p) if p.rule.exe.eq_ignore_ascii_case(&r.exe));
+        let launched_by_us =
+            matches!(&self.pending, Some(p) if p.rule.exe.eq_ignore_ascii_case(&r.exe));
         if launched_by_us {
             self.pending = None;
         }
@@ -374,7 +451,14 @@ impl Engine {
             self.enter(r, &cfg.profiles);
             entered = true;
         }
-        set_status(&sh, if entered { format!("game running: {}", r.exe) } else { format!("waiting for {} focus", r.exe) });
+        set_status(
+            &sh,
+            if entered {
+                format!("game running: {}", r.exe)
+            } else {
+                format!("waiting for {} focus", r.exe)
+            },
+        );
         self.active = Some(Active {
             exe: r.exe.clone(),
             pid,
@@ -410,16 +494,23 @@ impl Engine {
             if a.entered {
                 if let Some(w) = a.rule.window.clone() {
                     let ready = a.since.elapsed() >= Duration::from_millis(w.delay_ms);
-                    let again = a.last_apply.map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+                    let again = a
+                        .last_apply
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     if a.applies < 2 && ready && again {
                         match window::apply(a.pid, &w) {
                             Ok(true) => {
                                 a.applies += 1;
                                 a.last_apply = Some(Instant::now());
-                                log(&sh, format!("window rule applied to {} ({}/2)", a.exe, a.applies));
+                                log(
+                                    &sh,
+                                    format!("window rule applied to {} ({}/2)", a.exe, a.applies),
+                                );
                             }
                             Ok(false) => {
-                                if a.since.elapsed() > Duration::from_millis(w.delay_ms) + Duration::from_secs(90) {
+                                if a.since.elapsed()
+                                    > Duration::from_millis(w.delay_ms) + Duration::from_secs(90)
+                                {
                                     a.applies = 2;
                                     log(&sh, "gave up: no game window found");
                                 }
@@ -487,7 +578,10 @@ impl Engine {
                         a.entered = false;
                         set_status(&sh, format!("{} in background", a.exe));
                     } else if !a.entered && f {
-                        log(&sh, format!("{} has focus again - switching display", a.exe));
+                        log(
+                            &sh,
+                            format!("{} has focus again - switching display", a.exe),
+                        );
                         self.enter(&a.rule, &cfg.profiles);
                         a.entered = true;
                         a.since = Instant::now();
@@ -541,8 +635,15 @@ impl Engine {
             self.cand = None;
             return;
         }
-        let Some(exe) = self.names.get(&pid).cloned() else { return };
-        if cfg.fullscreen.exclude.iter().any(|e| e.eq_ignore_ascii_case(&exe)) {
+        let Some(exe) = self.names.get(&pid).cloned() else {
+            return;
+        };
+        if cfg
+            .fullscreen
+            .exclude
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&exe))
+        {
             self.cand = None;
             return;
         }
@@ -551,9 +652,16 @@ impl Engine {
             return;
         };
         let ready = match &self.cand {
-            Some(c) if c.pid == pid && c.gdi == gdi => c.since.elapsed() >= Duration::from_secs(cfg.fullscreen.delay_s as u64),
+            Some(c) if c.pid == pid && c.gdi == gdi => {
+                c.since.elapsed() >= Duration::from_secs(cfg.fullscreen.delay_s as u64)
+            }
             _ => {
-                self.cand = Some(Cand { pid, exe, gdi, since: Instant::now() });
+                self.cand = Some(Cand {
+                    pid,
+                    exe,
+                    gdi,
+                    since: Instant::now(),
+                });
                 false
             }
         };
@@ -575,16 +683,31 @@ impl Engine {
             None => display::device_for_gdi(&c.gdi).ok().flatten(),
         };
         let Some(keep) = keep else {
-            log(&sh, "fullscreen game found but its monitor could not be identified");
+            log(
+                &sh,
+                "fullscreen game found but its monitor could not be identified",
+            );
             self.retry_after = Some(Instant::now() + Duration::from_secs(60));
             return;
         };
-        log(&sh, format!("fullscreen game detected: {} - switching other monitors off", c.exe));
-        save_revert(&sh);
+        log(
+            &sh,
+            format!(
+                "fullscreen game detected: {} - switching other monitors off",
+                c.exe
+            ),
+        );
+        if !save_revert(&sh) {
+            self.retry_after = Some(Instant::now() + Duration::from_secs(60));
+            return;
+        }
         match display::isolate(&keep) {
             Ok(()) => {
                 set_status(&sh, format!("fullscreen: {}", c.exe));
-                self.auto = Some(AutoIso { pid: c.pid, away_since: None });
+                self.auto = Some(AutoIso {
+                    pid: c.pid,
+                    away_since: None,
+                });
             }
             Err(e) => {
                 log(&sh, format!("could not switch monitors off: {e:#}"));
@@ -600,17 +723,19 @@ impl Engine {
             let cfg = lock(&self.sh).cfg.clone();
             self.drain_cmds();
             if cfg.watcher_enabled {
-                let due = self.last_scan.map_or(true, |t| t.elapsed() >= Duration::from_millis(cfg.poll_ms.max(250)));
+                let due = self
+                    .last_scan
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(cfg.poll_ms.max(250)));
                 if due {
                     self.last_scan = Some(Instant::now());
                     self.scan(&cfg);
                 }
-                if self.last_fg.elapsed() >= Duration::from_millis(250) {
+                if self.last_fg.elapsed() >= Duration::from_millis(500) {
                     self.last_fg = Instant::now();
                     self.fg_tick(&cfg);
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -619,7 +744,8 @@ impl Engine {
 pub fn spawn(sh: SharedRef) {
     thread::spawn(move || loop {
         let s = sh.clone();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || Engine::new(s).run()));
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || Engine::new(s).run()));
         if r.is_err() {
             log(&sh, "engine crashed - restarting in 2 s");
             thread::sleep(Duration::from_secs(2));

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use std::{mem::zeroed, thread};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
 
 /// 32x32 icon drawn in code: three "monitors" (small, tall, small) on a dark tile.
 fn make_icon() -> Option<Icon> {
@@ -21,13 +23,16 @@ fn make_icon() -> Option<Icon> {
         for x in 0..w {
             // rounded tile
             let (cx, cy) = (x as i32 - 15, y as i32 - 15);
-            let corner = cx.abs() > 11 && cy.abs() > 11 && (cx.abs() - 11).pow(2) + (cy.abs() - 11).pow(2) > 25;
+            let corner = cx.abs() > 11
+                && cy.abs() > 11
+                && (cx.abs() - 11).pow(2) + (cy.abs() - 11).pow(2) > 25;
             if !corner {
                 put(&mut px, x, y, [30, 35, 39, 255]);
             }
         }
     }
-    let bars: [(usize, usize, usize, usize); 3] = [(3, 11, 10, 21), (12, 7, 20, 25), (22, 11, 29, 21)];
+    let bars: [(usize, usize, usize, usize); 3] =
+        [(3, 11, 10, 21), (12, 7, 20, 25), (22, 11, 29, 21)];
     for (x0, y0, x1, y1) in bars {
         for y in y0..y1 {
             for x in x0..x1 {
@@ -47,13 +52,21 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         if menu
-            .append_items(&[&open, &watch, &restore, &PredefinedMenuItem::separator(), &quit])
+            .append_items(&[
+                &open,
+                &watch,
+                &restore,
+                &PredefinedMenuItem::separator(),
+                &quit,
+            ])
             .is_err()
         {
             engine::log(&sh, "tray: could not build menu");
             return;
         }
-        let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Sim Display");
+        let mut builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Sim Display");
         if let Some(icon) = make_icon() {
             builder = builder.with_icon(icon);
         }
@@ -66,8 +79,12 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         };
         ok.store(true, Ordering::Relaxed);
 
-        let (open_id, watch_id, restore_id, quit_id) =
-            (open.id().clone(), watch.id().clone(), restore.id().clone(), quit.id().clone());
+        let (open_id, watch_id, restore_id, quit_id) = (
+            open.id().clone(),
+            watch.id().clone(),
+            restore.id().clone(),
+            quit.id().clone(),
+        );
         let mut last_sync = Instant::now() - Duration::from_secs(10);
         let mut last_tip = String::new();
 
@@ -84,9 +101,14 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     sys::show_main_window(true);
                 } else if ev.id == watch_id {
                     let on = watch.is_checked();
-                    let mut g = engine::lock(&sh);
-                    g.cfg.watcher_enabled = on;
-                    let _ = config::save(&g.cfg);
+                    let result = {
+                        let mut g = engine::lock(&sh);
+                        g.cfg.watcher_enabled = on;
+                        config::save(&g.cfg)
+                    };
+                    if let Err(e) = result {
+                        engine::log(&sh, format!("could not save watcher setting: {e:#}"));
+                    }
                 } else if ev.id == restore_id {
                     engine::send(&sh, Cmd::Revert);
                 } else if ev.id == quit_id {
@@ -113,7 +135,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     last_tip = tip;
                 }
             }
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(100));
         }
     });
 }
