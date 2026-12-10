@@ -19,19 +19,21 @@ option in the tray menu available while testing a new profile.
 
 ## Download and install
 
-For a stable build, download `sim-display-windows-x64.zip` from the repository's
-**Releases** page and extract it. The archive includes the GUI, command-line
-tool, this guide, and the license. A SHA-256 checksum is published alongside
-the archive. Pushing a version tag such as `v0.2.0` triggers the release
-workflow.
+For a stable version, download **`sim-display-setup.exe`** from the repository's
+**Releases** page and run it. It installs the app for your Windows user and
+adds a Start menu shortcut; **you do not need Rust or administrator rights**.
+The portable ZIP is available too if you would rather extract and run the app
+without installing it. A SHA-256 checksum is published alongside both files.
+The installer is currently unsigned, so Windows may show a SmartScreen warning.
 
-For an unreleased development build, download the `sim-display` artifact from a
-successful build in the **Actions** tab. Builds are for 64-bit Windows.
+For an unreleased build, download the **`sim-display-downloads`** artifact from
+a successful workflow run in the **Actions** tab. These downloads are built
+for 64-bit Windows.
 
 ## First run
 
-1. Start `sim-display-gui.exe`. The Overview page shows the current monitor
-   arrangement; hover over a display for its full details.
+1. Start **Sim Display** from the Start menu. The Overview page shows your
+   current monitor arrangement; hover over a display for its full details.
 2. Open **Display layouts** and capture your normal layout as `desktop`.
 3. If you have three monitors, create a triple profile such as `sim`. Choose a
    resolution and refresh rate supported by all three, then check its preview.
@@ -74,13 +76,18 @@ often when unfocused. It uses OpenGL to draw its own window, not game frames.
 Like any running app, it still uses some CPU and memory; zero overhead cannot
 be guaranteed.
 
+Uninstall from **Windows Settings > Apps**. Your profiles and logs in
+`%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
+
 The app is licensed under GPL-3.0. Display mode changes may briefly blank or
 rearrange screens. Keep a recovery path available and test profiles before
 using them automatically.
 
-## Build
+## Build from source (developers only)
 
-Install the stable Rust toolchain, then run:
+You only need Rust if you want to compile or modify the source. It is not needed
+to install or run the Windows downloads above. With the stable Rust toolchain,
+run:
 
 ```text
 cargo fmt --all -- --check
