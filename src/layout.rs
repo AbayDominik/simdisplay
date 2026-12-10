@@ -53,7 +53,12 @@ pub fn rel_for_percent(percent: u32, min_rel: i32, max_rel: i32) -> Result<i32> 
 }
 
 /// Three monitors side by side at w x h, middle one at 0,0 (primary), 100% scale.
-pub fn sim_triple_layout(current: &[MonitorState], w: u32, h: u32, hz: u32) -> Result<Vec<MonitorState>> {
+pub fn sim_triple_layout(
+    current: &[MonitorState],
+    w: u32,
+    h: u32,
+    hz: u32,
+) -> Result<Vec<MonitorState>> {
     if current.len() != 3 {
         bail!("need exactly 3 active monitors, found {}", current.len());
     }
@@ -62,7 +67,15 @@ pub fn sim_triple_layout(current: &[MonitorState], w: u32, h: u32, hz: u32) -> R
     let xs = [-(w as i32), 0, w as i32];
     Ok(v.into_iter()
         .zip(xs)
-        .map(|(m, x)| MonitorState { x, y: 0, width: w, height: h, refresh: hz, scale: 100, ..m })
+        .map(|(m, x)| MonitorState {
+            x,
+            y: 0,
+            width: w,
+            height: h,
+            refresh: hz,
+            scale: 100,
+            ..m
+        })
         .collect())
 }
 
@@ -97,7 +110,16 @@ mod tests {
     use super::*;
 
     fn mon(path: &str, x: i32, w: u32, h: u32, hz: u32, scale: u32) -> MonitorState {
-        MonitorState { device_path: path.into(), name: path.into(), x, y: 0, width: w, height: h, refresh: hz, scale }
+        MonitorState {
+            device_path: path.into(),
+            name: path.into(),
+            x,
+            y: 0,
+            width: w,
+            height: h,
+            refresh: hz,
+            scale,
+        }
     }
 
     fn desktop() -> Vec<MonitorState> {
@@ -113,9 +135,16 @@ mod tests {
         let mut shuffled = desktop();
         shuffled.reverse();
         let t = sim_triple_layout(&shuffled, 1920, 1080, 240).unwrap();
-        assert_eq!(t.iter().map(|m| m.device_path.as_str()).collect::<Vec<_>>(), ["L", "M", "R"]);
+        assert_eq!(
+            t.iter().map(|m| m.device_path.as_str()).collect::<Vec<_>>(),
+            ["L", "M", "R"]
+        );
         assert_eq!(t.iter().map(|m| m.x).collect::<Vec<_>>(), [-1920, 0, 1920]);
-        assert!(t.iter().all(|m| m.width == 1920 && m.height == 1080 && m.refresh == 240 && m.scale == 100 && m.y == 0));
+        assert!(t.iter().all(|m| m.width == 1920
+            && m.height == 1080
+            && m.refresh == 240
+            && m.scale == 100
+            && m.y == 0));
         assert_eq!(bounding_box(&t), Some((-1920, 0, 5760, 1080)));
     }
 
@@ -168,7 +197,10 @@ mod tests {
 
     #[test]
     fn profile_json_roundtrip() {
-        let p = Profile { name: "x".into(), monitors: desktop() };
+        let p = Profile {
+            name: "x".into(),
+            monitors: desktop(),
+        };
         let s = serde_json::to_string(&p).unwrap();
         let q: Profile = serde_json::from_str(&s).unwrap();
         assert_eq!(q.monitors, p.monitors);

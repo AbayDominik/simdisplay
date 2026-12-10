@@ -15,12 +15,14 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut wpid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut wpid));
     if wpid == s.pid && IsWindowVisible(hwnd).as_bool() {
-        let unowned = GetWindow(hwnd, GW_OWNER).map(|h| h.0.is_null()).unwrap_or(true);
+        let unowned = GetWindow(hwnd, GW_OWNER)
+            .map(|h| h.0.is_null())
+            .unwrap_or(true);
         if unowned {
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-                if area > 200 * 100 && s.best.map_or(true, |(_, a)| area > a) {
+                if area > 200 * 100 && s.best.is_none_or(|(_, a)| area > a) {
                     s.best = Some((hwnd, area));
                 }
             }
@@ -54,10 +56,17 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
     unsafe {
         if rule.borderless {
             let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let strip = (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as isize;
+            let strip = (WS_CAPTION.0
+                | WS_THICKFRAME.0
+                | WS_MINIMIZEBOX.0
+                | WS_MAXIMIZEBOX.0
+                | WS_SYSMENU.0) as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, st & !strip);
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let exs = (WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0 | WS_EX_WINDOWEDGE.0) as isize;
+            let exs = (WS_EX_DLGMODALFRAME.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_STATICEDGE.0
+                | WS_EX_WINDOWEDGE.0) as isize;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !exs);
         }
         let _ = ShowWindow(hwnd, SW_RESTORE);
