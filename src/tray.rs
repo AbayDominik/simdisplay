@@ -135,7 +135,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     last_tip = tip;
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(250));
         }
     });
 }
