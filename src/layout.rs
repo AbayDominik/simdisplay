@@ -27,7 +27,7 @@ pub struct Profile {
 /// Windows reports scale relative to the *recommended* step:
 /// recommended index = -min_rel, current index = recommended + cur_rel.
 pub fn percent_from_rel(min_rel: i32, cur_rel: i32) -> Result<u32> {
-    let idx = -min_rel + cur_rel;
+    let idx = -i64::from(min_rel) + i64::from(cur_rel);
     usize::try_from(idx)
         .ok()
         .and_then(|i| DPI_VALS.get(i).copied())
@@ -39,17 +39,17 @@ pub fn rel_for_percent(percent: u32, min_rel: i32, max_rel: i32) -> Result<i32> 
     let target = DPI_VALS
         .iter()
         .position(|&v| v == percent)
-        .ok_or_else(|| anyhow!("{percent}% is not a Windows scale step"))? as i32;
-    let recommended = -min_rel;
+        .ok_or_else(|| anyhow!("{percent}% is not a Windows scale step"))? as i64;
+    let recommended = -i64::from(min_rel);
     let rel = target - recommended;
-    if rel < min_rel || rel > max_rel {
-        let max_pct = usize::try_from(recommended + max_rel)
+    if rel < i64::from(min_rel) || rel > i64::from(max_rel) {
+        let max_pct = usize::try_from(recommended + i64::from(max_rel))
             .ok()
             .and_then(|i| DPI_VALS.get(i).copied())
             .unwrap_or(100);
         bail!("{percent}% not supported on this monitor right now (max {max_pct}%)");
     }
-    Ok(rel)
+    i32::try_from(rel).map_err(|_| anyhow!("scale offset is outside the supported range"))
 }
 
 /// Three monitors side by side at w x h, middle one at 0,0 (primary), 100% scale.
@@ -62,9 +62,18 @@ pub fn sim_triple_layout(
     if current.len() != 3 {
         bail!("need exactly 3 active monitors, found {}", current.len());
     }
+    if w == 0 || h == 0 {
+        bail!("monitor dimensions must be greater than zero");
+    }
+    let w_i32 =
+        i32::try_from(w).map_err(|_| anyhow!("monitor width exceeds the coordinate range"))?;
+    i32::try_from(h).map_err(|_| anyhow!("monitor height exceeds the coordinate range"))?;
+    if w_i32 > i32::MAX / 2 {
+        bail!("monitor width is too large for a three-display layout");
+    }
     let mut v = current.to_vec();
     v.sort_by_key(|m| m.x);
-    let xs = [-(w as i32), 0, w as i32];
+    let xs = [-w_i32, 0, w_i32];
     Ok(v.into_iter()
         .zip(xs)
         .map(|(m, x)| MonitorState {
@@ -81,11 +90,22 @@ pub fn sim_triple_layout(
 
 /// Bounding box (x, y, w, h) of a set of monitors.
 pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
-    let x0 = m.iter().map(|m| m.x).min()?;
-    let y0 = m.iter().map(|m| m.y).min()?;
-    let x1 = m.iter().map(|m| m.x + m.width as i32).max()?;
-    let y1 = m.iter().map(|m| m.y + m.height as i32).max()?;
-    Some((x0, y0, x1 - x0, y1 - y0))
+    let x0 = m.iter().map(|m| i64::from(m.x)).min()?;
+    let y0 = m.iter().map(|m| i64::from(m.y)).min()?;
+    let x1 = m
+        .iter()
+        .map(|m| i64::from(m.x) + i64::from(m.width))
+        .max()?;
+    let y1 = m
+        .iter()
+        .map(|m| i64::from(m.y) + i64::from(m.height))
+        .max()?;
+    Some((
+        i32::try_from(x0).ok()?,
+        i32::try_from(y0).ok()?,
+        i32::try_from(x1 - x0).ok()?,
+        i32::try_from(y1 - y0).ok()?,
+    ))
 }
 
 /// True when every wanted monitor already looks exactly like this
@@ -154,9 +174,18 @@ mod tests {
     }
 
     #[test]
+    fn triple_rejects_invalid_dimensions() {
+        assert!(sim_triple_layout(&desktop(), 0, 1080, 240).is_err());
+        assert!(sim_triple_layout(&desktop(), 1920, 0, 240).is_err());
+        assert!(sim_triple_layout(&desktop(), u32::MAX, 1080, 240).is_err());
+        assert!(sim_triple_layout(&desktop(), i32::MAX as u32, 1080, 240).is_err());
+    }
+
+    #[test]
     fn bbox_desktop() {
         assert_eq!(bounding_box(&desktop()), Some((-1920, 0, 6400, 1440)));
         assert_eq!(bounding_box(&[]), None);
+        assert_eq!(bounding_box(&[mon("edge", i32::MAX, 1, 1, 60, 100)]), None);
     }
 
     #[test]
@@ -193,6 +222,7 @@ mod tests {
         assert_eq!(rel_for_percent(100, 0, 2).unwrap(), 0);
         assert_eq!(rel_for_percent(125, 0, 2).unwrap(), 1);
         assert!(percent_from_rel(0, -1).is_err());
+        assert!(percent_from_rel(i32::MIN, 0).is_err());
     }
 
     #[test]

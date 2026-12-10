@@ -197,10 +197,8 @@ pub fn load() -> Result<Config> {
     // import profiles saved by milestone 1
     let old = dir()?.join("profiles.json");
     if old.exists() {
-        if let Ok(m) = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(old)?)
-        {
-            c.profiles = m;
-        }
+        c.profiles = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(&old)?)
+            .with_context(|| format!("reading legacy profiles from {}", old.display()))?;
     }
     Ok(c)
 }
