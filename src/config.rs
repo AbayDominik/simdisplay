@@ -17,6 +17,14 @@ fn delay_default() -> u64 {
     3000
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    English,
+    Hungarian,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct WindowRule {
     #[serde(default = "yes")]
@@ -110,6 +118,8 @@ impl Default for FullscreenCfg {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default)]
+    pub language: Language,
     pub profiles: BTreeMap<String, Profile>,
     pub rules: Vec<Rule>,
     pub watcher_enabled: bool,
@@ -126,6 +136,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            language: Language::English,
             profiles: BTreeMap::new(),
             rules: vec![],
             watcher_enabled: true,
@@ -309,5 +320,22 @@ mod tests {
         assert_eq!(fs::read(&backups[0]).unwrap(), invalid);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_without_language_keeps_english_default() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.language, Language::English);
+    }
+
+    #[test]
+    fn selected_language_round_trips_through_config() {
+        let config = Config {
+            language: Language::Hungarian,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.language, Language::Hungarian);
     }
 }

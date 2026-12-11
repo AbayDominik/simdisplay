@@ -37,11 +37,17 @@ for 64-bit Windows.
 2. Open **Display layouts** and capture your normal layout as `desktop`.
 3. If you have three monitors, create a triple profile such as `sim`. Choose a
    resolution and refresh rate supported by all three, then check its preview.
-4. Open **Game rules** and add a rule using the process name shown in Task
-   Manager's **Details** tab. Select a layout and configure window spanning or
-   monitor isolation if needed.
+4. Open **Game rules**, browse to the game's `.exe`, select a layout, and
+   configure window spanning or monitor isolation if needed. A separate
+   optional launch target lets the app start the game or a Steam URL.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
+
+For **Fullscreen automation**, add exception executables with the file picker
+and remove exceptions individually. Game rules, fullscreen exceptions, and
+their settings are saved to the per-user configuration. Choose **Magyar**
+under **Settings > Language** to switch the interface to Hungarian; this
+preference is saved as well.
 
 If a game runs as administrator, Sim Display may also need to be restarted as
 administrator to control its window.
