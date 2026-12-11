@@ -36,5 +36,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/sim-display-setup.exe
-            sim-display-portable-windows-x64.zip
-            sim-display-checksums.sha256
+            dist/sim-display-portable-windows-x64.zip
+            dist/sim-display-checksums.sha256
