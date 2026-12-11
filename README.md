@@ -15,7 +15,8 @@ command-line tool.
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
 - Automatically apply or manually trigger a saved window-resize rule for a game.
-- Restore the previous display configuration when a game exits or loses focus.
+- Restore the previous display configuration when a game exits, with an
+  optional restore while it is in the background.
 
 Display-mode changes can cause the screens to blink briefly. Keep the recovery
 option in the tray menu available while testing a new profile.
@@ -54,11 +55,12 @@ for 64-bit Windows.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
 
-For **Fullscreen automation**, choose to detect all fullscreen apps or only
-selected executables; exceptions are always ignored. Add or remove executables
-with the file pickers. You can also choose whether Alt-Tab restores displays
-immediately or keeps them off until the fullscreen game exits. These settings
-are saved to the per-user configuration. Choose **Magyar**
+Open **Fullscreen automation** in the Workspace navigation. Choose to detect
+every fullscreen app or only enabled game rules you add; each game can be
+enabled or disabled without deleting its rule, and exceptions are always
+ignored. You can also choose whether Alt-Tab restores displays immediately or
+keeps them off until the fullscreen game exits. These settings are saved to
+the per-user configuration. Choose **Magyar**
 under **Settings > Language** to switch the interface to Hungarian; this
 preference is saved as well.
 
@@ -129,6 +131,11 @@ using them automatically.
 On a clean Windows x64 account, install both the setup executable and portable
 ZIP without Rust installed. Check first launch, tray behavior, saved settings
 after restart, and that uninstall leaves the per-user configuration intact.
+For tray-idle CPU regression testing, start Sim Display, hide it to the tray,
+move the pointer over the tray icon and away again, then leave it idle for at
+least 30 seconds. Record CPU before and after right-clicking the icon and
+dismissing its menu; opening and closing the menu should not be required to
+stop background CPU activity.
 Test profile capture/apply/restore and recovery, then exercise game start,
 fullscreen detection, alt-tab, game exit, exceptions, and failed launches.
 Confirm the profile overwrite/delete protections and both language settings.

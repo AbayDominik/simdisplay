@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 use eframe::egui;
-use sim_display::config::{self, Config, Language, Rule, WindowRule};
+use sim_display::config::{self, Config, FullscreenRule, Language, Rule, WindowRule};
 use sim_display::display::{self, MonitorState, Profile};
 use sim_display::engine::{self, Cmd, SharedRef};
 use sim_display::layout;
@@ -439,6 +439,10 @@ impl eframe::App for App {
                     (Page::Layouts, i18n::text(language, "Display layouts")),
                     (Page::Games, i18n::text(language, "Game rules")),
                     (Page::WindowSizing, i18n::text(language, "Window sizing")),
+                    (
+                        Page::Automation,
+                        i18n::text(language, "Fullscreen automation"),
+                    ),
                 ] {
                     if ui
                         .selectable_label(self.page == page, label)
@@ -462,10 +466,6 @@ impl eframe::App for App {
                 ui.add_space(12.0);
                 ui.small(i18n::text(language, "PREFERENCES"));
                 for (page, label) in [
-                    (
-                        Page::Automation,
-                        i18n::text(language, "Fullscreen automation"),
-                    ),
                     (Page::Settings, i18n::text(language, "Settings")),
                     (Page::Activity, i18n::text(language, "Activity log")),
                 ] {
@@ -639,6 +639,12 @@ impl eframe::App for App {
                         }
                         if ui.button(i18n::text(language, "Configure game rules")).clicked() {
                             self.page = Page::Games;
+                        }
+                        if ui
+                            .button(i18n::text(language, "Set up fullscreen automation"))
+                            .clicked()
+                        {
+                            self.page = Page::Automation;
                         }
                         if !elevated {
                             ui.label(i18n::text(language, "Some games may need administrator access."));
@@ -833,12 +839,12 @@ impl eframe::App for App {
                         if restore_on_alt_tab != fs.restore_on_alt_tab {
                             modify(&sh, |c| c.fullscreen.restore_on_alt_tab = restore_on_alt_tab);
                         }
-                        ui.label(i18n::text(language, "Fullscreen game detection"));
+                        ui.label(i18n::text(language, "What should trigger fullscreen automation?"));
                         let mut only_selected = fs.only_selected;
                         ui.radio_value(
                             &mut only_selected,
                             false,
-                            i18n::text(language, "Detect all fullscreen apps"),
+                            i18n::text(language, "Every fullscreen app"),
                         )
                         .on_hover_text(i18n::text(
                             language,
@@ -847,41 +853,99 @@ impl eframe::App for App {
                         ui.radio_value(
                             &mut only_selected,
                             true,
-                            i18n::text(language, "Detect selected executables only"),
+                            i18n::text(language, "Only games with rules I add"),
                         )
                         .on_hover_text(i18n::text(
                             language,
-                            "Only selected executables can trigger isolation. Entries under Exceptions are still ignored.",
+                            "Only enabled games in the list below can trigger isolation. Entries under Exceptions are still ignored.",
                         ));
                         if only_selected != fs.only_selected {
                             modify(&sh, |c| c.fullscreen.only_selected = only_selected);
                         }
                         if fs.only_selected {
                             ui.horizontal(|ui| {
-                                ui.label(i18n::text(language, "Selected games"));
-                                if ui.button(i18n::text(language, "Add game executable…"))
+                                ui.heading(i18n::text(language, "Fullscreen game rules"));
+                                if ui.button(i18n::text(language, "Add game rule…"))
+                                    .on_hover_text(i18n::text(
+                                        language,
+                                        "Choose a game's executable and add it to the fullscreen detection rules.",
+                                    ))
                                     .clicked()
                                 {
                                     if let Some(path) = pick_executable(language) {
                                         if let Some(name) = process_name(&path.to_string_lossy()) {
-                                            if !fs.include.iter().any(|entry| entry.eq_ignore_ascii_case(&name)) {
-                                                modify(&sh, move |c| c.fullscreen.include.push(name));
+                                            let already_added = fs.rules.iter().any(|rule| rule.exe.eq_ignore_ascii_case(&name));
+                                            if !already_added {
+                                                modify(&sh, move |c| {
+                                                    c.fullscreen.include.retain(|entry| !entry.eq_ignore_ascii_case(&name));
+                                                    c.fullscreen.rules.push(FullscreenRule { exe: name, enabled: true });
+                                                });
                                             }
                                         }
                                     }
                                 }
                             });
-                            if fs.include.is_empty() {
-                                ui.small(i18n::text(language, "No games selected yet. Add an executable to enable selected-game detection."));
+                            ui.small(i18n::text(
+                                language,
+                                "Only checked games can trigger fullscreen monitor switching. You can turn rules off without deleting them.",
+                            ));
+                            if fs.rules.is_empty() && fs.include.is_empty() {
+                                ui.label(i18n::text(language, "No fullscreen game rules yet. Add a game rule to get started."));
+                            } else if fs.include.is_empty()
+                                && !fs.rules.iter().any(|rule| rule.enabled)
+                            {
+                                ui.colored_label(
+                                    egui::Color32::LIGHT_RED,
+                                    i18n::text(language, "All fullscreen game rules are disabled."),
+                                );
+                            }
+                            for (index, rule) in fs.rules.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let mut enabled = rule.enabled;
+                                    if ui.checkbox(&mut enabled, "")
+                                        .on_hover_text(i18n::text(language, "Enable or disable this game's fullscreen detection rule."))
+                                        .changed()
+                                    {
+                                        modify(&sh, move |c| {
+                                            if let Some(rule) = c.fullscreen.rules.get_mut(index) {
+                                                rule.enabled = enabled;
+                                            }
+                                        });
+                                    }
+                                    ui.strong(&rule.exe);
+                                    if ui.button(i18n::text(language, "Remove rule"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Remove this game's fullscreen detection rule.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        modify(&sh, move |c| {
+                                            if index < c.fullscreen.rules.len() {
+                                                c.fullscreen.rules.remove(index);
+                                            }
+                                        });
+                                    }
+                                });
                             }
                             for (index, exe) in fs.include.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.label(exe);
-                                    if ui.button(i18n::text(language, "Remove"))
-                                        .on_hover_text(i18n::text(
-                                            language,
-                                            "Remove this executable from selected-game detection.",
-                                        ))
+                                    if ui.button(i18n::text(language, "Convert to game rule"))
+                                        .clicked()
+                                    {
+                                        let name = exe.clone();
+                                        modify(&sh, move |c| {
+                                            if index < c.fullscreen.include.len() {
+                                                c.fullscreen.include.remove(index);
+                                                if !c.fullscreen.rules.iter().any(|rule| rule.exe.eq_ignore_ascii_case(&name)) {
+                                                    c.fullscreen.rules.push(FullscreenRule { exe: name, enabled: true });
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if ui.button(i18n::text(language, "Remove rule"))
+                                        .on_hover_text(i18n::text(language, "Remove this game's fullscreen detection rule."))
                                         .clicked()
                                     {
                                         modify(&sh, move |c| {

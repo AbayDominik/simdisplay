@@ -43,14 +43,23 @@ fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
 }
 
 fn fullscreen_process_allowed(cfg: &FullscreenCfg, exe: &str) -> bool {
-    !cfg.exclude
+    if cfg
+        .exclude
         .iter()
         .any(|entry| entry.eq_ignore_ascii_case(exe))
-        && (!cfg.only_selected
-            || cfg
-                .include
-                .iter()
-                .any(|entry| entry.eq_ignore_ascii_case(exe)))
+    {
+        return false;
+    }
+    if !cfg.only_selected {
+        return true;
+    }
+    cfg.rules
+        .iter()
+        .any(|rule| rule.enabled && rule.exe.eq_ignore_ascii_case(exe))
+        || cfg
+            .include
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(exe))
 }
 
 pub struct Shared {
@@ -994,6 +1003,7 @@ pub fn spawn(sh: SharedRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::FullscreenRule;
 
     fn shared() -> SharedRef {
         Arc::new(Mutex::new(Shared {
@@ -1108,10 +1118,18 @@ mod tests {
         assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
 
         cfg.only_selected = true;
-        cfg.include = vec!["GAME.EXE".into()];
+        cfg.rules = vec![FullscreenRule {
+            exe: "GAME.EXE".into(),
+            enabled: true,
+        }];
         assert!(fullscreen_process_allowed(&cfg, "game.exe"));
         assert!(!fullscreen_process_allowed(&cfg, "other.exe"));
         assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
+
+        cfg.rules[0].enabled = false;
+        assert!(!fullscreen_process_allowed(&cfg, "game.exe"));
+        cfg.include = vec!["legacy.exe".into()];
+        assert!(fullscreen_process_allowed(&cfg, "legacy.exe"));
     }
 
     #[test]
