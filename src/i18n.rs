@@ -28,7 +28,11 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "WORKSPACE" => "MUNKATERÜLET",
         "PREFERENCES" => "BEÁLLÍTÁSOK",
         "Quit" => "Kilépés",
+        "Open Sim Display" => "Sim Display megnyitása",
         "Restore displays" => "Kijelzők visszaállítása",
+        "Enable all monitors / restore layout" => {
+            "Összes kijelző engedélyezése / elrendezés visszaállítása"
+        }
         "Set up your first display profile" => "Állítsd be az első kijelzőprofilt",
         "No Rust or command-line setup is needed. Start here:" => {
             "Nincs szükség Rustra vagy parancssorra. Kezdd itt:"
@@ -204,6 +208,10 @@ mod tests {
     fn english_is_the_fallback_and_hungarian_labels_are_available() {
         assert_eq!(text(Language::English, "Settings"), "Settings");
         assert_eq!(text(Language::Hungarian, "Settings"), "Beállítások");
+        assert_eq!(
+            text(Language::Hungarian, "Open Sim Display"),
+            "Sim Display megnyitása"
+        );
         assert_eq!(text(Language::Hungarian, "untranslated"), "untranslated");
         assert_eq!(status(Language::Hungarian, "idle"), "Készenlét");
         assert_eq!(

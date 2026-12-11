@@ -986,7 +986,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(i18n::text(language, "Game executable:"));
                     ui.text_edit_singleline(&mut self.rule_exe);
-                    if ui.button("Browse…").clicked() {
+                    if ui.button(i18n::text(language, "Browse…")).clicked() {
                         if let Some(path) = pick_executable() {
                             if let Some(name) = process_name(&path.to_string_lossy()) {
                                 self.rule_exe = name;
@@ -1006,7 +1006,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(i18n::text(language, "launch target (optional):"));
                     ui.text_edit_singleline(&mut self.rule_launch);
-                    if ui.button("Browse…").clicked() {
+                    if ui.button(i18n::text(language, "Browse…")).clicked() {
                         if let Some(path) = pick_executable() {
                             self.rule_launch = path.to_string_lossy().into_owned();
                         }
