@@ -55,11 +55,12 @@ for 64-bit Windows.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
 
-For **Fullscreen automation**, choose to detect all fullscreen apps or only
-selected executables; exceptions are always ignored. Add or remove executables
-with the file pickers. You can also choose whether Alt-Tab restores displays
-immediately or keeps them off until the fullscreen game exits. These settings
-are saved to the per-user configuration. Choose **Magyar**
+Open **Fullscreen automation** in the Workspace navigation. Choose to detect
+every fullscreen app or only enabled game rules you add; each game can be
+enabled or disabled without deleting its rule, and exceptions are always
+ignored. You can also choose whether Alt-Tab restores displays immediately or
+keeps them off until the fullscreen game exits. These settings are saved to
+the per-user configuration. Choose **Magyar**
 under **Settings > Language** to switch the interface to Hungarian; this
 preference is saved as well.
 
