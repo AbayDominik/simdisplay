@@ -9,7 +9,7 @@ command-line tool.
 - Capture and apply monitor profiles, including resolution, refresh rate,
   position, and scaling.
 - Create a three-monitor side-by-side profile for a sim-racing setup.
-- Confirm before replacing an existing saved display profile.
+- Confirm before replacing or deleting a saved display profile.
 - Prevent deleting a profile while a game rule still uses it.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
@@ -98,6 +98,22 @@ Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 The app is licensed under GPL-3.0. Display mode changes may briefly blank or
 rearrange screens. Keep a recovery path available and test profiles before
 using them automatically.
+
+## Before a public release
+
+On a clean Windows x64 account, install both the setup executable and portable
+ZIP without Rust installed. Check first launch, tray behavior, saved settings
+after restart, and that uninstall leaves the per-user configuration intact.
+Test profile capture/apply/restore and recovery, then exercise game start,
+fullscreen detection, alt-tab, game exit, exceptions, and failed launches.
+Confirm the profile overwrite/delete protections and both language settings.
+
+Measure gaming impact with repeatable runs of the same scene with Sim Display
+closed, idle, and monitoring a game. Record frame times, average and 1% low
+FPS, CPU, and memory for the tested hardware; do not promise zero impact
+without measurements. Before tagging, verify the release tag matches the
+version in `Cargo.toml`, download and verify the published checksum, and keep
+the unsigned-installer SmartScreen warning in the release notes.
 
 ## Build from source (developers only)
 
