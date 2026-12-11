@@ -366,8 +366,8 @@ impl App {
         self.rect = default_window_rect(&self.monitors);
     }
 
-    fn hide_to_tray(&self) {
-        sys::hide_main_window();
+    fn hide_to_tray(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         if let Err(error) = sys::trim_working_set() {
             engine::log(
                 &self.shared,
@@ -390,7 +390,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        ctx.request_repaint_after(idle_repaint_interval(sys::main_window_visible(), focused));
+        let mut visible = sys::main_window_visible();
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
             && self.last_monitor_refresh.elapsed() >= MONITOR_REFRESH_INTERVAL
@@ -413,17 +413,20 @@ impl eframe::App for App {
         // close button hides to the tray (only if the tray icon exists)
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray();
+            self.hide_to_tray(ctx);
+            visible = false;
         }
         // "start hidden": wait for the tray icon, then hide
         if let Some(t) = self.hide_pending {
             if tray_ok {
-                self.hide_to_tray();
+                self.hide_to_tray(ctx);
                 self.hide_pending = None;
+                visible = false;
             } else if t.elapsed() > Duration::from_secs(4) {
                 self.hide_pending = None;
             }
         }
+        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
 
         egui::SidePanel::left("sim-display-navigation")
             .resizable(false)
@@ -1654,6 +1657,7 @@ impl eframe::App for App {
 
 fn main() -> Result<(), eframe::Error> {
     sim_display::init_process();
+    sim_display::cpu_diag::register_current_thread("gui");
     let args: Vec<String> = std::env::args().collect();
     let tray_flag = args.iter().any(|a| a == "--tray");
     let elevated_restart = args.iter().any(|a| a == "--elevated");
@@ -1667,7 +1671,9 @@ fn main() -> Result<(), eframe::Error> {
     let start_hidden = tray_flag || engine::lock(&shared).cfg.start_hidden;
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
-    tray::spawn(shared.clone(), tray_ok.clone());
+    let gui_context = Arc::new(std::sync::Mutex::new(None));
+    tray::spawn(shared.clone(), tray_ok.clone(), gui_context.clone());
+    sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1679,6 +1685,9 @@ fn main() -> Result<(), eframe::Error> {
         sys::WINDOW_TITLE,
         opts,
         Box::new(move |cc| {
+            *gui_context
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(cc.egui_ctx.clone());
             let mut visuals = egui::Visuals::dark();
             visuals.selection.bg_fill = egui::Color32::from_rgb(34, 111, 101);
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
