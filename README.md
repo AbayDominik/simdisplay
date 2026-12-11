@@ -9,6 +9,8 @@ command-line tool.
 - Capture and apply monitor profiles, including resolution, refresh rate,
   position, and scaling.
 - Create a three-monitor side-by-side profile for a sim-racing setup.
+- Confirm before replacing or deleting a saved display profile.
+- Prevent deleting a profile while a game rule still uses it.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
@@ -37,11 +39,17 @@ for 64-bit Windows.
 2. Open **Display layouts** and capture your normal layout as `desktop`.
 3. If you have three monitors, create a triple profile such as `sim`. Choose a
    resolution and refresh rate supported by all three, then check its preview.
-4. Open **Game rules** and add a rule using the process name shown in Task
-   Manager's **Details** tab. Select a layout and configure window spanning or
-   monitor isolation if needed.
+4. Open **Game rules**, browse to the game's `.exe`, select a layout, and
+   configure window spanning or monitor isolation if needed. A separate
+   optional launch target lets the app start the game or a Steam URL.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
+
+For **Fullscreen automation**, add exception executables with the file picker
+and remove exceptions individually. Game rules, fullscreen exceptions, and
+their settings are saved to the per-user configuration. Choose **Magyar**
+under **Settings > Language** to switch the interface to Hungarian; this
+preference is saved as well.
 
 If a game runs as administrator, Sim Display may also need to be restarted as
 administrator to control its window.
@@ -78,9 +86,11 @@ instead of polling processes and focus. With automation enabled, process checks
 run once per second by default, while focus checks run only when needed for
 fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
 per second while focused and every ten seconds while unfocused; input still
-triggers immediate updates. It draws its own window, not game frames. Like any
-running app, it still uses some CPU and memory, but it does not add work to a
-game's rendering loop.
+triggers immediate updates. Live monitor details refresh at most every ten
+seconds while the window is focused on the Overview or Display layouts page;
+the Refresh button updates them immediately. It draws its own window, not game
+frames. Like any running app, it still uses some CPU and memory, but it does
+not add work to a game's rendering loop.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
@@ -88,6 +98,22 @@ Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 The app is licensed under GPL-3.0. Display mode changes may briefly blank or
 rearrange screens. Keep a recovery path available and test profiles before
 using them automatically.
+
+## Before a public release
+
+On a clean Windows x64 account, install both the setup executable and portable
+ZIP without Rust installed. Check first launch, tray behavior, saved settings
+after restart, and that uninstall leaves the per-user configuration intact.
+Test profile capture/apply/restore and recovery, then exercise game start,
+fullscreen detection, alt-tab, game exit, exceptions, and failed launches.
+Confirm the profile overwrite/delete protections and both language settings.
+
+Measure gaming impact with repeatable runs of the same scene with Sim Display
+closed, idle, and monitoring a game. Record frame times, average and 1% low
+FPS, CPU, and memory for the tested hardware; do not promise zero impact
+without measurements. Before tagging, verify the release tag matches the
+version in `Cargo.toml`, download and verify the published checksum, and keep
+the unsigned-installer SmartScreen warning in the release notes.
 
 ## Build from source (developers only)
 
