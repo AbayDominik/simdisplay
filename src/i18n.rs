@@ -159,6 +159,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "restore when I alt-tab away" => "Visszaállítás Alt-Tab használatakor",
         "window" => "Ablak",
         "no window rule" => "nincs ablakbeállítás",
+        "no layout change" => "nincs elrendezésváltás",
         "span all monitors" => "kiterjesztés az összes kijelzőre",
         "custom rect" => "egyéni téglalap",
         "borderless" => "Keret nélkül",
@@ -211,6 +212,10 @@ mod tests {
         assert_eq!(
             text(Language::Hungarian, "Open Sim Display"),
             "Sim Display megnyitása"
+        );
+        assert_eq!(
+            text(Language::Hungarian, "no layout change"),
+            "nincs elrendezésváltás"
         );
         assert_eq!(text(Language::Hungarian, "untranslated"), "untranslated");
         assert_eq!(status(Language::Hungarian, "idle"), "Készenlét");

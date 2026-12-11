@@ -842,10 +842,12 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(i18n::text(language, "Save current as"));
                     ui.text_edit_singleline(&mut self.cap_name);
-                    if ui.button(i18n::text(language, "Capture current layout")).clicked() && !self.cap_name.is_empty() {
+                    if ui.button(i18n::text(language, "Capture current layout")).clicked()
+                        && !self.cap_name.trim().is_empty()
+                    {
                         match display::capture() {
                             Ok(m) => {
-                                let n = self.cap_name.clone();
+                                let n = self.cap_name.trim().to_string();
                                 self.save_or_confirm_profile(
                                     &sh,
                                     &cfg,
@@ -866,8 +868,15 @@ impl eframe::App for App {
                     ui.label("x");
                     ui.add(egui::DragValue::new(&mut self.sim_h).range(480..=4320));
                     ui.add(egui::DragValue::new(&mut self.sim_hz).suffix(" Hz").range(30..=500));
-                    if ui.button(i18n::text(language, "Create triple from current monitors")).clicked() && !self.sim_name.is_empty() {
-                        match display::sim_triple(&self.sim_name, self.sim_w, self.sim_h, self.sim_hz) {
+                    if ui.button(i18n::text(language, "Create triple from current monitors")).clicked()
+                        && !self.sim_name.trim().is_empty()
+                    {
+                        match display::sim_triple(
+                            self.sim_name.trim(),
+                            self.sim_w,
+                            self.sim_h,
+                            self.sim_hz,
+                        ) {
                             Ok(p) => {
                                 self.save_or_confirm_profile(&sh, &cfg, p);
                             }
@@ -995,7 +1004,11 @@ impl eframe::App for App {
                         }
                     }
                     egui::ComboBox::from_label(i18n::text(language, "profile"))
-                        .selected_text(if self.rule_profile.is_empty() { "(no layout change)".to_string() } else { self.rule_profile.clone() })
+                        .selected_text(if self.rule_profile.is_empty() {
+                            i18n::text(language, "(no layout change)").to_string()
+                        } else {
+                            self.rule_profile.clone()
+                        })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.rule_profile, String::new(), i18n::text(language, "(no layout change)"));
                             for n in cfg.profiles.keys() {
