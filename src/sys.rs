@@ -90,7 +90,7 @@ pub fn restart_as_admin() -> Result<()> {
 }
 
 /// Returns true if we are the only instance. With `wait`, retry for a few seconds
-/// (used when an old instance is just shutting down for an elevated restart or reopen).
+/// (used when an old instance is just shutting down for an elevated restart).
 pub fn single_instance(wait: bool) -> bool {
     let tries = if wait { 24 } else { 1 };
     for i in 0..tries {
@@ -111,36 +111,30 @@ pub fn single_instance(wait: bool) -> bool {
 }
 
 struct Find {
-    pid: Option<u32>,
+    pid: u32,
     title: Vec<u16>,
     found: Option<HWND>,
 }
 
 unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let f = &mut *(lparam.0 as *mut Find);
+    let mut wp = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut wp));
+    if wp != f.pid {
+        return TRUE;
+    }
     let mut buf = [0u16; 64];
     let n = GetWindowTextW(hwnd, &mut buf);
     if n > 0 && buf[..n as usize] == f.title[..] {
-        if let Some(p) = f.pid {
-            let mut wp = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut wp));
-            if wp != p {
-                return TRUE;
-            }
-        }
         f.found = Some(hwnd);
         return FALSE;
     }
     TRUE
 }
 
-fn find_window(own_process_only: bool) -> Option<HWND> {
+fn find_own_window() -> Option<HWND> {
     let mut f = Find {
-        pid: if own_process_only {
-            Some(std::process::id())
-        } else {
-            None
-        },
+        pid: std::process::id(),
         title: WINDOW_TITLE.encode_utf16().collect(),
         found: None,
     };
@@ -151,11 +145,11 @@ fn find_window(own_process_only: bool) -> Option<HWND> {
 }
 
 pub fn has_main_window() -> bool {
-    find_window(true).is_some()
+    find_own_window().is_some()
 }
 
 pub fn main_window_visible() -> bool {
-    find_window(true).is_some_and(|window| unsafe {
+    find_own_window().is_some_and(|window| unsafe {
         IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
     })
 }
@@ -167,34 +161,50 @@ pub fn trim_working_set() -> Result<()> {
     Ok(())
 }
 
-/// Show + focus the main window. `own` = this process, otherwise another running instance.
+/// Show + focus the main window. `own` = this process, otherwise wake the running tray instance.
 pub fn show_main_window(own: bool) {
-    if let Some(h) = find_window(own) {
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
+    if own {
+        if let Some(h) = find_own_window() {
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
         }
         return;
     }
-    if !own {
-        if let Ok(tray_hwnd) =
-            unsafe { FindWindowW(w!("SimDisplayTrayWindowClass"), w!("Sim Display Tray")) }
-        {
-            unsafe {
-                let _ = PostMessageW(
-                    tray_hwnd,
-                    crate::tray::TRAY_OPEN_GUI_MESSAGE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+    if let Ok(tray_hwnd) =
+        unsafe { FindWindowW(w!("SimDisplayTrayWindowClass"), w!("Sim Display Tray")) }
+    {
+        unsafe {
+            let _ = PostMessageW(
+                tray_hwnd,
+                crate::tray::TRAY_OPEN_GUI_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Notify a running tray instance (if present) that config or display state changed externally.
+pub fn notify_tray_sync() {
+    if let Ok(tray_hwnd) =
+        unsafe { FindWindowW(w!("SimDisplayTrayWindowClass"), w!("Sim Display Tray")) }
+    {
+        unsafe {
+            let _ = PostMessageW(
+                tray_hwnd,
+                crate::tray::TRAY_SYNC_CONFIG_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
 
 pub fn hide_main_window() {
-    if let Some(h) = find_window(true) {
+    if let Some(h) = find_own_window() {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -202,7 +212,7 @@ pub fn hide_main_window() {
 }
 
 pub fn idle_message_loop() -> ! {
-    if let Some(h) = find_window(true) {
+    if let Some(h) = find_own_window() {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
             let _ = DestroyWindow(h);

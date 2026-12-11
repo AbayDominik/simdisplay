@@ -9,9 +9,10 @@ use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -19,6 +20,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ALT_TAB_HOOK_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
+
+static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fg_hook_active(active: bool) {
+    FG_HOOK_ACTIVE.store(active, Ordering::Relaxed);
+}
 
 pub enum Cmd {
     /// Apply a saved profile now.
@@ -71,6 +79,7 @@ pub struct Shared {
     pub elevated: bool,
     wake: Arc<Condvar>,
     wake_revision: u64,
+    pub config_saved_revision: u64,
 }
 pub type SharedRef = Arc<Mutex<Shared>>;
 
@@ -120,6 +129,7 @@ pub fn new_shared() -> SharedRef {
         elevated: sys::is_elevated(),
         wake: Arc::new(Condvar::new()),
         wake_revision: 0,
+        config_saved_revision: 0,
     }));
     if let Some(error) = load_error {
         log(
@@ -208,6 +218,7 @@ fn active_focus_action(
 }
 
 struct AutoIso {
+    exe: String,
     pid: u32,
     away_since: Option<Instant>,
 }
@@ -246,6 +257,19 @@ fn processes() -> Result<Vec<(u32, String)>> {
     let _ = unsafe { CloseHandle(snap) };
     result?;
     Ok(out)
+}
+
+/// Capture `[x, y, width, height]` from the first visible window of any running process matching `exe`.
+pub fn capture_exe_window_rect(exe: &str) -> Result<Option<[i32; 4]>> {
+    let procs = processes()?;
+    for (pid, name) in procs {
+        if name.eq_ignore_ascii_case(exe) {
+            if let Some(rect) = window::capture_window_rect(pid) {
+                return Ok(Some(rect));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn read_revert() -> Option<Profile> {
@@ -341,6 +365,13 @@ fn isolate_keep(sh: &SharedRef, keep: Option<String>) -> bool {
     }
 }
 
+fn config_file_mtime() -> Option<SystemTime> {
+    config::config_path()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+}
+
 struct Engine {
     sh: SharedRef,
     active: Option<Active>,
@@ -351,6 +382,8 @@ struct Engine {
     last_scan: Option<Instant>,
     last_fg: Instant,
     retry_after: Option<Instant>,
+    last_cfg_mtime: Option<SystemTime>,
+    observed_saved_rev: u64,
 }
 
 fn should_scan_processes(cfg: &Config, tracked_work: bool) -> bool {
@@ -392,7 +425,11 @@ fn focus_poll_interval(
     let restoring_on_alt_tab = active_rule_restores_on_alt_tab == Some(true)
         || (auto_active && cfg.fullscreen.restore_on_alt_tab);
     Some(if restoring_on_alt_tab {
-        ALT_TAB_POLL_INTERVAL
+        if FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
+            ALT_TAB_HOOK_FALLBACK_INTERVAL
+        } else {
+            ALT_TAB_POLL_INTERVAL
+        }
     } else {
         FOCUS_POLL_INTERVAL
     })
@@ -418,6 +455,7 @@ fn next_poll_delay(
 
 impl Engine {
     fn new(sh: SharedRef) -> Self {
+        let saved_rev = lock(&sh).config_saved_revision;
         Engine {
             sh,
             active: None,
@@ -428,14 +466,35 @@ impl Engine {
             last_scan: None,
             last_fg: Instant::now(),
             retry_after: None,
+            last_cfg_mtime: config_file_mtime(),
+            observed_saved_rev: saved_rev,
+        }
+    }
+
+    /// Reload config.json if modified externally (e.g. via the CLI).
+    fn sync_external_config(&mut self) {
+        let saved_rev = lock(&self.sh).config_saved_revision;
+        if saved_rev != self.observed_saved_rev {
+            self.observed_saved_rev = saved_rev;
+            self.last_cfg_mtime = config_file_mtime();
+            return;
+        }
+        let current_mtime = config_file_mtime();
+        if current_mtime.is_some() && current_mtime != self.last_cfg_mtime {
+            self.last_cfg_mtime = current_mtime;
+            if let Ok(reloaded) = config::load() {
+                lock(&self.sh).cfg = reloaded;
+                log(&self.sh, "reloaded config.json after external change");
+            }
         }
     }
 
     /// Switch to the game layout: save the current one, apply the profile, switch other monitors off.
-    fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) {
+    /// Returns `true` only if all requested display changes succeeded.
+    fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
         let sh = &self.sh;
         if rule.wants_revert() && !save_revert(sh) {
-            return;
+            return false;
         }
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
@@ -444,24 +503,48 @@ impl Engine {
                     Ok(false) => log(sh, format!("'{}' was already active", rule.profile)),
                     Err(e) => {
                         log(sh, format!("apply failed: {e:#}"));
-                        return;
+                        return false;
                     }
                 },
                 None => {
                     log(sh, format!("profile '{}' does not exist", rule.profile));
-                    return;
+                    return false;
                 }
             }
         }
-        if rule.isolate && !isolate_keep(sh, rule.keep_monitor.clone()) && rule.wants_revert() {
-            revert(sh);
+        if rule.isolate && !isolate_keep(sh, rule.keep_monitor.clone()) {
+            if rule.wants_revert() {
+                revert(sh);
+            }
+            return false;
         }
+        true
     }
 
     fn leave_auto(&mut self) {
         revert(&self.sh);
         self.auto = None;
         self.cand = None;
+        set_status(&self.sh, "idle");
+    }
+
+    fn clear_tracked_on_watcher_disabled(&mut self) {
+        let should_revert = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.entered && a.rule.wants_revert())
+            || self.auto.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.rule.wants_revert());
+        self.active = None;
+        self.auto = None;
+        self.cand = None;
+        self.pending = None;
+        if should_revert {
+            revert(&self.sh);
+        }
         set_status(&self.sh, "idle");
     }
 
@@ -580,7 +663,9 @@ impl Engine {
                     }
                 }
                 log(&sh, format!("launching {exe}: switching displays first"));
-                self.enter(&rule, &cfg.profiles);
+                if !self.enter(&rule, &cfg.profiles) {
+                    return log(&sh, format!("launch aborted for {exe}: display switch failed"));
+                }
                 match sys::shell_open(&target) {
                     Ok(()) => {
                         log(&sh, format!("started {target}"));
@@ -608,23 +693,27 @@ impl Engine {
                 else {
                     return log(&sh, format!("rule {exe} has no window rule"));
                 };
-                let pid = match processes() {
+                let pids: Vec<u32> = match processes() {
                     Ok(processes) => processes
                         .into_iter()
-                        .find(|(_, n)| n.eq_ignore_ascii_case(&exe))
-                        .map(|(pid, _)| pid),
+                        .filter(|(_, n)| n.eq_ignore_ascii_case(&exe))
+                        .map(|(pid, _)| pid)
+                        .collect(),
                     Err(e) => {
                         return log(&sh, format!("could not find {exe} process: {e:#}"));
                     }
                 };
-                match pid {
-                    None => log(&sh, format!("{exe} is not running")),
-                    Some(pid) => match window::apply(pid, &w) {
-                        Ok(true) => log(&sh, "window rule applied"),
-                        Ok(false) => log(&sh, "no window found for that process yet"),
-                        Err(e) => log(&sh, format!("window rule failed: {e:#}")),
-                    },
+                if pids.is_empty() {
+                    return log(&sh, format!("{exe} is not running"));
                 }
+                for pid in pids {
+                    match window::apply(pid, &w) {
+                        Ok(true) => return log(&sh, "window rule applied"),
+                        Ok(false) => {}
+                        Err(e) => return log(&sh, format!("window rule failed: {e:#}")),
+                    }
+                }
+                log(&sh, "no window found for that process yet");
             }
         }
     }
@@ -649,8 +738,7 @@ impl Engine {
         let manually_reverted = pending_manual_revert.unwrap_or(false);
         let mut entered = launched_by_us && !manually_reverted;
         if !entered && !manually_reverted && !r.restore_on_alt_tab {
-            self.enter(r, &cfg.profiles);
-            entered = true;
+            entered = self.enter(r, &cfg.profiles);
         }
         set_status(
             &sh,
@@ -686,6 +774,18 @@ impl Engine {
 
         if let Some(mut a) = self.active.take() {
             if !self.names.contains_key(&a.pid) {
+                if let Some((new_pid, _)) = procs
+                    .iter()
+                    .find(|(pid, n)| *pid != a.pid && n.eq_ignore_ascii_case(&a.exe))
+                {
+                    log(&sh, format!("{} switched to pid {new_pid}", a.exe));
+                    a.pid = *new_pid;
+                    a.since = Instant::now();
+                    a.applies = 0;
+                    a.last_apply = None;
+                    self.active = Some(a);
+                    return;
+                }
                 log(&sh, format!("{} exited", a.exe));
                 if a.entered && a.rule.wants_revert() {
                     revert(&sh);
@@ -700,27 +800,43 @@ impl Engine {
                         .last_apply
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     if a.applies < 2 && ready && again {
-                        match window::apply(a.pid, &w) {
-                            Ok(true) => {
-                                a.applies += 1;
-                                a.last_apply = Some(Instant::now());
-                                log(
-                                    &sh,
-                                    format!("window rule applied to {} ({}/2)", a.exe, a.applies),
-                                );
+                        let mut candidate_pids = vec![a.pid];
+                        for (pid, name) in &procs {
+                            if *pid != a.pid && name.eq_ignore_ascii_case(&a.exe) {
+                                candidate_pids.push(*pid);
                             }
-                            Ok(false) => {
-                                if a.since.elapsed()
-                                    > Duration::from_millis(w.delay_ms) + Duration::from_secs(90)
-                                {
-                                    a.applies = 2;
-                                    log(&sh, "gave up: no game window found");
+                        }
+                        let mut applied_pid = None;
+                        let mut apply_err = None;
+                        for pid in candidate_pids {
+                            match window::apply(pid, &w) {
+                                Ok(true) => {
+                                    applied_pid = Some(pid);
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    apply_err = Some(e);
+                                    break;
                                 }
                             }
-                            Err(e) => {
-                                a.applies = 2;
-                                log(&sh, format!("window rule failed: {e:#}"));
-                            }
+                        }
+                        if let Some(pid) = applied_pid {
+                            a.pid = pid;
+                            a.applies += 1;
+                            a.last_apply = Some(Instant::now());
+                            log(
+                                &sh,
+                                format!("window rule applied to {} ({}/2)", a.exe, a.applies),
+                            );
+                        } else if let Some(e) = apply_err {
+                            a.applies = 2;
+                            log(&sh, format!("window rule failed: {e:#}"));
+                        } else if a.since.elapsed()
+                            > Duration::from_millis(w.delay_ms) + Duration::from_secs(90)
+                        {
+                            a.applies = 2;
+                            log(&sh, "gave up: no game window found");
                         }
                     }
                 }
@@ -729,10 +845,20 @@ impl Engine {
             return;
         }
 
-        if let Some(au) = &self.auto {
+        if let Some(mut au) = self.auto.take() {
             if !self.names.contains_key(&au.pid) {
-                log(&sh, "fullscreen game closed");
-                self.leave_auto();
+                if let Some((new_pid, _)) = procs
+                    .iter()
+                    .find(|(pid, n)| *pid != au.pid && n.eq_ignore_ascii_case(&au.exe))
+                {
+                    au.pid = *new_pid;
+                    self.auto = Some(au);
+                } else {
+                    log(&sh, "fullscreen game closed");
+                    self.leave_auto();
+                }
+            } else {
+                self.auto = Some(au);
             }
         }
 
@@ -756,7 +882,7 @@ impl Engine {
         }
     }
 
-    /// Several times per second: who has focus?
+    /// Several times per second (and immediately on foreground WinEvents): who has focus?
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
         let fg = focus::foreground();
@@ -765,15 +891,20 @@ impl Engine {
         // ---- a rule game is running ----
         if let Some(mut a) = self.active.take() {
             if let Some((_, fpid)) = fg {
-                let f = fpid == a.pid;
-                if f {
+                let same_exe = fpid == a.pid
+                    || self
+                        .names
+                        .get(&fpid)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&a.exe));
+                if same_exe {
+                    a.pid = fpid;
                     a.seen_focus = true;
                 }
-                if f != a.focus_state {
-                    a.focus_state = f;
+                if same_exe != a.focus_state {
+                    a.focus_state = same_exe;
                     a.focus_since = Instant::now();
                 }
-                match active_focus_action(&a, f, a.focus_since.elapsed() >= delay) {
+                match active_focus_action(&a, same_exe, a.focus_since.elapsed() >= delay) {
                     Some(ActiveFocusAction::Restore) => {
                         log(&sh, format!("{} lost focus - restoring layout", a.exe));
                         revert(&sh);
@@ -785,12 +916,13 @@ impl Engine {
                             &sh,
                             format!("{} has focus again - switching display", a.exe),
                         );
-                        self.enter(&a.rule, &cfg.profiles);
-                        a.entered = true;
-                        a.since = Instant::now();
-                        a.applies = 0;
-                        a.last_apply = None;
-                        set_status(&sh, format!("game running: {}", a.exe));
+                        if self.enter(&a.rule, &cfg.profiles) {
+                            a.entered = true;
+                            a.since = Instant::now();
+                            a.applies = 0;
+                            a.last_apply = None;
+                            set_status(&sh, format!("game running: {}", a.exe));
+                        }
                     }
                     None => {}
                 }
@@ -814,7 +946,13 @@ impl Engine {
         if let Some(mut au) = self.auto.take() {
             if cfg.fullscreen.restore_on_alt_tab {
                 if let Some((_, fpid)) = fg {
-                    if fpid == au.pid {
+                    let same_exe = fpid == au.pid
+                        || self
+                            .names
+                            .get(&fpid)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe));
+                    if same_exe {
+                        au.pid = fpid;
                         au.away_since = None;
                     } else {
                         let since = *au.away_since.get_or_insert_with(Instant::now);
@@ -922,6 +1060,7 @@ impl Engine {
             Ok(()) => {
                 set_status(&sh, format!("fullscreen: {}", c.exe));
                 self.auto = Some(AutoIso {
+                    exe: c.exe,
                     pid: c.pid,
                     away_since: None,
                 });
@@ -938,7 +1077,14 @@ impl Engine {
         self.recover();
         loop {
             let observed_revision = lock(&self.sh).wake_revision;
+            self.sync_external_config();
             self.drain_cmds();
+            let tracked_work =
+                self.active.is_some() || self.auto.is_some() || self.pending.is_some();
+            let watcher_enabled = lock(&self.sh).cfg.watcher_enabled;
+            if !watcher_enabled && tracked_work {
+                self.clear_tracked_on_watcher_disabled();
+            }
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
             let cfg = {
@@ -963,7 +1109,9 @@ impl Engine {
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                if focus_interval.is_some_and(|interval| self.last_fg.elapsed() >= interval) {
+                if focus_interval
+                    .is_some_and(|interval| self.last_fg.elapsed() >= interval || due)
+                {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
                 }
@@ -1019,6 +1167,7 @@ mod tests {
             elevated: false,
             wake: Arc::new(Condvar::new()),
             wake_revision: 0,
+            config_saved_revision: 0,
         }))
     }
 

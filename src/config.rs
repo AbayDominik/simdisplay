@@ -16,6 +16,9 @@ fn yes() -> bool {
 fn delay_default() -> u64 {
     3000
 }
+fn default_restore_hotkey() -> String {
+    "Ctrl+Alt+Shift+R".into()
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -81,9 +84,9 @@ impl Default for FullscreenRule {
 }
 
 impl Rule {
-    /// Isolating monitors always needs a way back.
+    /// Isolating monitors or restoring on Alt-Tab always needs a way back.
     pub fn wants_revert(&self) -> bool {
-        self.revert_on_exit || self.isolate
+        self.revert_on_exit || self.isolate || self.restore_on_alt_tab
     }
 }
 
@@ -94,10 +97,10 @@ pub struct FullscreenCfg {
     pub enabled: bool,
     /// The window must stay fullscreen this long before anything happens.
     pub delay_s: u32,
-    /// When enabled, only executables in `include` can trigger fullscreen isolation.
+    /// When enabled, only executables in `rules` can trigger fullscreen isolation.
     #[serde(default)]
     pub only_selected: bool,
-    /// Legacy selected process names, retained for config compatibility.
+    /// Legacy selected process names, migrated into `rules` on load.
     #[serde(default)]
     pub include: Vec<String>,
     /// Per-executable fullscreen detection rules.
@@ -158,6 +161,9 @@ pub struct Config {
     pub launch_timeout_s: u64,
     /// Optional grace period after a focus change before restoring or reapplying a layout.
     pub alt_tab_delay_s: u32,
+    /// Global emergency hotkey to restore displays (e.g. "Ctrl+Alt+Shift+R"). Empty = disabled.
+    #[serde(default = "default_restore_hotkey")]
+    pub restore_hotkey: String,
     pub fullscreen: FullscreenCfg,
 }
 
@@ -172,9 +178,115 @@ impl Default for Config {
             start_hidden: false,
             launch_timeout_s: 180,
             alt_tab_delay_s: 1,
+            restore_hotkey: default_restore_hotkey(),
             fullscreen: FullscreenCfg::default(),
         }
     }
+}
+
+/// Parse a hotkey specification such as `"Ctrl+Alt+Shift+R"` into `(win32_modifiers, vk_code)`.
+/// Requires at least one modifier key plus a non-modifier key.
+pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    const MOD_ALT_BIT: u32 = 0x0001;
+    const MOD_CONTROL_BIT: u32 = 0x0002;
+    const MOD_SHIFT_BIT: u32 = 0x0004;
+    const MOD_WIN_BIT: u32 = 0x0008;
+    const MOD_NOREPEAT_BIT: u32 = 0x4000;
+
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut mods = 0u32;
+    let mut vk: Option<u32> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL_BIT,
+            "alt" => mods |= MOD_ALT_BIT,
+            "shift" => mods |= MOD_SHIFT_BIT,
+            "win" | "windows" | "super" => mods |= MOD_WIN_BIT,
+            _ => {
+                if vk.is_some() {
+                    return None;
+                }
+                vk = parse_virtual_key(&lower);
+                vk?;
+            }
+        }
+    }
+
+    let key = vk?;
+    if mods == 0 {
+        return None;
+    }
+    Some((mods | MOD_NOREPEAT_BIT, key))
+}
+
+fn parse_virtual_key(token: &str) -> Option<u32> {
+    if token.len() == 1 {
+        let b = token.as_bytes()[0];
+        if b.is_ascii_alphabetic() {
+            return Some(u32::from(b.to_ascii_uppercase()));
+        }
+        if b.is_ascii_digit() {
+            return Some(u32::from(b));
+        }
+    }
+    if let Some(num_str) = token.strip_prefix('f') {
+        if let Ok(n) = num_str.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + (n - 1));
+            }
+        }
+    }
+    match token {
+        "backspace" | "bksp" => Some(0x08),
+        "tab" => Some(0x09),
+        "enter" | "return" => Some(0x0D),
+        "pause" => Some(0x13),
+        "esc" | "escape" => Some(0x1B),
+        "space" => Some(0x20),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "end" => Some(0x23),
+        "home" => Some(0x24),
+        "insert" | "ins" => Some(0x2D),
+        "delete" | "del" => Some(0x2E),
+        "scrolllock" => Some(0x91),
+        _ => None,
+    }
+}
+
+pub fn migrate_legacy_fields(config: &mut Config) -> bool {
+    if config.fullscreen.include.is_empty() {
+        return false;
+    }
+    let legacy = std::mem::take(&mut config.fullscreen.include);
+    for exe in legacy {
+        let trimmed = exe.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !config
+            .fullscreen
+            .rules
+            .iter()
+            .any(|rule| rule.exe.eq_ignore_ascii_case(trimmed))
+        {
+            config.fullscreen.rules.push(FullscreenRule {
+                exe: trimmed.to_string(),
+                enabled: true,
+            });
+        }
+    }
+    true
 }
 
 pub fn dir() -> Result<PathBuf> {
@@ -244,8 +356,15 @@ fn corrupt_backup_path(path: &Path) -> Result<PathBuf> {
 fn load_config_file(path: &Path) -> Result<Config> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    match serde_json::from_str(&contents) {
-        Ok(config) => Ok(config),
+    match serde_json::from_str::<Config>(&contents) {
+        Ok(mut config) => {
+            if migrate_legacy_fields(&mut config) {
+                if let Ok(serialized) = serde_json::to_vec_pretty(&config) {
+                    let _ = write_atomic(path, &serialized);
+                }
+            }
+            Ok(config)
+        }
         Err(parse_error) => {
             let backup = match corrupt_backup_path(path) {
                 Ok(backup) => backup,
@@ -355,6 +474,7 @@ mod tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.language, Language::English);
         assert_eq!(config.alt_tab_delay_s, 1);
+        assert_eq!(config.restore_hotkey, "Ctrl+Alt+Shift+R");
         assert!(!config.fullscreen.only_selected);
         assert!(config.fullscreen.include.is_empty());
         assert!(config.fullscreen.rules.is_empty());
@@ -367,18 +487,24 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_scope_settings_load_and_round_trip() {
-        let config: Config =
-            serde_json::from_str(r#"{"fullscreen":{"only_selected":true,"include":["game.exe"]}}"#)
-                .unwrap();
-        assert!(config.fullscreen.only_selected);
-        assert_eq!(config.fullscreen.include, ["game.exe"]);
+    fn legacy_fullscreen_include_migrates_into_rules() {
+        let mut config: Config = serde_json::from_str(
+            r#"{"fullscreen":{"only_selected":true,"include":["game.exe"],"rules":[{"exe":"GAME.EXE","enabled":false}]}}"#,
+        )
+        .unwrap();
+        assert!(migrate_legacy_fields(&mut config));
+        assert!(config.fullscreen.include.is_empty());
+        assert_eq!(config.fullscreen.rules.len(), 1);
+        assert!(!config.fullscreen.rules[0].enabled);
 
-        let serialized = serde_json::to_string(&config).unwrap();
-        let loaded: Config = serde_json::from_str(&serialized).unwrap();
-        assert!(loaded.fullscreen.only_selected);
-        assert_eq!(loaded.fullscreen.include, ["game.exe"]);
-        assert!(loaded.fullscreen.rules.is_empty());
+        let mut config2: Config =
+            serde_json::from_str(r#"{"fullscreen":{"only_selected":true,"include":["new.exe"]}}"#)
+                .unwrap();
+        assert!(migrate_legacy_fields(&mut config2));
+        assert!(config2.fullscreen.include.is_empty());
+        assert_eq!(config2.fullscreen.rules.len(), 1);
+        assert_eq!(config2.fullscreen.rules[0].exe, "new.exe");
+        assert!(config2.fullscreen.rules[0].enabled);
     }
 
     #[test]
@@ -404,5 +530,36 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let loaded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.language, Language::Hungarian);
+    }
+
+    #[test]
+    fn rule_wants_revert_includes_alt_tab_restore() {
+        let rule = Rule {
+            exe: "game.exe".into(),
+            profile: String::new(),
+            revert_on_exit: false,
+            enabled: true,
+            window: None,
+            launch: None,
+            isolate: false,
+            keep_monitor: None,
+            restore_on_alt_tab: true,
+        };
+        assert!(rule.wants_revert());
+    }
+
+    #[test]
+    fn hotkey_parser_validates_modifiers_and_keys() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+Shift+R"),
+            Some((0x0002 | 0x0001 | 0x0004 | 0x4000, u32::from(b'R')))
+        );
+        assert_eq!(
+            parse_hotkey("ctrl + f12"),
+            Some((0x0002 | 0x4000, 0x7B))
+        );
+        assert_eq!(parse_hotkey("R"), None);
+        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
+        assert_eq!(parse_hotkey(""), None);
     }
 }

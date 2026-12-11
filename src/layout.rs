@@ -127,6 +127,32 @@ pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
         })
 }
 
+/// Shift coordinates so the primary monitor sits at (0, 0), returning (monitors, primary_idx).
+pub fn normalize_primary_origin(monitors: &[MonitorState]) -> Result<(Vec<MonitorState>, usize)> {
+    if monitors.is_empty() {
+        bail!("profile has no monitors");
+    }
+    let primary_idx = monitors
+        .iter()
+        .position(|m| m.x == 0 && m.y == 0)
+        .unwrap_or(0);
+    let ox = monitors[primary_idx].x;
+    let oy = monitors[primary_idx].y;
+    let mut normalized = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let x = m
+            .x
+            .checked_sub(ox)
+            .ok_or_else(|| anyhow!("monitor X coordinate overflows when normalizing primary origin"))?;
+        let y = m
+            .y
+            .checked_sub(oy)
+            .ok_or_else(|| anyhow!("monitor Y coordinate overflows when normalizing primary origin"))?;
+        normalized.push(MonitorState { x, y, ..m.clone() });
+    }
+    Ok((normalized, primary_idx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

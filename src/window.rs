@@ -44,6 +44,18 @@ pub fn find_main_window(pid: u32) -> Option<HWND> {
     s.best.map(|(h, _)| h)
 }
 
+pub fn capture_window_rect(pid: u32) -> Option<[i32; 4]> {
+    let hwnd = find_main_window(pid)?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+    let w = r.right.checked_sub(r.left)?;
+    let h = r.bottom.checked_sub(r.top)?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some([r.left, r.top, w, h])
+}
+
 /// Bounding box of all monitors, as (x, y, w, h).
 fn span_all() -> Result<(i32, i32, i32, i32)> {
     layout::bounding_box(&display::capture()?).context("no monitors")
