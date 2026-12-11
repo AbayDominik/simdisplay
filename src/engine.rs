@@ -16,6 +16,8 @@ use windows::core::HRESULT;
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 
+const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
+
 pub enum Cmd {
     /// Apply a saved profile now.
     Apply(String),
@@ -46,6 +48,17 @@ fn wait_until_changed(s: &SharedRef, observed_revision: u64) {
     if shared.wake_revision == observed_revision {
         let wake = Arc::clone(&shared.wake);
         drop(wake.wait(shared).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+fn wait_until_changed_or_timeout(s: &SharedRef, observed_revision: u64, timeout: Duration) {
+    let shared = lock(s);
+    if shared.wake_revision == observed_revision {
+        let wake = Arc::clone(&shared.wake);
+        let (shared, _) = wake
+            .wait_timeout(shared, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(shared);
     }
 }
 
@@ -307,6 +320,22 @@ fn should_poll_focus(
         return cfg.fullscreen.restore_on_alt_tab;
     }
     cfg.fullscreen.enabled
+}
+
+fn next_poll_delay(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+    scan_elapsed: Duration,
+    focus_elapsed: Duration,
+) -> Duration {
+    let process_interval = Duration::from_millis(cfg.poll_ms.max(250));
+    let mut delay = process_interval.saturating_sub(scan_elapsed);
+    if should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
+        delay = delay.min(Duration::from_millis(500).saturating_sub(focus_elapsed));
+    }
+    delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
 }
 
 impl Engine {
@@ -821,28 +850,38 @@ impl Engine {
                 should_scan_processes(&shared.cfg, tracked_work).then(|| shared.cfg.clone())
             };
             if let Some(cfg) = cfg {
-                let due = self
-                    .last_scan
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(cfg.poll_ms.max(250)));
+                let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
+                let due = self.last_scan.is_none()
+                    || scan_elapsed >= Duration::from_millis(cfg.poll_ms.max(250));
                 if due {
-                    self.last_scan = Some(Instant::now());
                     self.scan(&cfg);
+                    self.last_scan = Some(Instant::now());
                 }
                 let active_rule_restores_on_alt_tab = self
                     .active
                     .as_ref()
                     .map(|active| active.rule.restore_on_alt_tab);
-                if should_poll_focus(
+                let poll_focus = should_poll_focus(
                     &cfg,
                     active_rule_restores_on_alt_tab,
                     self.pending.is_some(),
                     self.auto.is_some(),
-                ) && self.last_fg.elapsed() >= Duration::from_millis(500)
-                {
-                    self.last_fg = Instant::now();
+                );
+                if poll_focus && self.last_fg.elapsed() >= Duration::from_millis(500) {
                     self.fg_tick(&cfg);
+                    self.last_fg = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(250));
+                let delay = next_poll_delay(
+                    &cfg,
+                    self.active
+                        .as_ref()
+                        .map(|active| active.rule.restore_on_alt_tab),
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                    self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
+                    self.last_fg.elapsed(),
+                );
+                wait_until_changed_or_timeout(&self.sh, observed_revision, delay);
             } else {
                 wait_until_changed(&self.sh, observed_revision);
             }
@@ -955,5 +994,45 @@ mod tests {
 
         cfg.watcher_enabled = false;
         assert!(!should_poll_focus(&cfg, Some(true), false, false));
+    }
+
+    #[test]
+    fn active_engine_waits_for_the_next_poll_deadline() {
+        let cfg = Config::default();
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                None,
+                false,
+                false,
+                Duration::from_millis(400),
+                Duration::ZERO,
+            ),
+            Duration::from_millis(600)
+        );
+
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                Some(true),
+                false,
+                false,
+                Duration::from_millis(400),
+                Duration::from_millis(200),
+            ),
+            Duration::from_millis(300)
+        );
+    }
+
+    #[test]
+    fn active_engine_bounds_untrusted_poll_intervals() {
+        let cfg = Config {
+            poll_ms: u64::MAX,
+            ..Config::default()
+        };
+        assert_eq!(
+            next_poll_delay(&cfg, None, false, false, Duration::ZERO, Duration::ZERO,),
+            MAX_ENGINE_WAIT
+        );
     }
 }
