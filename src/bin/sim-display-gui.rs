@@ -367,6 +367,7 @@ impl App {
     }
 
     fn hide_to_tray(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         if let Err(error) = sys::trim_working_set() {
             engine::log(
@@ -427,6 +428,9 @@ impl eframe::App for App {
             }
         }
         ctx.request_repaint_after(idle_repaint_interval(visible, focused));
+        if !visible {
+            return;
+        }
 
         egui::SidePanel::left("sim-display-navigation")
             .resizable(false)
