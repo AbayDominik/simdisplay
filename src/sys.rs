@@ -201,6 +201,27 @@ pub fn hide_main_window() {
     }
 }
 
+pub fn idle_message_loop() -> ! {
+    if let Some(h) = find_window(true) {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+            let _ = DestroyWindow(h);
+        }
+    }
+    let _ = trim_working_set();
+    let mut msg = MSG::default();
+    loop {
+        let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if res.0 <= 0 {
+            std::process::exit(0);
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn run_quiet(cmd: &str, args: &[&str]) -> Result<Output> {
     Ok(Command::new(cmd)
         .args(args)
