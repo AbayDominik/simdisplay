@@ -385,6 +385,18 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.closing_to_tray {
+            let sr = ctx.screen_rect();
+            let ppp = ctx.pixels_per_point();
+            if (sr.width() > 0.0 && sr.width() < 420.0)
+                || (sr.height() > 0.0 && sr.height() < 320.0)
+                || (ppp - self.last_ppp).abs() > 0.01
+            {
+                self.last_ppp = ppp;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080.0, 820.0)));
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
         let tray_ok = self.tray_ok.load(Ordering::Relaxed);
         // close button destroys the GUI window while keeping the tray + engine alive
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
