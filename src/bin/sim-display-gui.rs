@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
 fn pick_executable() -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Windows applications", &["exe"])
@@ -332,7 +334,7 @@ impl eframe::App for App {
         });
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
-            && self.last_monitor_refresh.elapsed() >= Duration::from_secs(2)
+            && self.last_monitor_refresh.elapsed() >= MONITOR_REFRESH_INTERVAL
         {
             self.refresh_monitors();
             self.last_monitor_refresh = Instant::now();
