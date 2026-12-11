@@ -106,6 +106,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                         g.cfg.watcher_enabled = on;
                         config::save(&g.cfg)
                     };
+                    engine::notify_changed(&sh);
                     if let Err(e) = result {
                         engine::log(&sh, format!("could not save watcher setting: {e:#}"));
                     }

@@ -71,13 +71,14 @@ layout** to restore the saved layout or re-enable all monitors.
 
 Sim Display runs alongside games; it does not inject into a game or install an
 overlay. When there are no enabled rules, fullscreen automation, or active
-automation tasks to monitor, it skips process and focus polling. With
-automation enabled, process checks run once per second by default, while focus
-checks run only when needed for fullscreen detection or alt-tab handling. The
-GUI schedules idle redraws once per second while focused and every ten seconds
-while unfocused; input still triggers immediate updates. It draws its own
-window, not game frames. Like any running app, it still uses some CPU and
-memory, but it does not add work to a game's rendering loop.
+automation tasks to monitor, its engine waits for a setting change or command
+instead of polling processes and focus. With automation enabled, process checks
+run once per second by default, while focus checks run only when needed for
+fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
+per second while focused and every ten seconds while unfocused; input still
+triggers immediate updates. It draws its own window, not game frames. Like any
+running app, it still uses some CPU and memory, but it does not add work to a
+game's rendering loop.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
