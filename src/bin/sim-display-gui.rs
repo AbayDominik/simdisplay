@@ -27,6 +27,10 @@ fn process_name(path: &str) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
+fn profile_is_in_use(cfg: &Config, name: &str) -> bool {
+    cfg.rules.iter().any(|rule| rule.profile == name)
+}
+
 fn modify(sh: &SharedRef, f: impl FnOnce(&mut Config)) {
     let result = {
         let mut g = engine::lock(sh);
@@ -203,6 +207,7 @@ struct App {
     last_monitor_refresh: Instant,
     last_monitor_error: Option<String>,
     pending_profile_overwrite: Option<Profile>,
+    profile_warning: Option<&'static str>,
     startup_on: bool,
     // forms
     cap_name: String,
@@ -247,6 +252,7 @@ impl App {
             last_monitor_refresh: Instant::now(),
             last_monitor_error: None,
             pending_profile_overwrite: None,
+            profile_warning: None,
             startup_on: sys::startup_enabled(),
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
@@ -719,6 +725,17 @@ impl eframe::App for App {
 
                 // ------------------------------------------------ monitors
                 if self.page == Page::Layouts {
+                    if let Some(warning) = self.profile_warning {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                i18n::text(language, warning),
+                            );
+                            if ui.button(i18n::text(language, "Dismiss")).clicked() {
+                                self.profile_warning = None;
+                            }
+                        });
+                    }
                     if let Some(profile) = self.pending_profile_overwrite.clone() {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(i18n::text(
@@ -796,15 +813,21 @@ impl eframe::App for App {
                         }
                         if ui.button(i18n::text(language, "Delete")).clicked() {
                             let n = name.clone();
-                            modify(&sh, move |c| {
-                                c.profiles.remove(&n);
-                            });
-                            if self
-                                .pending_profile_overwrite
-                                .as_ref()
-                                .is_some_and(|profile| profile.name == *name)
-                            {
-                                self.pending_profile_overwrite = None;
+                            if profile_is_in_use(&cfg, &n) {
+                                self.profile_warning = Some(
+                                    "This profile is assigned to a game rule. Change that rule before deleting the profile.",
+                                );
+                            } else {
+                                modify(&sh, move |c| {
+                                    c.profiles.remove(&n);
+                                });
+                                if self
+                                    .pending_profile_overwrite
+                                    .as_ref()
+                                    .is_some_and(|profile| profile.name == *name)
+                                {
+                                    self.pending_profile_overwrite = None;
+                                }
                             }
                         }
                     });
@@ -1160,7 +1183,8 @@ fn main() -> Result<(), eframe::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::process_name;
+    use super::{process_name, profile_is_in_use};
+    use sim_display::config::{Config, Rule};
 
     #[test]
     fn executable_picker_accepts_exe_paths_and_returns_process_name() {
@@ -1171,5 +1195,25 @@ mod tests {
         assert_eq!(process_name("game.exe"), Some("game.exe".into()));
         assert_eq!(process_name("game.txt"), None);
         assert_eq!(process_name(""), None);
+    }
+
+    #[test]
+    fn profile_cannot_be_deleted_while_a_rule_references_it() {
+        let config = Config {
+            rules: vec![Rule {
+                exe: "game.exe".into(),
+                profile: "sim".into(),
+                revert_on_exit: true,
+                enabled: true,
+                window: None,
+                launch: None,
+                isolate: false,
+                keep_monitor: None,
+                restore_on_alt_tab: false,
+            }],
+            ..Config::default()
+        };
+        assert!(profile_is_in_use(&config, "sim"));
+        assert!(!profile_is_in_use(&config, "desktop"));
     }
 }

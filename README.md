@@ -10,6 +10,7 @@ command-line tool.
   position, and scaling.
 - Create a three-monitor side-by-side profile for a sim-racing setup.
 - Confirm before replacing an existing saved display profile.
+- Prevent deleting a profile while a game rule still uses it.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
