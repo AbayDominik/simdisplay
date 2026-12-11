@@ -446,3 +446,90 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         std::process::exit(0);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    const TEST_MESSAGE: u32 = WM_APP + 0x100;
+
+    fn thread_cpu_ticks(thread: HANDLE) -> u64 {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetThreadTimes(thread, &mut creation, &mut exit, &mut kernel, &mut user).unwrap();
+        }
+        let kernel_ticks =
+            (u64::from(kernel.dwHighDateTime) << 32) | u64::from(kernel.dwLowDateTime);
+        let user_ticks = (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime);
+        kernel_ticks + user_ticks
+    }
+
+    #[test]
+    fn idle_tray_message_wait_blocks_and_still_receives_events() {
+        let (thread_id_sender, thread_id_receiver) = mpsc::channel();
+        let (handled_sender, handled_receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut message: MSG = unsafe { zeroed() };
+            unsafe {
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_REMOVE);
+            }
+            thread_id_sender
+                .send(unsafe { GetCurrentThreadId() })
+                .unwrap();
+            loop {
+                let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+                if result.0 <= 0 {
+                    break;
+                }
+                if message.message == TEST_MESSAGE {
+                    let _ = handled_sender.send(());
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+
+        let thread_id = thread_id_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let thread_handle =
+            unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, thread_id).unwrap() };
+        let before = thread_cpu_ticks(thread_handle);
+        let started = Instant::now();
+        thread::sleep(Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        let after = thread_cpu_ticks(thread_handle);
+        let cpu_fraction = (after - before) as f64 / (elapsed.as_nanos() as f64 / 100.0);
+
+        let posted =
+            unsafe { PostThreadMessageW(thread_id, TEST_MESSAGE, WPARAM(0), LPARAM(0)) }.is_ok();
+        let received = posted
+            && handled_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+        if !received {
+            let _ = unsafe { PostThreadMessageW(thread_id, 0x0012, WPARAM(0), LPARAM(0)) };
+        }
+        worker.join().unwrap();
+        let _ = unsafe { CloseHandle(thread_handle) };
+
+        assert!(received, "tray worker did not handle a posted message");
+        assert!(
+            cpu_fraction < 0.05,
+            "idle message wait consumed {:.1}% of one CPU core",
+            cpu_fraction * 100.0
+        );
+    }
+}

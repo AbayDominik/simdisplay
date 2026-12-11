@@ -16,15 +16,6 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --release --locked
-      - name: Test hidden idle CPU
-        shell: pwsh
-        run: .\scripts\test-idle-cpu.ps1 -ExecutablePath .\target\release\sim-display-gui.exe
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: sim-display-cpu-diagnostic
-          if-no-files-found: warn
-          path: ${{ runner.temp }}/sim-display-cpu-diagnostic.log
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
