@@ -75,6 +75,36 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Remove this executable from selected-game detection." => {
             "A végrehajtható fájl eltávolítása a kiválasztott játékok közül."
         }
+        "What should trigger fullscreen automation?" => {
+            "Mi indítsa el a teljes képernyős automatizálást?"
+        }
+        "Every fullscreen app" => "Minden teljes képernyős alkalmazás",
+        "Only games with rules I add" => "Csak az általam hozzáadott játékszabályok",
+        "Only enabled games in the list below can trigger isolation. Entries under Exceptions are still ignored." => {
+            "Csak az alábbi listában engedélyezett játékok kapcsolhatják ki a többi kijelzőt. A Kivételek listája továbbra is érvényes."
+        }
+        "Fullscreen game rules" => "Teljes képernyős játékszabályok",
+        "Add game rule…" => "Játékszabály hozzáadása…",
+        "Choose a game's executable and add it to the fullscreen detection rules." => {
+            "Válaszd ki a játék végrehajtható fájlját a teljes képernyős felismerési szabályhoz."
+        }
+        "Only checked games can trigger fullscreen monitor switching. You can turn rules off without deleting them." => {
+            "Csak a bejelölt játékok válthatják át a kijelzőket. A szabályokat törlés nélkül is kikapcsolhatod."
+        }
+        "No fullscreen game rules yet. Add a game rule to get started." => {
+            "Még nincs teljes képernyős játékszabály. Kezdésként adj hozzá egyet."
+        }
+        "All fullscreen game rules are disabled." => {
+            "Minden teljes képernyős játékszabály le van tiltva."
+        }
+        "Enable or disable this game's fullscreen detection rule." => {
+            "A játék teljes képernyős felismerési szabályának engedélyezése vagy letiltása."
+        }
+        "Remove rule" => "Szabály eltávolítása",
+        "Remove this game's fullscreen detection rule." => {
+            "A játék teljes képernyős felismerési szabályának eltávolítása."
+        }
+        "Convert to game rule" => "Átalakítás játékszabállyá",
         "Tune startup and detection behavior" => "Indítási és felismerési beállítások",
         "Recent actions and recovery messages" => "Legutóbbi műveletek és helyreállítási üzenetek",
         "MONITOR CONTROL" => "KIJELZŐVEZÉRLÉS",
@@ -118,6 +148,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Manage layouts" => "Elrendezések kezelése",
         "Configure game rules" => "Játékszabályok beállítása",
+        "Set up fullscreen automation" => "Teljes képernyős automatizálás beállítása",
         "Some games may need administrator access." => {
             "Egyes játékokhoz rendszergazdai jogosultság szükséges."
         }

@@ -64,6 +64,22 @@ pub struct Rule {
     pub restore_on_alt_tab: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct FullscreenRule {
+    pub exe: String,
+    pub enabled: bool,
+}
+
+impl Default for FullscreenRule {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            enabled: true,
+        }
+    }
+}
+
 impl Rule {
     /// Isolating monitors always needs a way back.
     pub fn wants_revert(&self) -> bool {
@@ -81,9 +97,12 @@ pub struct FullscreenCfg {
     /// When enabled, only executables in `include` can trigger fullscreen isolation.
     #[serde(default)]
     pub only_selected: bool,
-    /// Process names selected for fullscreen isolation when `only_selected` is enabled.
+    /// Legacy selected process names, retained for config compatibility.
     #[serde(default)]
     pub include: Vec<String>,
+    /// Per-executable fullscreen detection rules.
+    #[serde(default)]
+    pub rules: Vec<FullscreenRule>,
     pub restore_on_alt_tab: bool,
     /// Device path of the monitor to keep. None = the monitor the game is on.
     pub keep: Option<String>,
@@ -98,6 +117,7 @@ impl Default for FullscreenCfg {
             delay_s: 4,
             only_selected: false,
             include: Vec::new(),
+            rules: Vec::new(),
             restore_on_alt_tab: true,
             keep: None,
             exclude: [
@@ -337,6 +357,7 @@ mod tests {
         assert_eq!(config.alt_tab_delay_s, 1);
         assert!(!config.fullscreen.only_selected);
         assert!(config.fullscreen.include.is_empty());
+        assert!(config.fullscreen.rules.is_empty());
     }
 
     #[test]
@@ -357,6 +378,21 @@ mod tests {
         let loaded: Config = serde_json::from_str(&serialized).unwrap();
         assert!(loaded.fullscreen.only_selected);
         assert_eq!(loaded.fullscreen.include, ["game.exe"]);
+        assert!(loaded.fullscreen.rules.is_empty());
+    }
+
+    #[test]
+    fn fullscreen_game_rules_round_trip_and_default_enabled() {
+        let config: Config = serde_json::from_str(
+            r#"{"fullscreen":{"only_selected":true,"rules":[{"exe":"game.exe"}]}}"#,
+        )
+        .unwrap();
+        assert!(config.fullscreen.rules[0].enabled);
+
+        let serialized = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(loaded.fullscreen.rules[0].exe, "game.exe");
+        assert!(loaded.fullscreen.rules[0].enabled);
     }
 
     #[test]
