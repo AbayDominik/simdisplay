@@ -4,7 +4,7 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
@@ -316,7 +316,6 @@ fn show_menu(hwnd: HWND, sh: &SharedRef) -> Result<Option<u32>> {
 
 fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     match command {
-        OPEN_ITEM => sys::show_main_window(true),
         WATCH_ITEM => {
             let result = {
                 let mut shared = engine::lock(sh);
@@ -335,8 +334,25 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
+fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+    let context = gui_context
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(context) = context {
+        context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+    } else {
+        sys::show_main_window(true);
+    }
+}
+
+pub fn spawn(
+    sh: SharedRef,
+    ok: Arc<AtomicBool>,
+    gui_context: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
     thread::spawn(move || {
+        crate::cpu_diag::register_current_thread("tray");
         let mut initial_message: MSG = unsafe { zeroed() };
         unsafe {
             let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
@@ -411,8 +427,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
 
             if msg.message == TRAY_DISPATCH_MESSAGE {
                 match msg.lParam.0 as u32 {
-                    WM_LBUTTONDBLCLK => sys::show_main_window(true),
+                    WM_LBUTTONDBLCLK => show_main_window(&gui_context),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context),
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
@@ -444,4 +461,91 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         }
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    const TEST_MESSAGE: u32 = WM_APP + 0x100;
+
+    fn thread_cpu_ticks(thread: HANDLE) -> u64 {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetThreadTimes(thread, &mut creation, &mut exit, &mut kernel, &mut user).unwrap();
+        }
+        let kernel_ticks =
+            (u64::from(kernel.dwHighDateTime) << 32) | u64::from(kernel.dwLowDateTime);
+        let user_ticks = (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime);
+        kernel_ticks + user_ticks
+    }
+
+    #[test]
+    fn idle_tray_message_wait_blocks_and_still_receives_events() {
+        let (thread_id_sender, thread_id_receiver) = mpsc::channel();
+        let (handled_sender, handled_receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut message: MSG = unsafe { zeroed() };
+            unsafe {
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_REMOVE);
+            }
+            thread_id_sender
+                .send(unsafe { GetCurrentThreadId() })
+                .unwrap();
+            loop {
+                let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+                if result.0 <= 0 {
+                    break;
+                }
+                if message.message == TEST_MESSAGE {
+                    let _ = handled_sender.send(());
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+
+        let thread_id = thread_id_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let thread_handle =
+            unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, thread_id).unwrap() };
+        let before = thread_cpu_ticks(thread_handle);
+        let started = Instant::now();
+        thread::sleep(Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        let after = thread_cpu_ticks(thread_handle);
+        let cpu_fraction = (after - before) as f64 / (elapsed.as_nanos() as f64 / 100.0);
+
+        let posted =
+            unsafe { PostThreadMessageW(thread_id, TEST_MESSAGE, WPARAM(0), LPARAM(0)) }.is_ok();
+        let received = posted
+            && handled_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+        if !received {
+            let _ = unsafe { PostThreadMessageW(thread_id, 0x0012, WPARAM(0), LPARAM(0)) };
+        }
+        worker.join().unwrap();
+        let _ = unsafe { CloseHandle(thread_handle) };
+
+        assert!(received, "tray worker did not handle a posted message");
+        assert!(
+            cpu_fraction < 0.05,
+            "idle message wait consumed {:.1}% of one CPU core",
+            cpu_fraction * 100.0
+        );
+    }
 }
