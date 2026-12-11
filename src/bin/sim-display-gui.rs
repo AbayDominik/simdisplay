@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const HIDDEN_REPAINT_FALLBACK: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn idle_repaint_interval(visible: bool, focused: bool) -> Duration {
@@ -96,6 +96,7 @@ enum Page {
     Overview,
     Layouts,
     Games,
+    WindowSizing,
     Automation,
     Settings,
     Activity,
@@ -437,6 +438,7 @@ impl eframe::App for App {
                     (Page::Overview, i18n::text(language, "Overview")),
                     (Page::Layouts, i18n::text(language, "Display layouts")),
                     (Page::Games, i18n::text(language, "Game rules")),
+                    (Page::WindowSizing, i18n::text(language, "Window sizing")),
                 ] {
                     if ui
                         .selectable_label(self.page == page, label)
@@ -446,6 +448,7 @@ impl eframe::App for App {
                                 Page::Overview => "Your display setup at a glance",
                                 Page::Layouts => "Preview and switch saved monitor arrangements",
                                 Page::Games => "Configure display and window behavior for games",
+                                Page::WindowSizing => "Set up automatic and one-click window sizing profiles for games.",
                                 Page::Automation => "Control automatic monitor isolation",
                                 Page::Settings => "Tune startup and detection behavior",
                                 Page::Activity => "Recent actions and recovery messages",
@@ -495,6 +498,10 @@ impl eframe::App for App {
                     "Preview and switch saved monitor arrangements",
                 ),
                 Page::Games => ("Game rules", "Configure display and window behavior for games"),
+                Page::WindowSizing => (
+                    "Window sizing",
+                    "Set up automatic and one-click window sizing profiles for games.",
+                ),
                 Page::Automation => (
                     "Fullscreen automation",
                     "Control automatic monitor isolation",
@@ -803,15 +810,88 @@ impl eframe::App for App {
                                 modify(&sh, |c| c.fullscreen.delay_s = d);
                             }
                         });
-                        let mut r = fs.restore_on_alt_tab;
-                        if ui.checkbox(&mut r, i18n::text(language, "Bring the monitors back when I alt-tab away (and when the game closes)"))
-                            .on_hover_text(i18n::text(
-                                language,
-                                "Restore the previous monitor layout when fullscreen activity ends or loses focus.",
-                            ))
-                            .changed()
-                        {
-                            modify(&sh, |c| c.fullscreen.restore_on_alt_tab = r);
+                        ui.label(i18n::text(language, "When the game loses focus"));
+                        let mut restore_on_alt_tab = fs.restore_on_alt_tab;
+                        ui.radio_value(
+                            &mut restore_on_alt_tab,
+                            true,
+                            i18n::text(language, "Restore monitors when I Alt-Tab away"),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Temporarily restore the previous display layout while the game is in the background.",
+                        ));
+                        ui.radio_value(
+                            &mut restore_on_alt_tab,
+                            false,
+                            i18n::text(language, "Keep monitors off until the game exits"),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Alt-Tab will not restore displays. The previous layout is still restored automatically when the game exits.",
+                        ));
+                        if restore_on_alt_tab != fs.restore_on_alt_tab {
+                            modify(&sh, |c| c.fullscreen.restore_on_alt_tab = restore_on_alt_tab);
+                        }
+                        ui.label(i18n::text(language, "Fullscreen game detection"));
+                        let mut only_selected = fs.only_selected;
+                        ui.radio_value(
+                            &mut only_selected,
+                            false,
+                            i18n::text(language, "Detect all fullscreen apps"),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Any fullscreen app can trigger monitor isolation unless it is listed under Exceptions.",
+                        ));
+                        ui.radio_value(
+                            &mut only_selected,
+                            true,
+                            i18n::text(language, "Detect selected executables only"),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Only selected executables can trigger isolation. Entries under Exceptions are still ignored.",
+                        ));
+                        if only_selected != fs.only_selected {
+                            modify(&sh, |c| c.fullscreen.only_selected = only_selected);
+                        }
+                        if fs.only_selected {
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::text(language, "Selected games"));
+                                if ui.button(i18n::text(language, "Add game executable…"))
+                                    .clicked()
+                                {
+                                    if let Some(path) = pick_executable(language) {
+                                        if let Some(name) = process_name(&path.to_string_lossy()) {
+                                            if !fs.include.iter().any(|entry| entry.eq_ignore_ascii_case(&name)) {
+                                                modify(&sh, move |c| c.fullscreen.include.push(name));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if fs.include.is_empty() {
+                                ui.small(i18n::text(language, "No games selected yet. Add an executable to enable selected-game detection."));
+                            }
+                            for (index, exe) in fs.include.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(exe);
+                                    if ui.button(i18n::text(language, "Remove"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Remove this executable from selected-game detection.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        modify(&sh, move |c| {
+                                            if index < c.fullscreen.include.len() {
+                                                c.fullscreen.include.remove(index);
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         }
                         egui::ComboBox::from_label(i18n::text(language, "monitor to keep"))
                             .selected_text(monitor_label(&self.monitors, &fs.keep, i18n::text(language, "the monitor the game is on"), language))
@@ -1047,6 +1127,83 @@ impl eframe::App for App {
                 });
                 ui.label(i18n::text(language, "Tip: capture 'desktop' first, while your normal layout is active, then create the triple."));
                 ui.separator();
+                }
+
+                // ------------------------------------------ window sizing page
+                if self.page == Page::WindowSizing {
+                    ui.heading(i18n::text(language, "Window sizing profiles"));
+                    ui.small(i18n::text(
+                        language,
+                        "Set a game's window size and position, apply it automatically at game start, or resize a running game with one click.",
+                    ));
+                    ui.add_space(8.0);
+                    if cfg.rules.is_empty() {
+                        ui.label(i18n::text(
+                            language,
+                            "No game rules yet. Add a window sizing profile to get started.",
+                        ));
+                    }
+                    for (index, rule) in cfg.rules.iter().enumerate() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&rule.exe);
+                                ui.label(if rule.enabled {
+                                    i18n::text(language, "Enabled")
+                                } else {
+                                    i18n::text(language, "Disabled")
+                                });
+                            });
+                            if let Some(window) = &rule.window {
+                                let description = match window.rect {
+                                    None => i18n::text(language, "Window spans all monitors").to_string(),
+                                    Some([x, y, width, height]) => format!(
+                                        "{}: {x}, {y}, {width} x {height}",
+                                        i18n::text(language, "Custom window position and size")
+                                    ),
+                                };
+                                ui.label(format!(
+                                    "{} · {} · {} ms",
+                                    description,
+                                    if window.borderless {
+                                        i18n::text(language, "Borderless")
+                                    } else {
+                                        i18n::text(language, "Windowed")
+                                    },
+                                    window.delay_ms,
+                                ));
+                                ui.horizontal(|ui| {
+                                    if ui.button(i18n::text(language, "Resize window now"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Apply this game's saved size, position, and borderless settings immediately.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        engine::send(&sh, Cmd::ApplyWindow(rule.exe.clone()));
+                                    }
+                                    if ui.button(i18n::text(language, "Edit window settings"))
+                                        .clicked()
+                                    {
+                                        self.load_rule_for_edit(index, rule);
+                                        self.page = Page::Games;
+                                    }
+                                });
+                            } else {
+                                ui.small(i18n::text(language, "No window sizing saved"));
+                                if ui.button(i18n::text(language, "Set up window sizing"))
+                                    .clicked()
+                                {
+                                    self.load_rule_for_edit(index, rule);
+                                    self.page = Page::Games;
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    if ui.button(i18n::text(language, "Add a window sizing profile")).clicked() {
+                        self.reset_rule_form();
+                        self.page = Page::Games;
+                    }
                 }
 
                 // ------------------------------------------------ rules
