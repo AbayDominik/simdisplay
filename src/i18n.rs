@@ -8,6 +8,25 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
     }
 
     match english {
+        "Configure display switching, monitor isolation, and optional window resizing for each game." => {
+            "Játékok kijelzőváltásának, kijelző-leválasztásának és opcionális ablakátméretezésének beállítása."
+        }
+        "Move rule up" => "Szabály mozgatása fel",
+        "Move rule down" => "Szabály mozgatása le",
+        "Capture from running window" => "Méret beolvasása a futó ablakból",
+        "Read the running game window's current position and size." => {
+            "A futó játékablak jelenlegi pozíciójának és méretének beolvasása."
+        }
+        "Snap to monitor" => "Igazítás kijelzőhöz",
+        "All monitors" => "Összes kijelző",
+        "Emergency restore hotkey" => "Vészhelyzeti visszaállító gyorsbillentyű",
+        "Global shortcut that immediately restores displays (e.g. Ctrl+Alt+Shift+R). Leave empty to disable." => {
+            "Globális gyorsbillentyű a kijelzők azonnali visszaállításához (pl. Ctrl+Alt+Shift+R). Üresen hagyva letiltva."
+        }
+        "Apply hotkey" => "Gyorsbillentyű mentése",
+        "Invalid hotkey format. Use modifiers like Ctrl+Alt+Shift+R." => {
+            "Érvénytelen gyorsbillentyű-formátum. Használj módosítókat, például: Ctrl+Alt+Shift+R."
+        }
         "Overview" => "Áttekintés",
         "Display layouts" => "Kijelző-elrendezések",
         "Game rules" => "Játékszabályok",
@@ -471,14 +490,10 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             {
                 return Some(format!("Kijelzőváltás a játék indítása előtt: {exe}"));
             }
-            if let Some(exe) = message
-                .strip_suffix(" lost focus - restoring layout")
-            {
+            if let Some(exe) = message.strip_suffix(" lost focus - restoring layout") {
                 return Some(format!("{exe} elvesztette a fókuszt – elrendezés visszaállítása"));
             }
-            if let Some(exe) = message
-                .strip_suffix(" has focus again - switching display")
-            {
+            if let Some(exe) = message.strip_suffix(" has focus again - switching display") {
                 return Some(format!("{exe} ismét fókuszban – kijelzőváltás"));
             }
             if let Some(profile) = message
@@ -515,19 +530,37 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                     return Some(format!("{exe} {translated}"));
                 }
             }
+            if let Some(delay) = message.strip_prefix("engine crashed - restarting in ") {
+                return Some(format!("A motor összeomlott – újraindítás {delay} múlva"));
+            }
             None
         })
         .or_else(|| {
             [
                 ("detected ", "Észlelve: "),
-                ("could not read connected monitors: ", "A csatlakoztatott kijelzők beolvasása nem sikerült: "),
-                ("monitor refresh failed: ", "A kijelzők frissítése nem sikerült: "),
+                (
+                    "could not read connected monitors: ",
+                    "A csatlakoztatott kijelzők beolvasása nem sikerült: ",
+                ),
+                (
+                    "monitor refresh failed: ",
+                    "A kijelzők frissítése nem sikerült: ",
+                ),
                 ("capture failed: ", "A mentés nem sikerült: "),
-                ("triple failed: ", "A háromkijelzős profil készítése nem sikerült: "),
+                (
+                    "triple failed: ",
+                    "A háromkijelzős profil készítése nem sikerült: ",
+                ),
                 ("startup: ", "Indítás: "),
-                ("could not reduce idle working set: ", "Az üresjárati memóriaterület csökkentése nem sikerült: "),
+                (
+                    "could not reduce idle working set: ",
+                    "Az üresjárati memóriaterület csökkentése nem sikerült: ",
+                ),
                 ("save failed: ", "A mentés nem sikerült: "),
-                ("could not save watcher setting: ", "A játékfigyelő beállításának mentése nem sikerült: "),
+                (
+                    "could not save watcher setting: ",
+                    "A játékfigyelő beállításának mentése nem sikerült: ",
+                ),
                 (
                     "configuration load failed; defaults are in use: ",
                     "A konfiguráció betöltése nem sikerült; alapbeállítások használata: ",
@@ -572,8 +605,14 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                 ("failed: ", "Nem sikerült: "),
                 ("could not find ", "Nem található: "),
                 ("window rule failed: ", "Az ablakszabály nem sikerült: "),
-                ("window rule applied to ", "Ablakszabály alkalmazva erre: "),
-                ("process list failed: ", "A folyamatlista lekérése nem sikerült: "),
+                (
+                    "window rule applied to ",
+                    "Ablakszabály alkalmazva erre: ",
+                ),
+                (
+                    "process list failed: ",
+                    "A folyamatlista lekérése nem sikerült: ",
+                ),
                 (
                     "could not enumerate displays for fullscreen automation: ",
                     "A kijelzők felsorolása nem sikerült a teljes képernyős automatizáláshoz: ",
@@ -582,7 +621,6 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                     "could not identify the game display: ",
                     "A játék kijelzője nem azonosítható: ",
                 ),
-                ("engine crashed - restarting in ", "A motor összeomlott – újraindítás "),
             ]
             .iter()
             .find_map(|(prefix, translated)| {
@@ -654,6 +692,13 @@ mod tests {
                 "12:34:56  iracing.exe lost focus - restoring layout"
             ),
             "12:34:56  iracing.exe elvesztette a fókuszt – elrendezés visszaállítása"
+        );
+        assert_eq!(
+            log_line(
+                Language::Hungarian,
+                "12:34:56  engine crashed - restarting in 5s"
+            ),
+            "12:34:56  A motor összeomlott – újraindítás 5s múlva"
         );
         assert_eq!(
             log_line(Language::English, "12:34:56  previous layout restored"),

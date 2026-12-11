@@ -67,6 +67,7 @@ fn modify(sh: &SharedRef, f: impl FnOnce(&mut Config)) {
     let result = {
         let mut g = engine::lock(sh);
         f(&mut g.cfg);
+        g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
         config::save(&g.cfg)
     };
     engine::notify_changed(sh);
@@ -242,6 +243,8 @@ struct App {
     pending_profile_delete: Option<String>,
     profile_warning: Option<&'static str>,
     startup_on: bool,
+    hotkey_draft: String,
+    hotkey_error: Option<&'static str>,
     // forms
     cap_name: String,
     sim_name: String,
@@ -274,6 +277,7 @@ impl App {
             }
         };
         let rect = default_window_rect(&monitors);
+        let hotkey_draft = engine::lock(&shared).cfg.restore_hotkey.clone();
         App {
             shared,
             tray_ok,
@@ -286,6 +290,8 @@ impl App {
             pending_profile_delete: None,
             profile_warning: None,
             startup_on: sys::startup_enabled(),
+            hotkey_draft,
+            hotkey_error: None,
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
             sim_hz: 240,
@@ -377,21 +383,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.closing_to_tray {
-            let sr = ctx.screen_rect();
-            let ppp = ctx.pixels_per_point();
-            if (sr.width() > 0.0 && sr.width() < 420.0)
-                || (sr.height() > 0.0 && sr.height() < 320.0)
-                || (ppp - self.last_ppp).abs() > 0.01
-            {
-                self.last_ppp = ppp;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080.0, 820.0)));
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-        }
         let tray_ok = self.tray_ok.load(Ordering::Relaxed);
-        // close button destroys the GUI window while keeping the tray + engine alive
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             if !self.closing_to_tray {
                 self.closing_to_tray = true;
                 sys::hide_main_window();
@@ -406,11 +401,32 @@ impl eframe::App for App {
         }
 
         let visible = sys::main_window_visible();
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
-        if !visible {
+        if visible {
+            self.closing_to_tray = false;
+        } else {
+            if !self.closing_to_tray {
+                self.closing_to_tray = true;
+                let _ = sys::trim_working_set();
+            }
+            ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
             return;
         }
+
+        if !self.closing_to_tray {
+            let sr = ctx.screen_rect();
+            let ppp = ctx.pixels_per_point();
+            if (sr.width() > 0.0 && sr.width() < 420.0)
+                || (sr.height() > 0.0 && sr.height() < 320.0)
+                || (ppp - self.last_ppp).abs() > 0.01
+            {
+                self.last_ppp = ppp;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080.0, 820.0)));
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
 
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
@@ -458,7 +474,9 @@ impl eframe::App for App {
                                 Page::Overview => "Your display setup at a glance",
                                 Page::Layouts => "Preview and switch saved monitor arrangements",
                                 Page::Games => "Configure display and window behavior for games",
-                                Page::WindowSizing => "Set up automatic and one-click window sizing profiles for games.",
+                                Page::WindowSizing => {
+                                    "Set up automatic and one-click window sizing profiles for games."
+                                }
                                 Page::Automation => "Control automatic monitor isolation",
                                 Page::Settings => "Tune startup and detection behavior",
                                 Page::Activity => "Recent actions and recovery messages",
@@ -522,6 +540,10 @@ impl eframe::App for App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(i18n::text(language, "Quit")).clicked() {
+                        if tray_ok {
+                            tray::request_quit();
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
                         std::process::exit(0);
                     }
                     if ui
@@ -554,7 +576,9 @@ impl eframe::App for App {
                             ui.label(i18n::text(language, "1. Save your current desktop so you can restore it later."));
                             ui.horizontal(|ui| {
                                 ui.text_edit_singleline(&mut self.cap_name);
-                                if ui.button(i18n::text(language, "Capture desktop")).clicked() && !self.cap_name.trim().is_empty() {
+                                if ui.button(i18n::text(language, "Capture desktop")).clicked()
+                                    && !self.cap_name.trim().is_empty()
+                                {
                                     match display::capture() {
                                         Ok(monitors) => {
                                             let name = self.cap_name.trim().to_string();
@@ -621,8 +645,8 @@ impl eframe::App for App {
                     ui.add_space(12.0);
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                                ui.heading(i18n::text(language, "Current monitor arrangement"));
-                                if ui.button(i18n::text(language, "Refresh")).clicked() {
+                            ui.heading(i18n::text(language, "Current monitor arrangement"));
+                            if ui.button(i18n::text(language, "Refresh")).clicked() {
                                 self.refresh_monitors();
                             }
                         });
@@ -735,6 +759,30 @@ impl eframe::App for App {
                             Err(e) => engine::log(&sh, format!("startup: {e:#}")),
                         }
                         self.startup_on = sys::startup_enabled();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::text(language, "Emergency restore hotkey"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Global shortcut that immediately restores displays (e.g. Ctrl+Alt+Shift+R). Leave empty to disable.",
+                            ));
+                        ui.text_edit_singleline(&mut self.hotkey_draft);
+                        if ui.button(i18n::text(language, "Apply hotkey")).clicked() {
+                            let trimmed = self.hotkey_draft.trim().to_string();
+                            if trimmed.is_empty() || config::parse_hotkey(&trimmed).is_some() {
+                                self.hotkey_error = None;
+                                self.hotkey_draft = trimmed.clone();
+                                modify(&sh, move |c| c.restore_hotkey = trimmed);
+                                tray::reload_hotkey();
+                            } else {
+                                self.hotkey_error = Some(
+                                    "Invalid hotkey format. Use modifiers like Ctrl+Alt+Shift+R.",
+                                );
+                            }
+                        }
+                    });
+                    if let Some(err) = self.hotkey_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, i18n::text(language, err));
                     }
                     ui.horizontal(|ui| {
                         let mut v = cfg.poll_ms;
@@ -934,34 +982,6 @@ impl eframe::App for App {
                                     }
                                 });
                             }
-                            for (index, exe) in fs.include.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(exe);
-                                    if ui.button(i18n::text(language, "Convert to game rule"))
-                                        .clicked()
-                                    {
-                                        let name = exe.clone();
-                                        modify(&sh, move |c| {
-                                            if index < c.fullscreen.include.len() {
-                                                c.fullscreen.include.remove(index);
-                                                if !c.fullscreen.rules.iter().any(|rule| rule.exe.eq_ignore_ascii_case(&name)) {
-                                                    c.fullscreen.rules.push(FullscreenRule { exe: name, enabled: true });
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if ui.button(i18n::text(language, "Remove rule"))
-                                        .on_hover_text(i18n::text(language, "Remove this game's fullscreen detection rule."))
-                                        .clicked()
-                                    {
-                                        modify(&sh, move |c| {
-                                            if index < c.fullscreen.include.len() {
-                                                c.fullscreen.include.remove(index);
-                                            }
-                                        });
-                                    }
-                                });
-                            }
                         }
                         egui::ComboBox::from_label(i18n::text(language, "monitor to keep"))
                             .selected_text(monitor_label(&self.monitors, &fs.keep, i18n::text(language, "the monitor the game is on"), language))
@@ -1062,141 +1082,141 @@ impl eframe::App for App {
                     });
                     ui.small(i18n::text(language, "Gold outline marks the primary display. Hover over a screen for details."));
                     ui.add_space(10.0);
-                egui::CollapsingHeader::new(i18n::text(language, "Monitors (live)")).default_open(false).show(ui, |ui| {
-                    if ui.button(i18n::text(language, "Refresh")).clicked() {
-                        self.refresh_monitors();
-                    }
-                    for m in self.monitors.clone() {
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!(
-                                "{:<20} {}x{} @{}Hz ({},{}) {}%",
-                                m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
-                            ));
-                            if ui.button(i18n::text(language, "Test: keep only this one")).clicked() {
-                                engine::send(&sh, Cmd::Isolate(Some(m.device_path.clone())));
-                            }
-                        });
-                    }
-                    ui.label(i18n::text(language, "Use \"Enable all monitors / restore layout\" at the top to undo a test."));
-                });
-                ui.separator();
-
-                // ------------------------------------------------ profiles
-                ui.heading(i18n::text(language, "Profiles"));
-                if cfg.profiles.is_empty() {
-                    ui.label(i18n::text(language, "No saved layouts yet. Capture your current arrangement below."));
-                }
-                for (name, p) in &cfg.profiles {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(name);
-                        ui.label(if language == Language::Hungarian {
-                            format!("{} kijelző", p.monitors.len())
-                        } else {
-                            format!("{} display(s)", p.monitors.len())
-                        });
-                    });
-                    monitor_map(ui, &p.monitors, 150.0, name, language);
-                    ui.horizontal(|ui| {
-                        if ui.button(i18n::text(language, "Apply now"))
-                            .on_hover_text(i18n::text(
-                                language,
-                                "Switch the connected monitors to this saved layout.",
-                            ))
-                            .clicked()
-                        {
-                            engine::send(&sh, Cmd::Apply(name.clone()));
+                    egui::CollapsingHeader::new(i18n::text(language, "Monitors (live)")).default_open(false).show(ui, |ui| {
+                        if ui.button(i18n::text(language, "Refresh")).clicked() {
+                            self.refresh_monitors();
                         }
-                        if self.pending_profile_delete.as_deref() == Some(name.as_str()) {
-                            if ui.button(i18n::text(language, "Confirm delete")).clicked() {
-                                if profile_is_in_use(&cfg, name) {
-                                    self.profile_warning = Some(
-                                        "This profile is assigned to a game rule. Change that rule before deleting the profile.",
-                                    );
+                        for m in self.monitors.clone() {
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!(
+                                    "{:<20} {}x{} @{}Hz ({},{}) {}%",
+                                    m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
+                                ));
+                                if ui.button(i18n::text(language, "Test: keep only this one")).clicked() {
+                                    engine::send(&sh, Cmd::Isolate(Some(m.device_path.clone())));
+                                }
+                            });
+                        }
+                        ui.label(i18n::text(language, "Use \"Enable all monitors / restore layout\" at the top to undo a test."));
+                    });
+                    ui.separator();
+
+                    // ------------------------------------------------ profiles
+                    ui.heading(i18n::text(language, "Profiles"));
+                    if cfg.profiles.is_empty() {
+                        ui.label(i18n::text(language, "No saved layouts yet. Capture your current arrangement below."));
+                    }
+                    for (name, p) in &cfg.profiles {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(name);
+                                ui.label(if language == Language::Hungarian {
+                                    format!("{} kijelző", p.monitors.len())
                                 } else {
+                                    format!("{} display(s)", p.monitors.len())
+                                });
+                            });
+                            monitor_map(ui, &p.monitors, 150.0, name, language);
+                            ui.horizontal(|ui| {
+                                if ui.button(i18n::text(language, "Apply now"))
+                                    .on_hover_text(i18n::text(
+                                        language,
+                                        "Switch the connected monitors to this saved layout.",
+                                    ))
+                                    .clicked()
+                                {
+                                    engine::send(&sh, Cmd::Apply(name.clone()));
+                                }
+                                if self.pending_profile_delete.as_deref() == Some(name.as_str()) {
+                                    if ui.button(i18n::text(language, "Confirm delete")).clicked() {
+                                        if profile_is_in_use(&cfg, name) {
+                                            self.profile_warning = Some(
+                                                "This profile is assigned to a game rule. Change that rule before deleting the profile.",
+                                            );
+                                        } else {
+                                            let n = name.clone();
+                                            modify(&sh, move |c| {
+                                                c.profiles.remove(&n);
+                                            });
+                                            if self
+                                                .pending_profile_overwrite
+                                                .as_ref()
+                                                .is_some_and(|profile| profile.name == *name)
+                                            {
+                                                self.pending_profile_overwrite = None;
+                                            }
+                                        }
+                                        self.pending_profile_delete = None;
+                                    }
+                                    if ui.button(i18n::text(language, "Cancel deletion")).clicked() {
+                                        self.pending_profile_delete = None;
+                                    }
+                                } else if ui.button(i18n::text(language, "Delete")).clicked() {
                                     let n = name.clone();
-                                    modify(&sh, move |c| {
-                                        c.profiles.remove(&n);
-                                    });
-                                    if self
-                                        .pending_profile_overwrite
-                                        .as_ref()
-                                        .is_some_and(|profile| profile.name == *name)
-                                    {
-                                        self.pending_profile_overwrite = None;
+                                    if profile_is_in_use(&cfg, &n) {
+                                        self.profile_warning = Some(
+                                            "This profile is assigned to a game rule. Change that rule before deleting the profile.",
+                                        );
+                                    } else {
+                                        self.pending_profile_delete = Some(n);
                                     }
                                 }
-                                self.pending_profile_delete = None;
+                            });
+                            for m in &p.monitors {
+                                ui.monospace(format!(
+                                    "   {:<20} {}x{} @{}Hz  ({},{})  {}%",
+                                    m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
+                                ));
                             }
-                            if ui.button(i18n::text(language, "Cancel deletion")).clicked() {
-                                self.pending_profile_delete = None;
-                            }
-                        } else if ui.button(i18n::text(language, "Delete")).clicked() {
-                            let n = name.clone();
-                            if profile_is_in_use(&cfg, &n) {
-                                self.profile_warning = Some(
-                                    "This profile is assigned to a game rule. Change that rule before deleting the profile.",
-                                );
-                            } else {
-                                self.pending_profile_delete = Some(n);
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::text(language, "Save current as"));
+                        ui.text_edit_singleline(&mut self.cap_name);
+                        if ui.button(i18n::text(language, "Capture current layout")).clicked()
+                            && !self.cap_name.trim().is_empty()
+                        {
+                            match display::capture() {
+                                Ok(m) => {
+                                    let n = self.cap_name.trim().to_string();
+                                    self.save_or_confirm_profile(
+                                        &sh,
+                                        &cfg,
+                                        Profile {
+                                            name: n,
+                                            monitors: m,
+                                        },
+                                    );
+                                }
+                                Err(e) => engine::log(&sh, format!("capture failed: {e:#}")),
                             }
                         }
                     });
-                    for m in &p.monitors {
-                        ui.monospace(format!(
-                            "   {:<20} {}x{} @{}Hz  ({},{})  {}%",
-                            m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
-                        ));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::text(language, "Triple profile"));
+                        ui.text_edit_singleline(&mut self.sim_name);
+                        ui.add(egui::DragValue::new(&mut self.sim_w).range(640..=7680));
+                        ui.label("x");
+                        ui.add(egui::DragValue::new(&mut self.sim_h).range(480..=4320));
+                        ui.add(egui::DragValue::new(&mut self.sim_hz).suffix(" Hz").range(30..=500));
+                        if ui.button(i18n::text(language, "Create triple from current monitors")).clicked()
+                            && !self.sim_name.trim().is_empty()
+                        {
+                            match display::sim_triple(
+                                self.sim_name.trim(),
+                                self.sim_w,
+                                self.sim_h,
+                                self.sim_hz,
+                            ) {
+                                Ok(p) => {
+                                    self.save_or_confirm_profile(&sh, &cfg, p);
+                                }
+                                Err(e) => engine::log(&sh, format!("triple failed: {e:#}")),
+                            }
+                        }
                     });
-                }
-                ui.horizontal(|ui| {
-                    ui.label(i18n::text(language, "Save current as"));
-                    ui.text_edit_singleline(&mut self.cap_name);
-                    if ui.button(i18n::text(language, "Capture current layout")).clicked()
-                        && !self.cap_name.trim().is_empty()
-                    {
-                        match display::capture() {
-                            Ok(m) => {
-                                let n = self.cap_name.trim().to_string();
-                                self.save_or_confirm_profile(
-                                    &sh,
-                                    &cfg,
-                                    Profile {
-                                        name: n,
-                                        monitors: m,
-                                    },
-                                );
-                            }
-                            Err(e) => engine::log(&sh, format!("capture failed: {e:#}")),
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(i18n::text(language, "Triple profile"));
-                    ui.text_edit_singleline(&mut self.sim_name);
-                    ui.add(egui::DragValue::new(&mut self.sim_w).range(640..=7680));
-                    ui.label("x");
-                    ui.add(egui::DragValue::new(&mut self.sim_h).range(480..=4320));
-                    ui.add(egui::DragValue::new(&mut self.sim_hz).suffix(" Hz").range(30..=500));
-                    if ui.button(i18n::text(language, "Create triple from current monitors")).clicked()
-                        && !self.sim_name.trim().is_empty()
-                    {
-                        match display::sim_triple(
-                            self.sim_name.trim(),
-                            self.sim_w,
-                            self.sim_h,
-                            self.sim_hz,
-                        ) {
-                            Ok(p) => {
-                                self.save_or_confirm_profile(&sh, &cfg, p);
-                            }
-                            Err(e) => engine::log(&sh, format!("triple failed: {e:#}")),
-                        }
-                    }
-                });
-                ui.label(i18n::text(language, "Tip: capture 'desktop' first, while your normal layout is active, then create the triple."));
-                ui.separator();
+                    ui.label(i18n::text(language, "Tip: capture 'desktop' first, while your normal layout is active, then create the triple."));
+                    ui.separator();
                 }
 
                 // ------------------------------------------ window sizing page
@@ -1278,10 +1298,10 @@ impl eframe::App for App {
 
                 // ------------------------------------------------ rules
                 if self.page == Page::Games {
-                ui.heading(i18n::text(language, "Window resizing"));
+                ui.heading(i18n::text(language, "Game rules"));
                 ui.small(i18n::text(
                     language,
-                    "Set each game's window size and position here. Rules apply automatically at game start; Resize window now applies the saved rule to a running game.",
+                    "Configure display switching, monitor isolation, and optional window resizing for each game.",
                 ));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1291,6 +1311,7 @@ impl eframe::App for App {
                 if cfg.rules.is_empty() {
                     ui.label(i18n::text(language, "No game rules yet. Add one below to automate a game's display setup."));
                 }
+                let rule_count = cfg.rules.len();
                 for (i, r) in cfg.rules.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1309,6 +1330,38 @@ impl eframe::App for App {
                             });
                         }
                         ui.strong(&r.exe);
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new("↑"))
+                            .on_hover_text(i18n::text(language, "Move rule up"))
+                            .clicked()
+                        {
+                            modify(&sh, move |c| {
+                                if i > 0 && i < c.rules.len() {
+                                    c.rules.swap(i - 1, i);
+                                }
+                            });
+                            if self.edit_rule_index == Some(i) {
+                                self.edit_rule_index = Some(i - 1);
+                            } else if self.edit_rule_index == Some(i - 1) {
+                                self.edit_rule_index = Some(i);
+                            }
+                        }
+                        if ui
+                            .add_enabled(i + 1 < rule_count, egui::Button::new("↓"))
+                            .on_hover_text(i18n::text(language, "Move rule down"))
+                            .clicked()
+                        {
+                            modify(&sh, move |c| {
+                                if i + 1 < c.rules.len() {
+                                    c.rules.swap(i, i + 1);
+                                }
+                            });
+                            if self.edit_rule_index == Some(i) {
+                                self.edit_rule_index = Some(i + 1);
+                            } else if self.edit_rule_index == Some(i + 1) {
+                                self.edit_rule_index = Some(i);
+                            }
+                        }
                         if r.launch.as_deref().is_some_and(|l| !l.trim().is_empty())
                             && ui.button(i18n::text(language, "Launch"))
                                 .on_hover_text(i18n::text(
@@ -1393,12 +1446,10 @@ impl eframe::App for App {
                                 monitor_label(&self.monitors, &r.keep_monitor, "the primary monitor", language)
                             )
                         }
+                    } else if language == Language::Hungarian {
+                        "minden kijelző bekapcsolva marad".to_string()
                     } else {
-                        if language == Language::Hungarian {
-                            "minden kijelző bekapcsolva marad".to_string()
-                        } else {
-                            "all monitors stay on".to_string()
-                        }
+                        "all monitors stay on".to_string()
                     };
                     let revert_label = yes_no(language, r.wants_revert());
                     let alt_tab_label = yes_no(language, r.restore_on_alt_tab);
@@ -1486,7 +1537,6 @@ impl eframe::App for App {
                             "Turn off every monitor except the selected one while this game is running.",
                         ));
                     if self.rule_isolate {
-                        self.rule_revert = true;
                         egui::ComboBox::from_label(i18n::text(language, "keep"))
                             .selected_text(monitor_label(&self.monitors, &self.rule_keep, i18n::text(language, "primary monitor"), language))
                             .show_ui(ui, |ui| {
@@ -1498,14 +1548,24 @@ impl eframe::App for App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_enabled(!self.rule_isolate, egui::Checkbox::new(
-                        &mut self.rule_revert,
-                        i18n::text(language, "restore when game exits"),
-                    ))
-                    .on_hover_text(i18n::text(
-                        language,
-                        "Restore the saved monitor layout when this game exits.",
-                    ));
+                    let forced_revert = self.rule_isolate || self.rule_alttab;
+                    let mut revert_checked = self.rule_revert || forced_revert;
+                    if ui
+                        .add_enabled(
+                            !forced_revert,
+                            egui::Checkbox::new(
+                                &mut revert_checked,
+                                i18n::text(language, "restore when game exits"),
+                            ),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Restore the saved monitor layout when this game exits.",
+                        ))
+                        .changed()
+                    {
+                        self.rule_revert = revert_checked;
+                    }
                     ui.checkbox(&mut self.rule_alttab, i18n::text(language, "restore when I alt-tab away"))
                         .on_hover_text(i18n::text(
                             language,
@@ -1559,6 +1619,72 @@ impl eframe::App for App {
                             ));
                         }
                     });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(i18n::text(language, "Capture from running window"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Read the running game window's current position and size.",
+                            ))
+                            .clicked()
+                        {
+                            if let Some(exe) = process_name(&self.rule_exe) {
+                                match engine::capture_exe_window_rect(&exe) {
+                                    Ok(Some(captured)) => {
+                                        self.rect = captured;
+                                        self.rule_error = None;
+                                    }
+                                    Ok(None) => {
+                                        self.rule_error = Some(if language == Language::Hungarian {
+                                            format!("Nem található látható ablak ehhez: {exe}.")
+                                        } else {
+                                            format!("No visible window found for {exe}.")
+                                        });
+                                    }
+                                    Err(e) => {
+                                        self.rule_error = Some(format!("{e:#}"));
+                                    }
+                                }
+                            } else {
+                                self.rule_error = Some(if language == Language::Hungarian {
+                                    "Előbb add meg a játék .exe nevét.".into()
+                                } else {
+                                    "Enter the game's .exe name first.".into()
+                                });
+                            }
+                        }
+                        egui::ComboBox::from_id_salt("snap-to-monitor")
+                            .selected_text(i18n::text(language, "Snap to monitor"))
+                            .show_ui(ui, |ui| {
+                                if !self.monitors.is_empty()
+                                    && ui
+                                        .selectable_label(false, i18n::text(language, "All monitors"))
+                                        .clicked()
+                                {
+                                    self.rect = default_window_rect(&self.monitors);
+                                }
+                                for (idx, m) in self.monitors.iter().enumerate() {
+                                    let label = format!(
+                                        "{} {}: {} ({}x{} @ {},{})",
+                                        i18n::text(language, "Display"),
+                                        idx + 1,
+                                        m.name,
+                                        m.width,
+                                        m.height,
+                                        m.x,
+                                        m.y
+                                    );
+                                    if ui.selectable_label(false, label).clicked() {
+                                        self.rect = [
+                                            m.x,
+                                            m.y,
+                                            m.width.min(i32::MAX as u32) as i32,
+                                            m.height.min(i32::MAX as u32) as i32,
+                                        ];
+                                    }
+                                }
+                            });
+                    });
                 }
                 if let Some(error) = &self.rule_error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -1609,7 +1735,7 @@ impl eframe::App for App {
                     let rule = Rule {
                         exe,
                         profile: self.rule_profile.clone(),
-                        revert_on_exit: self.rule_revert || self.rule_isolate,
+                        revert_on_exit: self.rule_revert || self.rule_isolate || self.rule_alttab,
                         enabled: true,
                         window,
                         launch,
@@ -1672,7 +1798,7 @@ fn main() -> Result<(), eframe::Error> {
     let reopen_flag = args.iter().any(|a| a == "--reopen");
     let elevated_restart = args.iter().any(|a| a == "--elevated");
 
-    if !sys::single_instance(elevated_restart || reopen_flag) {
+    if !sys::single_instance(elevated_restart) {
         sys::show_main_window(false);
         return Ok(());
     }
@@ -1686,20 +1812,19 @@ fn main() -> Result<(), eframe::Error> {
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     if start_hidden {
-        for _ in 0..80 {
+        for _ in 0..40 {
             if tray_ok.load(Ordering::Relaxed) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        park_in_tray(&tray_ok);
     }
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 820.0])
             .with_min_inner_size([640.0, 480.0])
-            .with_min_inner_size([640.0, 480.0])
+            .with_visible(!start_hidden)
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };

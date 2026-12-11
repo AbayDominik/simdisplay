@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use sim_display::display::{self, Profile};
-use sim_display::{config, engine};
+use sim_display::{config, engine, sys};
 use std::{thread, time::Duration};
 
 fn print_layout(v: &[display::MonitorState]) {
@@ -17,6 +17,18 @@ fn parse_res(s: &str) -> Result<(u32, u32)> {
         .split_once(['x', 'X'])
         .context("resolution must look like 1920x1080")?;
     Ok((w.parse()?, h.parse()?))
+}
+
+fn save_revert_if_missing() -> Result<()> {
+    let path = config::revert_path()?;
+    if path.exists() {
+        return Ok(());
+    }
+    let prev = Profile {
+        name: "previous".into(),
+        monitors: display::capture()?,
+    };
+    config::write_atomic(&path, &serde_json::to_vec_pretty(&prev)?)
 }
 
 fn main() -> Result<()> {
@@ -42,6 +54,7 @@ fn main() -> Result<()> {
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
             config::save(&cfg)?;
+            sys::notify_tray_sync();
             println!("saved '{name}'");
         }
         ["sim-triple", name, rest @ ..] if rest.len() <= 2 => {
@@ -51,10 +64,12 @@ fn main() -> Result<()> {
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
             config::save(&cfg)?;
+            sys::notify_tray_sync();
             println!("saved '{name}'");
         }
         ["apply", name] => {
             let p = cfg.profiles.get(*name).with_context(|| format!("no profile '{name}'"))?;
+            save_revert_if_missing()?;
             if display::apply(p)? {
                 println!("applied '{name}'");
             } else {
@@ -62,19 +77,26 @@ fn main() -> Result<()> {
             }
         }
         // like Win+P "PC screen only": keep one monitor (default: primary), switch the rest off
-        ["isolate"] => display::isolate(&display::primary_device_path()?)?,
+        ["isolate"] => {
+            save_revert_if_missing()?;
+            display::isolate(&display::primary_device_path()?)?;
+        }
         ["isolate", needle] => {
             let n = needle.to_lowercase();
             let m = display::enumerate()?
                 .into_iter()
                 .find(|m| m.friendly.to_lowercase().contains(&n) || m.gdi.to_lowercase().contains(&n))
                 .with_context(|| format!("no active monitor matches '{needle}'"))?;
+            save_revert_if_missing()?;
             display::isolate(&m.device_path)?;
             println!("kept {}", m.friendly);
         }
         // like Win+P "Extend": switch everything back on
         ["enable-all"] => {
             display::enable_all()?;
+            if let Ok(path) = config::revert_path() {
+                let _ = std::fs::remove_file(path);
+            }
             println!("all monitors on");
         }
         ["run"] => {

@@ -11,6 +11,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL=https://github.com/AbayDominik/simdisplay
+AppMutex=Local\SimDisplayGui
 DefaultDirName={localappdata}\Programs\Sim Display
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -44,5 +45,5 @@ Name: "{autodesktop}\Sim Display"; Filename: "{app}\sim-display-gui.exe"; Tasks:
 Filename: "{app}\sim-display-gui.exe"; Description: "Launch Sim Display"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v SimDisplay /f"; Flags: runhidden
-Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN SimDisplay /F"; Flags: runhidden
+Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v SimDisplay /f"; Flags: runhidden; RunOnceId: "RemoveRunKey"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN SimDisplay /F"; Flags: runhidden; RunOnceId: "RemoveScheduledTask"

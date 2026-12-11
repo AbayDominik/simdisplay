@@ -1,11 +1,13 @@
 //! Capture / apply monitor layouts (position, resolution, refresh, scale).
-//! Monitors stay enabled; only their modes/positions/scaling change.
 use crate::dpi;
 use crate::layout;
 pub use crate::layout::{MonitorState, Profile};
 use anyhow::{anyhow, bail, Context, Result};
 use std::mem::{size_of, zeroed};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{HWND, LUID, POINTL};
@@ -158,28 +160,47 @@ pub fn supported_refresh(gdi: &str, w: u32, h: u32) -> Vec<u32> {
     out
 }
 
+fn wait_until_displays<F>(timeout: Duration, mut predicate: F)
+where
+    F: FnMut(&[Active]) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(active) = enumerate() {
+            if predicate(&active) {
+                thread::sleep(Duration::from_millis(120));
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn apply_inner(profile: &Profile) -> Result<()> {
+    let (wanted_monitors, primary_idx) = layout::normalize_primary_origin(&profile.monitors)?;
     let mut cur = enumerate()?;
     // some wanted monitors are switched off (isolated)? turn everything back on first
-    if profile
-        .monitors
+    if wanted_monitors
         .iter()
         .any(|t| !cur.iter().any(|c| c.device_path == t.device_path))
     {
         enable_all()?;
         cur = enumerate()?;
     }
-    let mut plan = Vec::new();
-    for t in &profile.monitors {
+    let mut plan = Vec::with_capacity(wanted_monitors.len());
+    for (idx, t) in wanted_monitors.iter().enumerate() {
         let m = cur
             .iter()
             .find(|c| c.device_path == t.device_path)
             .ok_or_else(|| anyhow!("monitor not active: {} ({})", t.name, t.device_path))?;
-        plan.push((m, t));
+        plan.push((m, t, idx == primary_idx));
     }
 
     // 0) validate every mode BEFORE touching anything
-    for (m, t) in &plan {
+    for (m, t, _) in &plan {
         let rates = supported_refresh(&m.gdi, t.width, t.height);
         if rates.is_empty() {
             bail!(
@@ -201,8 +222,9 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         }
     }
 
-    // 1) queue mode + position changes for every monitor (nothing happens yet)
-    for (m, t) in &plan {
+    // 1) queue mode + position changes (primary first, then remaining profile monitors)
+    plan.sort_by_key(|(_, _, is_primary)| !*is_primary);
+    for (m, t, is_primary) in &plan {
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
@@ -211,7 +233,7 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         dm.dmDisplayFrequency = t.refresh;
         dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: t.x, y: t.y };
         let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if t.x == 0 && t.y == 0 {
+        if *is_primary {
             flags |= CDS_SET_PRIMARY;
         }
         let name = to_wide(&m.gdi);
@@ -236,6 +258,32 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         }
     }
 
+    // Detach any currently active monitors that are not part of a subset profile
+    for extra in cur
+        .iter()
+        .filter(|c| !wanted_monitors.iter().any(|t| t.device_path == c.device_path))
+    {
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        dm.dmPelsWidth = 0;
+        dm.dmPelsHeight = 0;
+        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+        let name = to_wide(&extra.gdi);
+        let r = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(name.as_ptr()),
+                Some(&dm as *const DEVMODEW),
+                HWND::default(),
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            bail!("detach {} rejected (DISP_CHANGE {})", extra.friendly, r.0);
+        }
+    }
+
     // 2) commit all of them at once
     let r = unsafe {
         ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
@@ -243,11 +291,16 @@ fn apply_inner(profile: &Profile) -> Result<()> {
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }
-    thread::sleep(Duration::from_millis(2000));
+    wait_until_displays(Duration::from_millis(4000), |active| {
+        active.len() == wanted_monitors.len()
+            && wanted_monitors
+                .iter()
+                .all(|t| active.iter().any(|a| a.device_path == t.device_path))
+    });
 
     // 3) scaling, after the new resolutions are live
     let cur = enumerate()?;
-    for t in &profile.monitors {
+    for t in &wanted_monitors {
         let m = cur
             .iter()
             .find(|c| c.device_path == t.device_path)
@@ -262,7 +315,8 @@ fn apply_inner(profile: &Profile) -> Result<()> {
 /// If anything fails halfway, the previous layout is restored.
 pub fn apply(profile: &Profile) -> Result<bool> {
     let before = capture()?;
-    if layout::same_layout(&before, &profile.monitors) {
+    let (normalized, _) = layout::normalize_primary_origin(&profile.monitors)?;
+    if layout::same_layout(&before, &normalized) {
         return Ok(false);
     }
     match apply_inner(profile) {
@@ -345,16 +399,19 @@ pub fn isolate(keep: &str) -> Result<()> {
         )
     };
     if r == 0 {
-        thread::sleep(Duration::from_millis(1500));
+        wait_until_displays(Duration::from_millis(4000), |active| {
+            active.len() == 1 && active[0].device_path == keep
+        });
         return Ok(());
     }
     legacy_detach(keep)
         .with_context(|| format!("SetDisplayConfig failed ({r}) and the fallback failed too"))
 }
 
-/// Fallback: detach via ChangeDisplaySettingsEx (width = height = 0).
+/// Fallback: detach via ChangeDisplaySettingsEx (width = height = 0), queueing `keep` first.
 fn legacy_detach(keep: &str) -> Result<()> {
-    let cur = enumerate()?;
+    let mut cur = enumerate()?;
+    cur.sort_by_key(|m| m.device_path != keep);
     for m in &cur {
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
@@ -364,7 +421,7 @@ fn legacy_detach(keep: &str) -> Result<()> {
         dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
         let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
         if m.device_path == keep {
-            // keep it: only move it to 0,0 and make it primary
+            // keep it first: only move it to 0,0 and make it primary
             dm.dmFields = DM_POSITION;
             flags |= CDS_SET_PRIMARY;
         }
@@ -388,16 +445,32 @@ fn legacy_detach(keep: &str) -> Result<()> {
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }
-    thread::sleep(Duration::from_millis(1500));
+    wait_until_displays(Duration::from_millis(4000), |active| {
+        active.len() == 1 && active[0].device_path == keep
+    });
     Ok(())
 }
 
 /// Switch all connected monitors back on (Windows "Extend").
 pub fn enable_all() -> Result<()> {
+    let before_count = enumerate().map(|v| v.len()).unwrap_or(0);
     let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
     if r != 0 {
         bail!("SetDisplayConfig(extend) failed: {r}");
     }
-    thread::sleep(Duration::from_millis(2500));
+    let started = Instant::now();
+    let mut stable_count = 0usize;
+    let mut stable_ticks = 0u8;
+    wait_until_displays(Duration::from_millis(5000), |active| {
+        let count = active.len();
+        if count == stable_count {
+            stable_ticks = stable_ticks.saturating_add(1);
+        } else {
+            stable_count = count;
+            stable_ticks = 0;
+        }
+        (count > before_count && stable_ticks >= 2)
+            || (started.elapsed() >= Duration::from_millis(400) && stable_ticks >= 2)
+    });
     Ok(())
 }
