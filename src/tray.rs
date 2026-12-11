@@ -341,6 +341,9 @@ fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) {
         .clone();
     if let Some(context) = context {
         context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+        context.request_repaint();
     } else {
         sys::show_main_window(true);
     }
