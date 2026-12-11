@@ -3,37 +3,63 @@ use crate::engine::{self, Cmd, SharedRef};
 use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HDC,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+const TRAY_DISPATCH_MESSAGE: u32 = WM_APP + 2;
+const TRAY_RESTORE_MESSAGE: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
 const OPEN_ITEM: u32 = 1001;
 const WATCH_ITEM: u32 = 1002;
 const RESTORE_ITEM: u32 = 1003;
 const QUIT_ITEM: u32 = 1004;
 const ICON_SIZE: i32 = 32;
+static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn tray_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
+    if message == TRAY_CALLBACK_MESSAGE {
+        let _ = PostThreadMessageW(thread_id, TRAY_DISPATCH_MESSAGE, wparam, lparam);
+        return LRESULT(0);
+    }
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+    if taskbar_created != 0 && message == taskbar_created {
+        let _ = PostThreadMessageW(thread_id, TRAY_RESTORE_MESSAGE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
 
 fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
     let bitmap_info = BITMAPINFO {
@@ -116,10 +142,25 @@ fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
 }
 
 fn create_window() -> Result<HWND> {
+    let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }
+        .context("could not get Sim Display module handle")?;
+    let instance = HINSTANCE(instance.0);
+    let class_name = w!("SimDisplayTrayWindowClass");
+    let class = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(tray_window_proc),
+        hInstance: instance,
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(anyhow!(windows::core::Error::from_win32()))
+            .context("could not register tray window class");
+    }
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            w!("STATIC"),
+            class_name,
             w!("Sim Display Tray"),
             WS_POPUP,
             0,
@@ -128,7 +169,7 @@ fn create_window() -> Result<HWND> {
             0,
             HWND::default(),
             None,
-            HINSTANCE::default(),
+            instance,
             None,
         )
     }
@@ -268,6 +309,13 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
 
 pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
     thread::spawn(move || {
+        let mut initial_message: MSG = unsafe { zeroed() };
+        unsafe {
+            let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
+        }
+        TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::Relaxed);
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
             Err(error) => {
@@ -285,7 +333,6 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                 return;
             }
         };
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let (language, status) = {
             let shared = engine::lock(&sh);
             (shared.cfg.language, shared.status.clone())
@@ -314,7 +361,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
             unsafe {
                 let mut msg: MSG = zeroed();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == TRAY_CALLBACK_MESSAGE {
+                    if msg.message == TRAY_DISPATCH_MESSAGE {
                         match msg.lParam.0 as u32 {
                             WM_LBUTTONDBLCLK => sys::show_main_window(true),
                             WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
@@ -324,7 +371,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                             },
                             _ => {}
                         }
-                    } else if taskbar_created != 0 && msg.message == taskbar_created {
+                    } else if msg.message == TRAY_RESTORE_MESSAGE {
                         if let Err(error) = add_icon(&mut data) {
                             engine::log(
                                 &sh,
