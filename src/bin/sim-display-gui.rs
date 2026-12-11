@@ -233,8 +233,7 @@ fn monitor_map(
 struct App {
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
-    was_visible: bool,
-    hide_pending: Option<Instant>,
+    closing_to_tray: bool,
     page: Page,
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
@@ -265,7 +264,7 @@ struct App {
 }
 
 impl App {
-    fn new(shared: SharedRef, tray_ok: Arc<AtomicBool>, start_hidden: bool) -> Self {
+    fn new(shared: SharedRef, tray_ok: Arc<AtomicBool>) -> Self {
         let monitors = match display::capture() {
             Ok(monitors) => monitors,
             Err(e) => {
@@ -277,12 +276,7 @@ impl App {
         App {
             shared,
             tray_ok,
-            was_visible: !start_hidden,
-            hide_pending: if start_hidden {
-                Some(Instant::now())
-            } else {
-                None
-            },
+            closing_to_tray: false,
             page: Page::Overview,
             monitors,
             last_monitor_refresh: Instant::now(),
@@ -368,18 +362,6 @@ impl App {
         self.rect = default_window_rect(&self.monitors);
     }
 
-    fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.was_visible = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
-        if let Err(error) = sys::trim_working_set() {
-            engine::log(
-                &self.shared,
-                format!("could not reduce idle working set: {error:#}"),
-            );
-        }
-    }
-
     fn save_or_confirm_profile(&mut self, sh: &SharedRef, cfg: &Config, profile: Profile) {
         if cfg.profiles.contains_key(&profile.name) {
             self.pending_profile_overwrite = Some(profile);
@@ -394,35 +376,27 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let tray_ok = self.tray_ok.load(Ordering::Relaxed);
-        // close button hides to the tray (only if the tray icon exists)
+        // close button destroys the GUI window while keeping the tray + engine alive
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
-            return;
-        }
-        // "start hidden": wait for the tray icon, then hide
-        if let Some(t) = self.hide_pending {
-            if tray_ok {
-                self.hide_to_tray(ctx);
-                self.hide_pending = None;
-                return;
-            } else if t.elapsed() > Duration::from_secs(4) {
-                self.hide_pending = None;
+            if !self.closing_to_tray {
+                self.closing_to_tray = true;
+                if let Err(error) = sys::trim_working_set() {
+                    engine::log(
+                        &self.shared,
+                        format!("could not reduce idle working set: {error:#}"),
+                    );
+                }
             }
+            return;
         }
 
         let visible = sys::main_window_visible();
-        if !visible {
-            if self.was_visible {
-                self.was_visible = false;
-                ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
-            }
-            return;
-        }
-        self.was_visible = true;
-
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         ctx.request_repaint_after(idle_repaint_interval(visible, focused));
+        if !visible {
+            return;
+        }
+
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
             && self.last_monitor_refresh.elapsed() >= MONITOR_REFRESH_INTERVAL
@@ -1669,25 +1643,48 @@ impl eframe::App for App {
     }
 }
 
+fn park_in_tray(tray_ok: &AtomicBool) -> bool {
+    if !tray_ok.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _ = sys::trim_working_set();
+    loop {
+        std::thread::park();
+    }
+}
+
 fn main() -> Result<(), eframe::Error> {
     sim_display::init_process();
     sim_display::cpu_diag::register_current_thread("gui");
     let args: Vec<String> = std::env::args().collect();
     let tray_flag = args.iter().any(|a| a == "--tray");
+    let reopen_flag = args.iter().any(|a| a == "--reopen");
     let elevated_restart = args.iter().any(|a| a == "--elevated");
 
-    if !sys::single_instance(elevated_restart) {
+    if !sys::single_instance(elevated_restart || reopen_flag) {
         sys::show_main_window(false);
         return Ok(());
     }
 
     let shared = engine::new_shared();
-    let start_hidden = tray_flag || engine::lock(&shared).cfg.start_hidden;
+    let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
     let gui_context = Arc::new(std::sync::Mutex::new(None));
     tray::spawn(shared.clone(), tray_ok.clone(), gui_context.clone());
     sim_display::cpu_diag::start_if_enabled(shared.clone());
+
+    if start_hidden {
+        for _ in 0..80 {
+            if tray_ok.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if park_in_tray(&tray_ok) {
+            return Ok(());
+        }
+    }
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1695,7 +1692,7 @@ fn main() -> Result<(), eframe::Error> {
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
-    eframe::run_native(
+    let res = eframe::run_native(
         sys::WINDOW_TITLE,
         opts,
         Box::new(move |cc| {
@@ -1707,9 +1704,14 @@ fn main() -> Result<(), eframe::Error> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(shared, tray_ok, start_hidden)))
+            Ok(Box::new(App::new(shared, tray_ok.clone())))
         }),
-    )
+    );
+
+    if park_in_tray(&tray_ok) {
+        return Ok(());
+    }
+    res
 }
 
 #[cfg(test)]
