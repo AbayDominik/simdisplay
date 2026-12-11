@@ -27,7 +27,11 @@ For a stable version, download **`sim-display-setup.exe`** from the repository's
 adds a Start menu shortcut; **you do not need Rust or administrator rights**.
 The portable ZIP is available too if you would rather extract and run the app
 without installing it. A SHA-256 checksum is published alongside both files.
-The installer is currently unsigned, so Windows may show a SmartScreen warning.
+Executables in both downloads are currently unsigned, so Windows may show a
+SmartScreen warning when you run them. Removing the unknown-publisher warning
+requires signing the executables with a trusted Authenticode code-signing
+certificate; a newly signed app may still need time to build SmartScreen
+reputation.
 
 For an unreleased build, download the **`sim-display-downloads`** artifact from
 a successful workflow run in the **Actions** tab. These downloads are built
@@ -90,17 +94,19 @@ automation tasks to monitor, its engine waits for a setting change or command
 instead of polling processes and focus. With automation enabled, process checks
 run once per second by default, while focus checks run only when needed for
 fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
-per second while focused and every ten seconds while unfocused; input still
-triggers immediate updates. Live monitor details refresh at most every ten
-seconds while the window is focused on the Overview or Display layouts page;
-the Refresh button updates them immediately. While the main window is hidden
-or minimized, Windows is asked to trim the process working set every 30
-seconds; pages needed by background automation may be brought back into
-memory, and pages used by the interface are needed again when it is shown.
-This reduces resident memory but does not reduce committed virtual memory or
-guarantee a particular RAM figure. It draws its own window, not game frames.
-Like any running app, it still uses some CPU and memory, but it does not add
-work to a game's rendering loop.
+every five seconds while focused, every ten seconds while unfocused, and every
+sixty seconds while hidden; input still triggers immediate updates. Live
+monitor details refresh at most every ten seconds while the window is focused
+on the Overview or Display layouts page; the Refresh button updates them
+immediately. When the main window is hidden, the working set is trimmed
+immediately and then every 30 seconds; pages needed by background automation
+may be brought back into memory, and pages used by the interface are needed
+again when it is shown. This reduces resident memory but does not reduce
+committed virtual memory or guarantee a particular RAM figure. It draws its
+own window, not game frames. Like any running app, it still uses some CPU and
+memory, but it does not add work to a game's rendering loop. Alt-tab restore
+is immediate by default and checks foreground focus every 100 ms while that
+behavior is active; increase the optional delay to ignore brief focus changes.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.

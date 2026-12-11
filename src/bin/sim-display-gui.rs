@@ -12,6 +12,16 @@ use std::time::{Duration, Instant};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+fn idle_repaint_interval(visible: bool, focused: bool) -> Duration {
+    if !visible {
+        Duration::from_secs(60)
+    } else if focused {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
 fn pick_executable(language: Language) -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
         .add_filter(i18n::text(language, "Windows applications"), &["exe"])
@@ -354,6 +364,16 @@ impl App {
         self.rect = default_window_rect(&self.monitors);
     }
 
+    fn hide_to_tray(&self) {
+        sys::hide_main_window();
+        if let Err(error) = sys::trim_working_set() {
+            engine::log(
+                &self.shared,
+                format!("could not reduce idle working set: {error:#}"),
+            );
+        }
+    }
+
     fn save_or_confirm_profile(&mut self, sh: &SharedRef, cfg: &Config, profile: Profile) {
         if cfg.profiles.contains_key(&profile.name) {
             self.pending_profile_overwrite = Some(profile);
@@ -368,11 +388,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        ctx.request_repaint_after(if focused {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(10)
-        });
+        ctx.request_repaint_after(idle_repaint_interval(sys::main_window_visible(), focused));
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
             && self.last_monitor_refresh.elapsed() >= MONITOR_REFRESH_INTERVAL
@@ -395,12 +411,12 @@ impl eframe::App for App {
         // close button hides to the tray (only if the tray icon exists)
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            sys::hide_main_window();
+            self.hide_to_tray();
         }
         // "start hidden": wait for the tray icon, then hide
         if let Some(t) = self.hide_pending {
             if tray_ok {
-                sys::hide_main_window();
+                self.hide_to_tray();
                 self.hide_pending = None;
             } else if t.elapsed() > Duration::from_secs(4) {
                 self.hide_pending = None;
@@ -722,10 +738,10 @@ impl eframe::App for App {
                                 language,
                                 "Wait this long after focus changes before restoring or reapplying a layout.",
                             ));
-                        if ui.add(egui::DragValue::new(&mut a).range(1..=30).suffix(" s"))
+                        if ui.add(egui::DragValue::new(&mut a).range(0..=30).suffix(" s"))
                             .on_hover_text(i18n::text(
                                 language,
-                                "Prevents brief focus changes from triggering an unnecessary display switch.",
+                                "Use 0 for immediate switching; higher values ignore brief focus changes.",
                             ))
                             .changed()
                         {
@@ -1453,9 +1469,21 @@ fn main() -> Result<(), eframe::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_window_rect, process_name, profile_is_in_use, valid_window_rect, yes_no};
+    use super::{
+        default_window_rect, idle_repaint_interval, process_name, profile_is_in_use,
+        valid_window_rect, yes_no,
+    };
     use sim_display::config::{Config, Language, Rule};
     use sim_display::display::MonitorState;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_repaints_slow_down_when_unfocused_or_hidden() {
+        assert_eq!(idle_repaint_interval(true, true), Duration::from_secs(5));
+        assert_eq!(idle_repaint_interval(true, false), Duration::from_secs(10));
+        assert_eq!(idle_repaint_interval(false, false), Duration::from_secs(60));
+        assert_eq!(idle_repaint_interval(false, true), Duration::from_secs(60));
+    }
 
     #[test]
     fn executable_picker_accepts_exe_paths_and_returns_process_name() {
