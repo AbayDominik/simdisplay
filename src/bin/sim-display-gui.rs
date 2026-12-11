@@ -233,6 +233,7 @@ fn monitor_map(
 struct App {
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
+    was_visible: bool,
     hide_pending: Option<Instant>,
     page: Page,
     monitors: Vec<MonitorState>,
@@ -276,6 +277,7 @@ impl App {
         App {
             shared,
             tray_ok,
+            was_visible: !start_hidden,
             hide_pending: if start_hidden {
                 Some(Instant::now())
             } else {
@@ -366,9 +368,10 @@ impl App {
         self.rect = default_window_rect(&self.monitors);
     }
 
-    fn hide_to_tray(&self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.was_visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
         if let Err(error) = sys::trim_working_set() {
             engine::log(
                 &self.shared,
@@ -390,8 +393,36 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let tray_ok = self.tray_ok.load(Ordering::Relaxed);
+        // close button hides to the tray (only if the tray icon exists)
+        if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            return;
+        }
+        // "start hidden": wait for the tray icon, then hide
+        if let Some(t) = self.hide_pending {
+            if tray_ok {
+                self.hide_to_tray(ctx);
+                self.hide_pending = None;
+                return;
+            } else if t.elapsed() > Duration::from_secs(4) {
+                self.hide_pending = None;
+            }
+        }
+
+        let visible = sys::main_window_visible();
+        if !visible {
+            if self.was_visible {
+                self.was_visible = false;
+                ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
+            }
+            return;
+        }
+        self.was_visible = true;
+
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        let mut visible = sys::main_window_visible();
+        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
             && self.last_monitor_refresh.elapsed() >= MONITOR_REFRESH_INTERVAL
@@ -410,27 +441,6 @@ impl eframe::App for App {
             (g.cfg.clone(), g.status.clone(), logs, g.elevated)
         };
         let language = cfg.language;
-        let tray_ok = self.tray_ok.load(Ordering::Relaxed);
-        // close button hides to the tray (only if the tray icon exists)
-        if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
-            visible = false;
-        }
-        // "start hidden": wait for the tray icon, then hide
-        if let Some(t) = self.hide_pending {
-            if tray_ok {
-                self.hide_to_tray(ctx);
-                self.hide_pending = None;
-                visible = false;
-            } else if t.elapsed() > Duration::from_secs(4) {
-                self.hide_pending = None;
-            }
-        }
-        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
-        if !visible {
-            return;
-        }
 
         egui::SidePanel::left("sim-display-navigation")
             .resizable(false)
