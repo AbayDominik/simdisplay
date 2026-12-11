@@ -68,6 +68,8 @@ Configuration, logs, and the saved recovery layout are stored in
 automatic switch is interrupted, restart Sim Display; it checks for a saved
 recovery layout on startup. You can also use **Enable all monitors / restore
 layout** to restore the saved layout or re-enable all monitors.
+If `config.json` cannot be parsed, Sim Display preserves its contents in a
+uniquely named `config.json.corrupt.*.bak` file before using default settings.
 
 Sim Display runs alongside games; it does not inject into a game or install an
 overlay. When there are no enabled rules, fullscreen automation, or active
