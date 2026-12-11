@@ -29,11 +29,19 @@ if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup failed with exit code $LASTEXITCODE"
 }
 
-$portableDir = "portable"
-New-Item -ItemType Directory -Force $portableDir | Out-Null
-Copy-Item -Path ($binaries + @("README.md", "LICENSE")) -Destination $portableDir
+$portableDir = Join-Path ([System.IO.Path]::GetTempPath()) (
+    "sim-display-portable-$PID-$([guid]::NewGuid().ToString('N'))"
+)
+$portableFiles = $binaries + @("README.md", "LICENSE")
 $portableZip = "sim-display-portable-windows-x64.zip"
-Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $portableZip -Force
+New-Item -ItemType Directory $portableDir | Out-Null
+try {
+    Copy-Item -Path $portableFiles -Destination $portableDir
+    Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $portableZip -Force
+}
+finally {
+    Remove-Item -LiteralPath $portableDir -Recurse -Force
+}
 
 $assets = @("dist\sim-display-setup.exe", $portableZip)
 $checksums = foreach ($asset in $assets) {
