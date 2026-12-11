@@ -11,6 +11,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Overview" => "Áttekintés",
         "Display layouts" => "Kijelző-elrendezések",
         "Game rules" => "Játékszabályok",
+        "Window sizing" => "Ablakméretezés",
         "Fullscreen automation" => "Teljes képernyős automatizálás",
         "Settings" => "Beállítások",
         "Activity log" => "Eseménynapló",
@@ -22,6 +23,25 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "A játékok indításakor végrehajtott műveletek beállítása"
         }
         "Window resizing" => "Ablak átméretezése",
+        "Set up automatic and one-click window sizing profiles for games." => {
+            "Játékablakok automatikus méretezésének és egykattintásos alkalmazásának beállítása."
+        }
+        "Window sizing profiles" => "Ablakméretezési profilok",
+        "Set a game's window size and position, apply it automatically at game start, or resize a running game with one click." => {
+            "Állítsd be a játékablak méretét és pozícióját, alkalmazd automatikusan indításkor, vagy méretezd át a futó játékot egy kattintással."
+        }
+        "No game rules yet. Add a window sizing profile to get started." => {
+            "Még nincs játékszabály. Kezdésként adj hozzá egy ablakméretezési profilt."
+        }
+        "Window spans all monitors" => "Az ablak az összes kijelzőre kiterjed",
+        "Custom window position and size" => "Egyéni ablakpozíció és -méret",
+        "Borderless" => "Keret nélkül",
+        "Windowed" => "Ablakos",
+        "No window sizing saved" => "Nincs mentett ablakméretezés",
+        "Edit window settings" => "Ablakbeállítások szerkesztése",
+        "Set up window sizing" => "Ablakméretezés beállítása",
+        "Add a window sizing profile" => "Ablakméretezési profil hozzáadása",
+        "Disabled" => "Letiltva",
         "Set each game's window size and position here. Rules apply automatically at game start; Resize window now applies the saved rule to a running game." => {
             "Itt állíthatod be a játék ablakának méretét és pozícióját. A szabályok automatikusan érvényesülnek a játék indításakor; az Ablak átméretezése most gomb a futó játékra alkalmazza a mentett szabályt."
         }
@@ -29,6 +49,32 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Játékok kijelző- és ablakviselkedésének beállítása"
         }
         "Control automatic monitor isolation" => "Automatikus kijelző-leválasztás beállítása",
+        "When the game loses focus" => "Amikor a játék elveszíti a fókuszt",
+        "Restore monitors when I Alt-Tab away" => "Kijelzők visszaállítása Alt-Tab használatakor",
+        "Temporarily restore the previous display layout while the game is in the background." => {
+            "Az előző kijelzőelrendezés ideiglenes visszaállítása, amíg a játék a háttérben fut."
+        }
+        "Keep monitors off until the game exits" => "Kijelzők kikapcsolva tartása a játék bezárásáig",
+        "Alt-Tab will not restore displays. The previous layout is still restored automatically when the game exits." => {
+            "Az Alt-Tab nem állítja vissza a kijelzőket. Az előző elrendezés a játék bezárásakor automatikusan visszaáll."
+        }
+        "Fullscreen game detection" => "Teljes képernyős játékok felismerése",
+        "Detect all fullscreen apps" => "Minden teljes képernyős alkalmazás felismerése",
+        "Any fullscreen app can trigger monitor isolation unless it is listed under Exceptions." => {
+            "Bármely teljes képernyős alkalmazás kikapcsolhatja a többi kijelzőt, kivéve ha a Kivételek között szerepel."
+        }
+        "Detect selected executables only" => "Csak a kiválasztott programok felismerése",
+        "Only selected executables can trigger isolation. Entries under Exceptions are still ignored." => {
+            "Csak a kiválasztott programok kapcsolhatják ki a többi kijelzőt. A Kivételek között szereplő programok továbbra is figyelmen kívül maradnak."
+        }
+        "Selected games" => "Kiválasztott játékok",
+        "Add game executable…" => "Játékfájl hozzáadása…",
+        "No games selected yet. Add an executable to enable selected-game detection." => {
+            "Még nincs kiválasztott játék. A kiválasztott játékok felismeréséhez adj hozzá egy végrehajtható fájlt."
+        }
+        "Remove this executable from selected-game detection." => {
+            "A végrehajtható fájl eltávolítása a kiválasztott játékok közül."
+        }
         "Tune startup and detection behavior" => "Indítási és felismerési beállítások",
         "Recent actions and recovery messages" => "Legutóbbi műveletek és helyreállítási üzenetek",
         "MONITOR CONTROL" => "KIJELZŐVEZÉRLÉS",

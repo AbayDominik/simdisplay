@@ -2,7 +2,7 @@
 //! - Rules: a known game starts -> apply its profile and window rule; restore on exit or alt-tab.
 //! - Auto mode: a fullscreen foreground app -> turn other monitors off; restore on alt-tab or exit.
 //! - Commands: apply, restore, launch, and test actions from the GUI, tray, and CLI.
-use crate::config::{self, Config, Rule};
+use crate::config::{self, Config, FullscreenCfg, Rule};
 use crate::display::{self, from_wide, Profile};
 use crate::{focus, sys, window};
 use anyhow::{Context, Result};
@@ -40,6 +40,17 @@ fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
                 .iter()
                 .any(|(_, name)| name.eq_ignore_ascii_case(&rule.exe))
         })
+}
+
+fn fullscreen_process_allowed(cfg: &FullscreenCfg, exe: &str) -> bool {
+    !cfg.exclude
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(exe))
+        && (!cfg.only_selected
+            || cfg
+                .include
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(exe)))
 }
 
 pub struct Shared {
@@ -822,12 +833,7 @@ impl Engine {
         let Some(exe) = self.names.get(&pid).cloned() else {
             return;
         };
-        if cfg
-            .fullscreen
-            .exclude
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(&exe))
-        {
+        if !fullscreen_process_allowed(&cfg.fullscreen, &exe) {
             self.cand = None;
             return;
         }
@@ -1093,6 +1099,19 @@ mod tests {
             ..enabled_rule_config
         };
         assert!(!has_running_enabled_rule(&watcher_off_config, &processes));
+    }
+
+    #[test]
+    fn fullscreen_scope_supports_all_or_selected_executables() {
+        let mut cfg = FullscreenCfg::default();
+        assert!(fullscreen_process_allowed(&cfg, "game.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
+
+        cfg.only_selected = true;
+        cfg.include = vec!["GAME.EXE".into()];
+        assert!(fullscreen_process_allowed(&cfg, "game.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "other.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
     }
 
     #[test]
