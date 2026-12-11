@@ -1,7 +1,8 @@
-//! The "Resize Raccoon" part: find a game's window, strip the borders, move/resize it.
+//! Game window selection and resizing helpers.
 use crate::config::WindowRule;
 use crate::{display, layout};
 use anyhow::{bail, Context, Result};
+use std::mem::size_of;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -48,6 +49,26 @@ fn span_all() -> Result<(i32, i32, i32, i32)> {
     layout::bounding_box(&display::capture()?).context("no monitors")
 }
 
+unsafe fn restore_window_frame(hwnd: HWND, style: isize, ex_style: isize) -> Result<()> {
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    if GetWindowLongPtrW(hwnd, GWL_STYLE) != style
+        || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != ex_style
+    {
+        bail!("could not restore the original game window styles");
+    }
+    SetWindowPos(
+        hwnd,
+        HWND::default(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+    .context("could not refresh the original game window frame")
+}
+
 /// Ok(true) = applied, Ok(false) = window not there yet.
 pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
     let Some(hwnd) = find_main_window(pid) else {
@@ -65,34 +86,51 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
     y.checked_add(h)
         .context("window bottom edge is outside the coordinate range")?;
     unsafe {
+        let mut original_placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut original_placement)
+            .context("could not read the original game window placement")?;
+        let original_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let original_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if rule.borderless {
-            let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let strip = (WS_CAPTION.0
                 | WS_THICKFRAME.0
                 | WS_MINIMIZEBOX.0
                 | WS_MAXIMIZEBOX.0
                 | WS_SYSMENU.0) as isize;
-            let style = st & !strip;
+            let style = original_style & !strip;
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             if GetWindowLongPtrW(hwnd, GWL_STYLE) != style {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, st);
+                if let Err(restore_error) =
+                    restore_window_frame(hwnd, original_style, original_ex_style)
+                {
+                    bail!(
+                        "could not remove the game window border; restoring its original frame also failed: {restore_error:#}"
+                    );
+                }
                 bail!("could not remove the game window border");
             }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let exs = (WS_EX_DLGMODALFRAME.0
                 | WS_EX_CLIENTEDGE.0
                 | WS_EX_STATICEDGE.0
                 | WS_EX_WINDOWEDGE.0) as isize;
-            let ex_style = ex & !exs;
+            let ex_style = original_ex_style & !exs;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
             if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != ex_style {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, st);
+                if let Err(restore_error) =
+                    restore_window_frame(hwnd, original_style, original_ex_style)
+                {
+                    bail!(
+                        "could not remove the game window frame; restoring its original frame also failed: {restore_error:#}"
+                    );
+                }
                 bail!("could not remove the game window frame");
             }
         }
         let _ = ShowWindow(hwnd, SW_RESTORE);
-        SetWindowPos(
+        if let Err(position_error) = SetWindowPos(
             hwnd,
             HWND::default(),
             x,
@@ -100,8 +138,26 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
             w,
             h,
             SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-        .context("SetWindowPos failed (if the game runs as admin, run this app as admin too)")?;
+        ) {
+            let mut rollback_errors = Vec::new();
+            if rule.borderless {
+                if let Err(error) = restore_window_frame(hwnd, original_style, original_ex_style) {
+                    rollback_errors.push(format!("restoring window styles: {error:#}"));
+                }
+            }
+            if let Err(placement_error) = SetWindowPlacement(hwnd, &original_placement) {
+                rollback_errors.push(format!("restoring window placement: {placement_error:#}"));
+            }
+            if !rollback_errors.is_empty() {
+                bail!(
+                    "SetWindowPos failed: {position_error:#}; rollback failures: {}",
+                    rollback_errors.join("; ")
+                );
+            }
+            return Err(position_error).context(
+                "SetWindowPos failed (if the game runs as admin, run this app as admin too)",
+            );
+        }
     }
     Ok(true)
 }

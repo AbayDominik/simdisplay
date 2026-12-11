@@ -105,13 +105,14 @@ again when it is shown. This reduces resident memory but does not reduce
 committed virtual memory or guarantee a particular RAM figure. It draws its
 own window, not game frames. Like any running app, it still uses some CPU and
 memory, but it does not add work to a game's rendering loop. Alt-tab restore
-is immediate by default and checks foreground focus every 100 ms while that
+waits one second by default and checks foreground focus every 100 ms while that
 behavior is active; increase the optional delay to ignore brief focus changes.
 The tray worker waits for Windows messages and refreshes its status at most
 every ten seconds; tray clicks wake it immediately.
 
-Uninstall from **Windows Settings > Apps**. Your profiles and logs in
-`%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
+Uninstall from **Windows Settings > Apps**. The uninstaller removes Sim
+Display's Windows startup entries but keeps your profiles and logs in
+`%APPDATA%\sim-display\`, so reinstalling does not discard them.
 
 The app is licensed under GPL-3.0. Display mode changes may briefly blank or
 rearrange screens. Keep a recovery path available and test profiles before
