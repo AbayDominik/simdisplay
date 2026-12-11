@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::HRESULT;
@@ -36,8 +36,18 @@ pub struct Shared {
     pub status: String,
     pub cmds: VecDeque<Cmd>,
     pub elevated: bool,
+    wake: Arc<Condvar>,
+    wake_revision: u64,
 }
 pub type SharedRef = Arc<Mutex<Shared>>;
+
+fn wait_until_changed(s: &SharedRef, observed_revision: u64) {
+    let shared = lock(s);
+    if shared.wake_revision == observed_revision {
+        let wake = Arc::clone(&shared.wake);
+        drop(wake.wait(shared).unwrap_or_else(|e| e.into_inner()));
+    }
+}
 
 pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
@@ -64,6 +74,8 @@ pub fn new_shared() -> SharedRef {
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
+        wake: Arc::new(Condvar::new()),
+        wake_revision: 0,
     }));
     if let Some(error) = load_error {
         log(
@@ -75,7 +87,18 @@ pub fn new_shared() -> SharedRef {
 }
 
 pub fn send(s: &SharedRef, c: Cmd) {
-    lock(s).cmds.push_back(c);
+    let mut g = lock(s);
+    g.cmds.push_back(c);
+    notify_changed_locked(&mut g);
+}
+
+pub fn notify_changed(s: &SharedRef) {
+    notify_changed_locked(&mut lock(s));
+}
+
+fn notify_changed_locked(shared: &mut Shared) {
+    shared.wake_revision = shared.wake_revision.wrapping_add(1);
+    shared.wake.notify_one();
 }
 
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
@@ -789,6 +812,7 @@ impl Engine {
     fn run(mut self) {
         self.recover();
         loop {
+            let observed_revision = lock(&self.sh).wake_revision;
             self.drain_cmds();
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
@@ -818,8 +842,10 @@ impl Engine {
                     self.last_fg = Instant::now();
                     self.fg_tick(&cfg);
                 }
+                thread::sleep(Duration::from_millis(250));
+            } else {
+                wait_until_changed(&self.sh, observed_revision);
             }
-            thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -843,6 +869,19 @@ pub fn spawn(sh: SharedRef) {
 mod tests {
     use super::*;
 
+    fn shared() -> SharedRef {
+        Arc::new(Mutex::new(Shared {
+            cfg: Config::default(),
+            log: VecDeque::new(),
+            log_count: 0,
+            status: "idle".into(),
+            cmds: VecDeque::new(),
+            elevated: false,
+            wake: Arc::new(Condvar::new()),
+            wake_revision: 0,
+        }))
+    }
+
     fn rule(enabled: bool, restore_on_alt_tab: bool) -> Rule {
         Rule {
             exe: "game.exe".into(),
@@ -855,6 +894,22 @@ mod tests {
             keep_monitor: None,
             restore_on_alt_tab,
         }
+    }
+
+    #[test]
+    fn config_changes_wake_the_idle_engine() {
+        let sh = shared();
+        let observed_revision = lock(&sh).wake_revision;
+        let waiting_sh = sh.clone();
+        let (sent, received) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            wait_until_changed(&waiting_sh, observed_revision);
+            let _ = sent.send(());
+        });
+
+        notify_changed(&sh);
+
+        assert!(received.recv_timeout(Duration::from_secs(1)).is_ok());
     }
 
     #[test]

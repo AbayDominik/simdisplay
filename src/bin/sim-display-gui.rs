@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn modify(sh: &SharedRef, f: impl FnOnce(&mut Config)) {
-    let mut g = engine::lock(sh);
-    f(&mut g.cfg);
-    if let Err(e) = config::save(&g.cfg) {
-        drop(g);
+    let result = {
+        let mut g = engine::lock(sh);
+        f(&mut g.cfg);
+        config::save(&g.cfg)
+    };
+    engine::notify_changed(sh);
+    if let Err(e) = result {
         engine::log(sh, format!("save failed: {e:#}"));
     }
 }
