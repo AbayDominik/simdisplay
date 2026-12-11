@@ -128,7 +128,7 @@ pub struct Config {
     pub start_hidden: bool,
     /// After "Launch", give up and restore the layout if the game never shows up.
     pub launch_timeout_s: u64,
-    /// How long focus must stay away from / return to a game before monitors are restored / re-disabled.
+    /// Optional grace period after a focus change before restoring or reapplying a layout.
     pub alt_tab_delay_s: u32,
     pub fullscreen: FullscreenCfg,
 }
@@ -143,7 +143,7 @@ impl Default for Config {
             poll_ms: 1000,
             start_hidden: false,
             launch_timeout_s: 180,
-            alt_tab_delay_s: 2,
+            alt_tab_delay_s: 0,
             fullscreen: FullscreenCfg::default(),
         }
     }
@@ -326,6 +326,11 @@ mod tests {
     fn config_without_language_keeps_english_default() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.language, Language::English);
+    }
+
+    #[test]
+    fn alt_tab_switching_has_no_default_grace_period() {
+        assert_eq!(Config::default().alt_tab_delay_s, 0);
     }
 
     #[test]

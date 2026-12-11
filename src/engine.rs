@@ -17,6 +17,8 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub enum Cmd {
     /// Apply a saved profile now.
@@ -322,6 +324,25 @@ fn should_poll_focus(
     cfg.fullscreen.enabled
 }
 
+fn focus_poll_interval(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+) -> Option<Duration> {
+    if !should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
+        return None;
+    }
+
+    let restoring_on_alt_tab = active_rule_restores_on_alt_tab == Some(true)
+        || (auto_active && cfg.fullscreen.restore_on_alt_tab);
+    Some(if restoring_on_alt_tab {
+        ALT_TAB_POLL_INTERVAL
+    } else {
+        FOCUS_POLL_INTERVAL
+    })
+}
+
 fn next_poll_delay(
     cfg: &Config,
     active_rule_restores_on_alt_tab: Option<bool>,
@@ -332,8 +353,10 @@ fn next_poll_delay(
 ) -> Duration {
     let process_interval = Duration::from_millis(cfg.poll_ms.max(250));
     let mut delay = process_interval.saturating_sub(scan_elapsed);
-    if should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
-        delay = delay.min(Duration::from_millis(500).saturating_sub(focus_elapsed));
+    if let Some(focus_interval) =
+        focus_poll_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active)
+    {
+        delay = delay.min(focus_interval.saturating_sub(focus_elapsed));
     }
     delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
 }
@@ -661,7 +684,7 @@ impl Engine {
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
         let fg = focus::foreground();
-        let delay = Duration::from_secs(cfg.alt_tab_delay_s.max(1) as u64);
+        let delay = Duration::from_secs(cfg.alt_tab_delay_s as u64);
 
         // ---- a rule game is running ----
         if let Some(mut a) = self.active.take() {
@@ -861,13 +884,13 @@ impl Engine {
                     .active
                     .as_ref()
                     .map(|active| active.rule.restore_on_alt_tab);
-                let poll_focus = should_poll_focus(
+                let focus_interval = focus_poll_interval(
                     &cfg,
                     active_rule_restores_on_alt_tab,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                if poll_focus && self.last_fg.elapsed() >= Duration::from_millis(500) {
+                if focus_interval.is_some_and(|interval| self.last_fg.elapsed() >= interval) {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
                 }
@@ -997,6 +1020,25 @@ mod tests {
     }
 
     #[test]
+    fn fast_focus_checks_are_limited_to_alt_tab_restore() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            focus_poll_interval(&cfg, Some(true), false, false),
+            Some(ALT_TAB_POLL_INTERVAL)
+        );
+
+        cfg.fullscreen.enabled = true;
+        assert_eq!(
+            focus_poll_interval(&cfg, None, false, false),
+            Some(FOCUS_POLL_INTERVAL)
+        );
+        assert_eq!(
+            focus_poll_interval(&cfg, None, false, true),
+            Some(ALT_TAB_POLL_INTERVAL)
+        );
+    }
+
+    #[test]
     fn active_engine_waits_for_the_next_poll_deadline() {
         let cfg = Config::default();
         assert_eq!(
@@ -1018,9 +1060,9 @@ mod tests {
                 false,
                 false,
                 Duration::from_millis(400),
-                Duration::from_millis(200),
+                Duration::from_millis(20),
             ),
-            Duration::from_millis(300)
+            Duration::from_millis(80)
         );
     }
 

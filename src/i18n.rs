@@ -107,8 +107,8 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Wait this long after focus changes before restoring or reapplying a layout." => {
             "Ennyi várakozás a fókuszváltás után az elrendezés visszaállítása vagy újbóli alkalmazása előtt."
         }
-        "Prevents brief focus changes from triggering an unnecessary display switch." => {
-            "Megakadályozza, hogy rövid fókuszváltás szükségtelen kijelzőváltást okozzon."
+        "Use 0 for immediate switching; higher values ignore brief focus changes." => {
+            "Az azonnali váltáshoz állítsd 0-ra; a magasabb értékek figyelmen kívül hagyják a rövid fókuszváltásokat."
         }
         "   launch timeout" => "   indítási időkorlát",
         "How long to wait for a game started with Launch before giving up and restoring displays." => {
