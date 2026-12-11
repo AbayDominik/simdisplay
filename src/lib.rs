@@ -3,6 +3,7 @@ pub mod display;
 pub mod dpi;
 pub mod engine;
 pub mod focus;
+pub mod i18n;
 pub mod layout;
 pub mod sys;
 pub mod tray;
