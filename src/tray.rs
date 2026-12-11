@@ -8,7 +8,8 @@ use std::{mem::zeroed, thread};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
 };
 
 /// 32x32 icon drawn in code: three "monitors" (small, tall, small) on a dark tile.
@@ -136,7 +137,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     last_tip = tip;
                 }
             }
-            thread::sleep(Duration::from_millis(250));
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
         }
     });
 }
