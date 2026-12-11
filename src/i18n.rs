@@ -117,6 +117,8 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Apply now" => "Alkalmazás",
         "Delete" => "Törlés",
+        "Confirm delete" => "Törlés megerősítése",
+        "Cancel deletion" => "Törlés megszakítása",
         "Dismiss" => "Bezárás",
         "This profile is assigned to a game rule. Change that rule before deleting the profile." => {
             "Ehhez a profilhoz játékszabály tartozik. Törlés előtt módosítsd a játékszabályt."
