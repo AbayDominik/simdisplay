@@ -78,6 +78,12 @@ pub struct FullscreenCfg {
     pub enabled: bool,
     /// The window must stay fullscreen this long before anything happens.
     pub delay_s: u32,
+    /// When enabled, only executables in `include` can trigger fullscreen isolation.
+    #[serde(default)]
+    pub only_selected: bool,
+    /// Process names selected for fullscreen isolation when `only_selected` is enabled.
+    #[serde(default)]
+    pub include: Vec<String>,
     pub restore_on_alt_tab: bool,
     /// Device path of the monitor to keep. None = the monitor the game is on.
     pub keep: Option<String>,
@@ -90,6 +96,8 @@ impl Default for FullscreenCfg {
         FullscreenCfg {
             enabled: false,
             delay_s: 4,
+            only_selected: false,
+            include: Vec::new(),
             restore_on_alt_tab: true,
             keep: None,
             exclude: [
@@ -128,7 +136,7 @@ pub struct Config {
     pub start_hidden: bool,
     /// After "Launch", give up and restore the layout if the game never shows up.
     pub launch_timeout_s: u64,
-    /// How long focus must stay away from / return to a game before monitors are restored / re-disabled.
+    /// Optional grace period after a focus change before restoring or reapplying a layout.
     pub alt_tab_delay_s: u32,
     pub fullscreen: FullscreenCfg,
 }
@@ -143,7 +151,7 @@ impl Default for Config {
             poll_ms: 1000,
             start_hidden: false,
             launch_timeout_s: 180,
-            alt_tab_delay_s: 2,
+            alt_tab_delay_s: 1,
             fullscreen: FullscreenCfg::default(),
         }
     }
@@ -326,6 +334,29 @@ mod tests {
     fn config_without_language_keeps_english_default() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.language, Language::English);
+        assert_eq!(config.alt_tab_delay_s, 1);
+        assert!(!config.fullscreen.only_selected);
+        assert!(config.fullscreen.include.is_empty());
+    }
+
+    #[test]
+    fn saved_alt_tab_delay_is_preserved() {
+        let config: Config = serde_json::from_str(r#"{"alt_tab_delay_s":0}"#).unwrap();
+        assert_eq!(config.alt_tab_delay_s, 0);
+    }
+
+    #[test]
+    fn fullscreen_scope_settings_load_and_round_trip() {
+        let config: Config =
+            serde_json::from_str(r#"{"fullscreen":{"only_selected":true,"include":["game.exe"]}}"#)
+                .unwrap();
+        assert!(config.fullscreen.only_selected);
+        assert_eq!(config.fullscreen.include, ["game.exe"]);
+
+        let serialized = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&serialized).unwrap();
+        assert!(loaded.fullscreen.only_selected);
+        assert_eq!(loaded.fullscreen.include, ["game.exe"]);
     }
 
     #[test]

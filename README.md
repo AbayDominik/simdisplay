@@ -14,6 +14,7 @@ command-line tool.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
+- Automatically apply or manually trigger a saved window-resize rule for a game.
 - Restore the previous display configuration when a game exits or loses focus.
 
 Display-mode changes can cause the screens to blink briefly. Keep the recovery
@@ -26,7 +27,11 @@ For a stable version, download **`sim-display-setup.exe`** from the repository's
 adds a Start menu shortcut; **you do not need Rust or administrator rights**.
 The portable ZIP is available too if you would rather extract and run the app
 without installing it. A SHA-256 checksum is published alongside both files.
-The installer is currently unsigned, so Windows may show a SmartScreen warning.
+Executables in both downloads are currently unsigned, so Windows may show a
+SmartScreen warning when you run them. Removing the unknown-publisher warning
+requires signing the executables with a trusted Authenticode code-signing
+certificate; a newly signed app may still need time to build SmartScreen
+reputation.
 
 For an unreleased build, download the **`sim-display-downloads`** artifact from
 a successful workflow run in the **Actions** tab. These downloads are built
@@ -40,14 +45,20 @@ for 64-bit Windows.
 3. If you have three monitors, create a triple profile such as `sim`. Choose a
    resolution and refresh rate supported by all three, then check its preview.
 4. Open **Game rules**, browse to the game's `.exe`, select a layout, and
-   configure window spanning or monitor isolation if needed. A separate
-   optional launch target lets the app start the game or a Steam URL.
+   configure monitor isolation if needed. Open the dedicated **Window sizing**
+   page to manage resize profiles; choose a borderless span across displays or
+   enter a custom desktop position and size. New rules resize immediately after
+   detection; increase the optional delay only if a game creates its window
+   later. Use **Resize window now** to apply the saved rule to a running game.
+   A separate optional launch target lets the app start the game or a Steam URL.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
 
-For **Fullscreen automation**, add exception executables with the file picker
-and remove exceptions individually. Game rules, fullscreen exceptions, and
-their settings are saved to the per-user configuration. Choose **Magyar**
+For **Fullscreen automation**, choose to detect all fullscreen apps or only
+selected executables; exceptions are always ignored. Add or remove executables
+with the file pickers. You can also choose whether Alt-Tab restores displays
+immediately or keeps them off until the fullscreen game exits. These settings
+are saved to the per-user configuration. Choose **Magyar**
 under **Settings > Language** to switch the interface to Hungarian; this
 preference is saved as well.
 
@@ -84,16 +95,30 @@ overlay. When there are no enabled rules, fullscreen automation, or active
 automation tasks to monitor, its engine waits for a setting change or command
 instead of polling processes and focus. With automation enabled, process checks
 run once per second by default, while focus checks run only when needed for
-fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
-per second while focused and every ten seconds while unfocused; input still
-triggers immediate updates. Live monitor details refresh at most every ten
-seconds while the window is focused on the Overview or Display layouts page;
-the Refresh button updates them immediately. It draws its own window, not game
-frames. Like any running app, it still uses some CPU and memory, but it does
-not add work to a game's rendering loop.
+fullscreen detection or alt-tab handling. Fullscreen automation can apply to
+all fullscreen apps (with exclusions) or only selected executables. Its
+alt-tab setting can restore the displays while the game is in the background
+or keep them off until the game exits; exit always restores the saved layout.
+The GUI schedules idle redraws once
+every five seconds while focused, every ten seconds while unfocused, and every
+24 hours while hidden; native window events still trigger immediate updates.
+Live monitor details refresh at most every 60 seconds while the window is
+focused on the Overview or Display layouts page; the Refresh button updates them
+immediately. When the main window is hidden, the working set is trimmed
+immediately and then every 30 seconds; pages needed by background automation
+may be brought back into memory, and pages used by the interface are needed
+again when it is shown. This reduces resident memory but does not reduce
+committed virtual memory or guarantee a particular RAM figure. It draws its
+own window, not game frames. Like any running app, it still uses some CPU and
+memory, but it does not add work to a game's rendering loop. Alt-tab restore
+waits one second by default and checks foreground focus every 100 ms while that
+behavior is active; increase the optional delay to ignore brief focus changes.
+The tray worker waits for Windows messages and refreshes its status at most
+every ten seconds; tray clicks wake it immediately.
 
-Uninstall from **Windows Settings > Apps**. Your profiles and logs in
-`%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
+Uninstall from **Windows Settings > Apps**. The uninstaller removes Sim
+Display's Windows startup entries but keeps your profiles and logs in
+`%APPDATA%\sim-display\`, so reinstalling does not discard them.
 
 The app is licensed under GPL-3.0. Display mode changes may briefly blank or
 rearrange screens. Keep a recovery path available and test profiles before

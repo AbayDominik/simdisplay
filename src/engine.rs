@@ -2,7 +2,7 @@
 //! - Rules: a known game starts -> apply its profile and window rule; restore on exit or alt-tab.
 //! - Auto mode: a fullscreen foreground app -> turn other monitors off; restore on alt-tab or exit.
 //! - Commands: apply, restore, launch, and test actions from the GUI, tray, and CLI.
-use crate::config::{self, Config, Rule};
+use crate::config::{self, Config, FullscreenCfg, Rule};
 use crate::display::{self, from_wide, Profile};
 use crate::{focus, sys, window};
 use anyhow::{Context, Result};
@@ -17,6 +17,8 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub enum Cmd {
     /// Apply a saved profile now.
@@ -29,6 +31,26 @@ pub enum Cmd {
     ApplyWindow(String),
     /// Test: switch every monitor off except this one (None = primary).
     Isolate(Option<String>),
+}
+
+fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
+    cfg.watcher_enabled
+        && cfg.rules.iter().filter(|rule| rule.enabled).any(|rule| {
+            processes
+                .iter()
+                .any(|(_, name)| name.eq_ignore_ascii_case(&rule.exe))
+        })
+}
+
+fn fullscreen_process_allowed(cfg: &FullscreenCfg, exe: &str) -> bool {
+    !cfg.exclude
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(exe))
+        && (!cfg.only_selected
+            || cfg
+                .include
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(exe)))
 }
 
 pub struct Shared {
@@ -146,9 +168,34 @@ struct Active {
     last_apply: Option<Instant>,
     /// display changes for this game are currently in effect
     entered: bool,
+    /// Keep a manual restore from being undone until this process exits.
+    manually_reverted: bool,
     seen_focus: bool,
     focus_state: bool,
     focus_since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveFocusAction {
+    Restore,
+    Reapply,
+}
+
+fn active_focus_action(
+    active: &Active,
+    focused: bool,
+    delay_elapsed: bool,
+) -> Option<ActiveFocusAction> {
+    if !active.rule.restore_on_alt_tab || active.manually_reverted || !delay_elapsed {
+        return None;
+    }
+    if active.entered && !focused && active.seen_focus {
+        Some(ActiveFocusAction::Restore)
+    } else if !active.entered && focused {
+        Some(ActiveFocusAction::Reapply)
+    } else {
+        None
+    }
 }
 
 struct AutoIso {
@@ -166,6 +213,7 @@ struct Cand {
 struct Pending {
     rule: Rule,
     since: Instant,
+    manually_reverted: bool,
 }
 
 fn processes() -> Result<Vec<(u32, String)>> {
@@ -322,6 +370,25 @@ fn should_poll_focus(
     cfg.fullscreen.enabled
 }
 
+fn focus_poll_interval(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+) -> Option<Duration> {
+    if !should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
+        return None;
+    }
+
+    let restoring_on_alt_tab = active_rule_restores_on_alt_tab == Some(true)
+        || (auto_active && cfg.fullscreen.restore_on_alt_tab);
+    Some(if restoring_on_alt_tab {
+        ALT_TAB_POLL_INTERVAL
+    } else {
+        FOCUS_POLL_INTERVAL
+    })
+}
+
 fn next_poll_delay(
     cfg: &Config,
     active_rule_restores_on_alt_tab: Option<bool>,
@@ -332,8 +399,10 @@ fn next_poll_delay(
 ) -> Duration {
     let process_interval = Duration::from_millis(cfg.poll_ms.max(250));
     let mut delay = process_interval.saturating_sub(scan_elapsed);
-    if should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
-        delay = delay.min(Duration::from_millis(500).saturating_sub(focus_elapsed));
+    if let Some(focus_interval) =
+        focus_poll_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active)
+    {
+        delay = delay.min(focus_interval.saturating_sub(focus_elapsed));
     }
     delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
 }
@@ -392,11 +461,7 @@ impl Engine {
             let cfg = lock(&self.sh).cfg.clone();
             match processes() {
                 Ok(processes) => {
-                    let running = cfg.rules.iter().any(|r| {
-                        processes
-                            .iter()
-                            .any(|(_, n)| n.eq_ignore_ascii_case(&r.exe))
-                    });
+                    let running = has_running_enabled_rule(&cfg, &processes);
                     if !running {
                         log(
                             &self.sh,
@@ -452,8 +517,26 @@ impl Engine {
                 self.auto = None;
                 self.cand = None;
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                if let Some(pending) = &mut self.pending {
+                    pending.manually_reverted = true;
+                    log(
+                        &sh,
+                        format!(
+                            "automatic display changes for {} paused until it exits",
+                            pending.rule.exe
+                        ),
+                    );
+                }
                 if let Some(a) = &mut self.active {
                     a.entered = false;
+                    a.manually_reverted = true;
+                    log(
+                        &sh,
+                        format!(
+                            "automatic display changes for {} paused until it exits",
+                            a.exe
+                        ),
+                    );
                 }
             }
             Cmd::Isolate(keep) => {
@@ -496,6 +579,7 @@ impl Engine {
                         self.pending = Some(Pending {
                             rule,
                             since: Instant::now(),
+                            manually_reverted: false,
                         });
                     }
                     Err(e) => {
@@ -544,13 +628,18 @@ impl Engine {
         }
         self.cand = None;
 
-        let launched_by_us =
-            matches!(&self.pending, Some(p) if p.rule.exe.eq_ignore_ascii_case(&r.exe));
+        let pending_manual_revert = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.rule.exe.eq_ignore_ascii_case(&r.exe))
+            .map(|pending| pending.manually_reverted);
+        let launched_by_us = pending_manual_revert.is_some();
         if launched_by_us {
             self.pending = None;
         }
-        let mut entered = launched_by_us;
-        if !entered && !r.restore_on_alt_tab {
+        let manually_reverted = pending_manual_revert.unwrap_or(false);
+        let mut entered = launched_by_us && !manually_reverted;
+        if !entered && !manually_reverted && !r.restore_on_alt_tab {
             self.enter(r, &cfg.profiles);
             entered = true;
         }
@@ -570,6 +659,7 @@ impl Engine {
             applies: 0,
             last_apply: None,
             entered,
+            manually_reverted,
             seen_focus: false,
             focus_state: false,
             focus_since: Instant::now(),
@@ -661,7 +751,7 @@ impl Engine {
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
         let fg = focus::foreground();
-        let delay = Duration::from_secs(cfg.alt_tab_delay_s.max(1) as u64);
+        let delay = Duration::from_secs(cfg.alt_tab_delay_s as u64);
 
         // ---- a rule game is running ----
         if let Some(mut a) = self.active.take() {
@@ -674,13 +764,14 @@ impl Engine {
                     a.focus_state = f;
                     a.focus_since = Instant::now();
                 }
-                if a.rule.restore_on_alt_tab && a.focus_since.elapsed() >= delay {
-                    if a.entered && !f && a.seen_focus {
+                match active_focus_action(&a, f, a.focus_since.elapsed() >= delay) {
+                    Some(ActiveFocusAction::Restore) => {
                         log(&sh, format!("{} lost focus - restoring layout", a.exe));
                         revert(&sh);
                         a.entered = false;
                         set_status(&sh, format!("{} in background", a.exe));
-                    } else if !a.entered && f {
+                    }
+                    Some(ActiveFocusAction::Reapply) => {
                         log(
                             &sh,
                             format!("{} has focus again - switching display", a.exe),
@@ -692,6 +783,7 @@ impl Engine {
                         a.last_apply = None;
                         set_status(&sh, format!("game running: {}", a.exe));
                     }
+                    None => {}
                 }
             }
             self.active = Some(a);
@@ -741,12 +833,7 @@ impl Engine {
         let Some(exe) = self.names.get(&pid).cloned() else {
             return;
         };
-        if cfg
-            .fullscreen
-            .exclude
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(&exe))
-        {
+        if !fullscreen_process_allowed(&cfg.fullscreen, &exe) {
             self.cand = None;
             return;
         }
@@ -860,14 +947,14 @@ impl Engine {
                 let active_rule_restores_on_alt_tab = self
                     .active
                     .as_ref()
-                    .map(|active| active.rule.restore_on_alt_tab);
-                let poll_focus = should_poll_focus(
+                    .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
+                let focus_interval = focus_poll_interval(
                     &cfg,
                     active_rule_restores_on_alt_tab,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                if poll_focus && self.last_fg.elapsed() >= Duration::from_millis(500) {
+                if focus_interval.is_some_and(|interval| self.last_fg.elapsed() >= interval) {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
                 }
@@ -875,7 +962,7 @@ impl Engine {
                     &cfg,
                     self.active
                         .as_ref()
-                        .map(|active| active.rule.restore_on_alt_tab),
+                        .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted),
                     self.pending.is_some(),
                     self.auto.is_some(),
                     self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
@@ -935,6 +1022,22 @@ mod tests {
         }
     }
 
+    fn sample_active(manually_reverted: bool, entered: bool) -> Active {
+        Active {
+            exe: "game.exe".into(),
+            pid: 1,
+            rule: rule(true, true),
+            since: Instant::now(),
+            applies: 0,
+            last_apply: None,
+            entered,
+            manually_reverted,
+            seen_focus: true,
+            focus_state: true,
+            focus_since: Instant::now(),
+        }
+    }
+
     #[test]
     fn config_changes_wake_the_idle_engine() {
         let sh = shared();
@@ -977,6 +1080,70 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovery_only_waits_for_enabled_watched_rules() {
+        let processes = vec![(1, "GAME.EXE".to_string())];
+        let disabled_rule_config = Config {
+            rules: vec![rule(false, false)],
+            ..Config::default()
+        };
+        assert!(!has_running_enabled_rule(&disabled_rule_config, &processes));
+
+        let enabled_rule_config = Config {
+            rules: vec![rule(true, false)],
+            ..Config::default()
+        };
+        assert!(has_running_enabled_rule(&enabled_rule_config, &processes));
+
+        let watcher_off_config = Config {
+            watcher_enabled: false,
+            ..enabled_rule_config
+        };
+        assert!(!has_running_enabled_rule(&watcher_off_config, &processes));
+    }
+
+    #[test]
+    fn fullscreen_scope_supports_all_or_selected_executables() {
+        let mut cfg = FullscreenCfg::default();
+        assert!(fullscreen_process_allowed(&cfg, "game.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
+
+        cfg.only_selected = true;
+        cfg.include = vec!["GAME.EXE".into()];
+        assert!(fullscreen_process_allowed(&cfg, "game.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "other.exe"));
+        assert!(!fullscreen_process_allowed(&cfg, "chrome.exe"));
+    }
+
+    #[test]
+    fn manual_revert_suppresses_focus_based_reentry_until_process_exit() {
+        let active = sample_active(true, false);
+        assert_eq!(active_focus_action(&active, true, true), None);
+        let cfg = Config::default();
+        let restores_on_alt_tab = Some(active.rule.restore_on_alt_tab && !active.manually_reverted);
+        assert_eq!(
+            focus_poll_interval(&cfg, restores_on_alt_tab, false, false),
+            None
+        );
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                restores_on_alt_tab,
+                false,
+                false,
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            Duration::from_secs(1)
+        );
+
+        let active = sample_active(false, false);
+        assert_eq!(
+            active_focus_action(&active, true, true),
+            Some(ActiveFocusAction::Reapply)
+        );
+    }
+
+    #[test]
     fn focus_checks_only_run_when_automation_needs_them() {
         let mut cfg = Config::default();
         assert!(!should_poll_focus(&cfg, None, false, false));
@@ -994,6 +1161,25 @@ mod tests {
 
         cfg.watcher_enabled = false;
         assert!(!should_poll_focus(&cfg, Some(true), false, false));
+    }
+
+    #[test]
+    fn fast_focus_checks_are_limited_to_alt_tab_restore() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            focus_poll_interval(&cfg, Some(true), false, false),
+            Some(ALT_TAB_POLL_INTERVAL)
+        );
+
+        cfg.fullscreen.enabled = true;
+        assert_eq!(
+            focus_poll_interval(&cfg, None, false, false),
+            Some(FOCUS_POLL_INTERVAL)
+        );
+        assert_eq!(
+            focus_poll_interval(&cfg, None, false, true),
+            Some(ALT_TAB_POLL_INTERVAL)
+        );
     }
 
     #[test]
@@ -1018,9 +1204,9 @@ mod tests {
                 false,
                 false,
                 Duration::from_millis(400),
-                Duration::from_millis(200),
+                Duration::from_millis(20),
             ),
-            Duration::from_millis(300)
+            Duration::from_millis(80)
         );
     }
 

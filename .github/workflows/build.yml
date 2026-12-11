@@ -30,5 +30,5 @@ jobs:
           if-no-files-found: error
           path: |
             dist/sim-display-setup.exe
-            sim-display-portable-windows-x64.zip
-            sim-display-checksums.sha256
+            dist/sim-display-portable-windows-x64.zip
+            dist/sim-display-checksums.sha256

@@ -10,6 +10,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -146,6 +147,19 @@ fn find_window(own_process_only: bool) -> Option<HWND> {
         let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find as isize));
     }
     f.found
+}
+
+pub fn main_window_visible() -> bool {
+    find_window(true).is_some_and(|window| unsafe {
+        IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
+    })
+}
+
+pub fn trim_working_set() -> Result<()> {
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess()).ok()?;
+    }
+    Ok(())
 }
 
 /// Show + focus the main window. `own` = this process, otherwise another running instance.
