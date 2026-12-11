@@ -1,7 +1,7 @@
 //! The "Resize Raccoon" part: find a game's window, strip the borders, move/resize it.
 use crate::config::WindowRule;
 use crate::{display, layout};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -21,9 +21,13 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if unowned {
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
-                let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-                if area > 200 * 100 && s.best.is_none_or(|(_, a)| area > a) {
-                    s.best = Some((hwnd, area));
+                let width = i64::from(r.right) - i64::from(r.left);
+                let height = i64::from(r.bottom) - i64::from(r.top);
+                if width > 0 && height > 0 {
+                    let area = width.saturating_mul(height);
+                    if area > 200 * 100 && s.best.is_none_or(|(_, a)| area > a) {
+                        s.best = Some((hwnd, area));
+                    }
                 }
             }
         }
@@ -53,6 +57,13 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
         Some([x, y, w, h]) => (x, y, w, h),
         None => span_all()?,
     };
+    if w <= 0 || h <= 0 {
+        bail!("window width and height must be greater than zero");
+    }
+    x.checked_add(w)
+        .context("window right edge is outside the coordinate range")?;
+    y.checked_add(h)
+        .context("window bottom edge is outside the coordinate range")?;
     unsafe {
         if rule.borderless {
             let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -61,13 +72,24 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
                 | WS_MINIMIZEBOX.0
                 | WS_MAXIMIZEBOX.0
                 | WS_SYSMENU.0) as isize;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, st & !strip);
+            let style = st & !strip;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            if GetWindowLongPtrW(hwnd, GWL_STYLE) != style {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, st);
+                bail!("could not remove the game window border");
+            }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let exs = (WS_EX_DLGMODALFRAME.0
                 | WS_EX_CLIENTEDGE.0
                 | WS_EX_STATICEDGE.0
                 | WS_EX_WINDOWEDGE.0) as isize;
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !exs);
+            let ex_style = ex & !exs;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, st);
+                bail!("could not remove the game window frame");
+            }
         }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         SetWindowPos(

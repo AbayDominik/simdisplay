@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn modify(sh: &SharedRef, f: impl FnOnce(&mut Config)) {
-    let mut g = engine::lock(sh);
-    f(&mut g.cfg);
-    if let Err(e) = config::save(&g.cfg) {
-        drop(g);
+    let result = {
+        let mut g = engine::lock(sh);
+        f(&mut g.cfg);
+        config::save(&g.cfg)
+    };
+    engine::notify_changed(sh);
+    if let Err(e) = result {
         engine::log(sh, format!("save failed: {e:#}"));
     }
 }
@@ -158,6 +161,7 @@ struct App {
     page: Page,
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
+    last_monitor_error: Option<String>,
     startup_on: bool,
     exclude_text: String,
     exclude_loaded: bool,
@@ -200,6 +204,7 @@ impl App {
             page: Page::Overview,
             monitors,
             last_monitor_refresh: Instant::now(),
+            last_monitor_error: None,
             startup_on: sys::startup_enabled(),
             exclude_text: String::new(),
             exclude_loaded: false,
@@ -223,8 +228,18 @@ impl App {
     }
 
     fn refresh_monitors(&mut self) {
-        if let Ok(m) = display::capture() {
-            self.monitors = m;
+        match display::capture() {
+            Ok(monitors) => {
+                self.monitors = monitors;
+                self.last_monitor_error = None;
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                if self.last_monitor_error.as_deref() != Some(&error) {
+                    engine::log(&self.shared, format!("monitor refresh failed: {error}"));
+                    self.last_monitor_error = Some(error);
+                }
+            }
         }
     }
 }
@@ -235,7 +250,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(if focused {
             Duration::from_secs(1)
         } else {
-            Duration::from_secs(3)
+            Duration::from_secs(10)
         });
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
@@ -247,12 +262,12 @@ impl eframe::App for App {
         let sh = self.shared.clone();
         let (cfg, status, logs, elevated) = {
             let g = engine::lock(&sh);
-            (
-                g.cfg.clone(),
-                g.status.clone(),
-                g.log.iter().cloned().collect::<Vec<String>>(),
-                g.elevated,
-            )
+            let logs = if self.page == Page::Activity {
+                g.log.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            (g.cfg.clone(), g.status.clone(), logs, g.elevated)
         };
         let tray_ok = self.tray_ok.load(Ordering::Relaxed);
         if !self.exclude_loaded {
@@ -504,7 +519,7 @@ impl eframe::App for App {
                     });
                     ui.add_space(8.0);
                     ui.small(format!(
-                        "Low overhead: process scans every {} ms; focus checks twice per second. UI redraw slows when unfocused.",
+                        "When no enabled or active automation needs monitoring, process and focus polling is skipped. Active process checks run every {} ms; focus checks run only when needed.",
                         cfg.poll_ms.max(250)
                     ));
                     });

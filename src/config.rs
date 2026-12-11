@@ -188,19 +188,63 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result.with_context(|| format!("atomically writing {}", path.display()))
 }
 
+fn corrupt_backup_path(path: &Path) -> Result<PathBuf> {
+    static NEXT_BACKUP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path
+        .file_name()
+        .context("config path has no file name")?
+        .to_string_lossy();
+    Ok(path.with_file_name(format!(
+        "{file_name}.corrupt.{}.{}.bak",
+        std::process::id(),
+        NEXT_BACKUP_ID.fetch_add(1, Ordering::Relaxed)
+    )))
+}
+
+fn load_config_file(path: &Path) -> Result<Config> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    match serde_json::from_str(&contents) {
+        Ok(config) => Ok(config),
+        Err(parse_error) => {
+            let backup = match corrupt_backup_path(path) {
+                Ok(backup) => backup,
+                Err(backup_error) => {
+                    return Err(parse_error).context(format!(
+                        "invalid configuration in {}; could not create a backup path: {backup_error:#}",
+                        path.display()
+                    ));
+                }
+            };
+            if let Err(backup_error) = write_atomic(&backup, contents.as_bytes()) {
+                return Err(parse_error).context(format!(
+                    "invalid configuration in {}; preserving it failed: {backup_error:#}",
+                    path.display()
+                ));
+            }
+            Err(parse_error).with_context(|| {
+                format!(
+                    "invalid configuration in {}; original content preserved at {}",
+                    path.display(),
+                    backup.display()
+                )
+            })
+        }
+    }
+}
+
 pub fn load() -> Result<Config> {
     let p = config_path()?;
     if p.exists() {
-        return Ok(serde_json::from_str(&fs::read_to_string(p)?)?);
+        return load_config_file(&p);
     }
     let mut c = Config::default();
     // import profiles saved by milestone 1
     let old = dir()?.join("profiles.json");
     if old.exists() {
-        if let Ok(m) = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(old)?)
-        {
-            c.profiles = m;
-        }
+        c.profiles = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(&old)?)
+            .with_context(|| format!("reading legacy profiles from {}", old.display()))?;
     }
     Ok(c)
 }
@@ -232,6 +276,37 @@ mod tests {
         write_atomic(&path, b"old").unwrap();
         write_atomic(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_config_is_preserved_before_failing_to_load() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("sim-display-test-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let invalid = b"{ invalid json";
+        fs::write(&path, invalid).unwrap();
+
+        let error = load_config_file(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("original content preserved at"));
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".bak"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), invalid);
 
         fs::remove_dir_all(dir).unwrap();
     }

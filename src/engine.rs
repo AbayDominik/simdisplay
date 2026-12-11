@@ -5,15 +5,18 @@
 use crate::config::{self, Config, Rule};
 use crate::display::{self, from_wide, Profile};
 use crate::{focus, sys, window};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::CloseHandle;
+use windows::core::HRESULT;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+
+const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
 
 pub enum Cmd {
     /// Apply a saved profile now.
@@ -35,8 +38,29 @@ pub struct Shared {
     pub status: String,
     pub cmds: VecDeque<Cmd>,
     pub elevated: bool,
+    wake: Arc<Condvar>,
+    wake_revision: u64,
 }
 pub type SharedRef = Arc<Mutex<Shared>>;
+
+fn wait_until_changed(s: &SharedRef, observed_revision: u64) {
+    let shared = lock(s);
+    if shared.wake_revision == observed_revision {
+        let wake = Arc::clone(&shared.wake);
+        drop(wake.wait(shared).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+fn wait_until_changed_or_timeout(s: &SharedRef, observed_revision: u64, timeout: Duration) {
+    let shared = lock(s);
+    if shared.wake_revision == observed_revision {
+        let wake = Arc::clone(&shared.wake);
+        let (shared, _) = wake
+            .wait_timeout(shared, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(shared);
+    }
+}
 
 pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
@@ -63,6 +87,8 @@ pub fn new_shared() -> SharedRef {
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
+        wake: Arc::new(Condvar::new()),
+        wake_revision: 0,
     }));
     if let Some(error) = load_error {
         log(
@@ -74,7 +100,18 @@ pub fn new_shared() -> SharedRef {
 }
 
 pub fn send(s: &SharedRef, c: Cmd) {
-    lock(s).cmds.push_back(c);
+    let mut g = lock(s);
+    g.cmds.push_back(c);
+    notify_changed_locked(&mut g);
+}
+
+pub fn notify_changed(s: &SharedRef) {
+    notify_changed_locked(&mut lock(s));
+}
+
+fn notify_changed_locked(shared: &mut Shared) {
+    shared.wake_revision = shared.wake_revision.wrapping_add(1);
+    shared.wake.notify_one();
 }
 
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
@@ -132,21 +169,25 @@ struct Pending {
 }
 
 fn processes() -> Result<Vec<(u32, String)>> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .context("CreateToolhelp32Snapshot")?;
     let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
-        let mut e: PROCESSENTRY32W = zeroed();
+    let result = (|| {
+        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
         e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                out.push((e.th32ProcessID, from_wide(&e.szExeFile)));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
+        unsafe { Process32FirstW(snap, &mut e) }.context("Process32FirstW")?;
+        loop {
+            out.push((e.th32ProcessID, from_wide(&e.szExeFile)));
+            match unsafe { Process32NextW(snap, &mut e) } {
+                Ok(()) => {}
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => break,
+                Err(e) => return Err(e).context("Process32NextW"),
             }
         }
-        let _ = CloseHandle(snap);
-    }
+        Ok(())
+    })();
+    let _ = unsafe { CloseHandle(snap) };
+    result?;
     Ok(out)
 }
 
@@ -173,7 +214,9 @@ pub fn revert(sh: &SharedRef) {
             match display::apply(&p) {
                 Ok(_) => {
                     log(sh, "previous layout restored");
-                    let _ = std::fs::remove_file(&path);
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        log(sh, format!("could not remove recovery file: {e:#}"));
+                    }
                 }
                 Err(e) => log(sh, format!("restore failed: {e:#} (revert.json kept)")),
             }
@@ -253,6 +296,48 @@ struct Engine {
     retry_after: Option<Instant>,
 }
 
+fn should_scan_processes(cfg: &Config, tracked_work: bool) -> bool {
+    cfg.watcher_enabled
+        && (tracked_work || cfg.fullscreen.enabled || cfg.rules.iter().any(|rule| rule.enabled))
+}
+
+fn should_poll_focus(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+) -> bool {
+    if !cfg.watcher_enabled {
+        return false;
+    }
+    if let Some(restore_on_alt_tab) = active_rule_restores_on_alt_tab {
+        return restore_on_alt_tab;
+    }
+    if pending {
+        return false;
+    }
+    if auto_active {
+        return cfg.fullscreen.restore_on_alt_tab;
+    }
+    cfg.fullscreen.enabled
+}
+
+fn next_poll_delay(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+    scan_elapsed: Duration,
+    focus_elapsed: Duration,
+) -> Duration {
+    let process_interval = Duration::from_millis(cfg.poll_ms.max(250));
+    let mut delay = process_interval.saturating_sub(scan_elapsed);
+    if should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
+        delay = delay.min(Duration::from_millis(500).saturating_sub(focus_elapsed));
+    }
+    delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
+}
+
 impl Engine {
     fn new(sh: SharedRef) -> Self {
         Engine {
@@ -305,19 +390,25 @@ impl Engine {
     fn recover(&mut self) {
         if revert_exists() {
             let cfg = lock(&self.sh).cfg.clone();
-            let running = processes()
-                .map(|p| {
-                    cfg.rules
-                        .iter()
-                        .any(|r| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&r.exe)))
-                })
-                .unwrap_or(false);
-            if !running {
-                log(
+            match processes() {
+                Ok(processes) => {
+                    let running = cfg.rules.iter().any(|r| {
+                        processes
+                            .iter()
+                            .any(|(_, n)| n.eq_ignore_ascii_case(&r.exe))
+                    });
+                    if !running {
+                        log(
+                            &self.sh,
+                            "found a saved layout from a previous session, restoring",
+                        );
+                        revert(&self.sh);
+                    }
+                }
+                Err(e) => log(
                     &self.sh,
-                    "found a saved layout from a previous session, restoring",
-                );
-                revert(&self.sh);
+                    format!("could not verify running games; keeping recovery layout: {e:#}"),
+                ),
             }
         }
     }
@@ -382,11 +473,19 @@ impl Engine {
                 let Some(target) = rule.launch.clone().filter(|t| !t.trim().is_empty()) else {
                     return log(&sh, format!("rule {exe} has no launch target"));
                 };
-                if processes()
-                    .map(|p| p.iter().any(|(_, n)| n.eq_ignore_ascii_case(&exe)))
-                    .unwrap_or(false)
-                {
-                    return log(&sh, format!("{exe} is already running"));
+                match processes() {
+                    Ok(processes)
+                        if processes.iter().any(|(_, n)| n.eq_ignore_ascii_case(&exe)) =>
+                    {
+                        return log(&sh, format!("{exe} is already running"));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return log(
+                            &sh,
+                            format!("could not check whether {exe} is running: {e:#}"),
+                        );
+                    }
                 }
                 log(&sh, format!("launching {exe}: switching displays first"));
                 self.enter(&rule, &cfg.profiles);
@@ -416,11 +515,15 @@ impl Engine {
                 else {
                     return log(&sh, format!("rule {exe} has no window rule"));
                 };
-                let pid = processes().ok().and_then(|p| {
-                    p.into_iter()
+                let pid = match processes() {
+                    Ok(processes) => processes
+                        .into_iter()
                         .find(|(_, n)| n.eq_ignore_ascii_case(&exe))
-                        .map(|(pid, _)| pid)
-                });
+                        .map(|(pid, _)| pid),
+                    Err(e) => {
+                        return log(&sh, format!("could not find {exe} process: {e:#}"));
+                    }
+                };
                 match pid {
                     None => log(&sh, format!("{exe} is not running")),
                     Some(pid) => match window::apply(pid, &w) {
@@ -674,13 +777,31 @@ impl Engine {
 
     fn engage_auto(&mut self, cfg: &Config, c: Cand) {
         let sh = self.sh.clone();
-        if display::enumerate().map(|v| v.len()).unwrap_or(0) < 2 {
-            self.retry_after = Some(Instant::now() + Duration::from_secs(10));
-            return;
+        match display::enumerate() {
+            Ok(monitors) if monitors.len() < 2 => {
+                self.retry_after = Some(Instant::now() + Duration::from_secs(10));
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log(
+                    &sh,
+                    format!("could not enumerate displays for fullscreen automation: {e:#}"),
+                );
+                self.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                return;
+            }
         }
         let keep = match cfg.fullscreen.keep.clone() {
             Some(k) => Some(k),
-            None => display::device_for_gdi(&c.gdi).ok().flatten(),
+            None => match display::device_for_gdi(&c.gdi) {
+                Ok(keep) => keep,
+                Err(e) => {
+                    log(&sh, format!("could not identify the game display: {e:#}"));
+                    self.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                    return;
+                }
+            },
         };
         let Some(keep) = keep else {
             log(
@@ -720,22 +841,50 @@ impl Engine {
     fn run(mut self) {
         self.recover();
         loop {
-            let cfg = lock(&self.sh).cfg.clone();
+            let observed_revision = lock(&self.sh).wake_revision;
             self.drain_cmds();
-            if cfg.watcher_enabled {
-                let due = self
-                    .last_scan
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(cfg.poll_ms.max(250)));
+            let tracked_work =
+                self.active.is_some() || self.auto.is_some() || self.pending.is_some();
+            let cfg = {
+                let shared = lock(&self.sh);
+                should_scan_processes(&shared.cfg, tracked_work).then(|| shared.cfg.clone())
+            };
+            if let Some(cfg) = cfg {
+                let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
+                let due = self.last_scan.is_none()
+                    || scan_elapsed >= Duration::from_millis(cfg.poll_ms.max(250));
                 if due {
-                    self.last_scan = Some(Instant::now());
                     self.scan(&cfg);
+                    self.last_scan = Some(Instant::now());
                 }
-                if self.last_fg.elapsed() >= Duration::from_millis(500) {
-                    self.last_fg = Instant::now();
+                let active_rule_restores_on_alt_tab = self
+                    .active
+                    .as_ref()
+                    .map(|active| active.rule.restore_on_alt_tab);
+                let poll_focus = should_poll_focus(
+                    &cfg,
+                    active_rule_restores_on_alt_tab,
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                );
+                if poll_focus && self.last_fg.elapsed() >= Duration::from_millis(500) {
                     self.fg_tick(&cfg);
+                    self.last_fg = Instant::now();
                 }
+                let delay = next_poll_delay(
+                    &cfg,
+                    self.active
+                        .as_ref()
+                        .map(|active| active.rule.restore_on_alt_tab),
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                    self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
+                    self.last_fg.elapsed(),
+                );
+                wait_until_changed_or_timeout(&self.sh, observed_revision, delay);
+            } else {
+                wait_until_changed(&self.sh, observed_revision);
             }
-            thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -753,4 +902,137 @@ pub fn spawn(sh: SharedRef) {
             break;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> SharedRef {
+        Arc::new(Mutex::new(Shared {
+            cfg: Config::default(),
+            log: VecDeque::new(),
+            log_count: 0,
+            status: "idle".into(),
+            cmds: VecDeque::new(),
+            elevated: false,
+            wake: Arc::new(Condvar::new()),
+            wake_revision: 0,
+        }))
+    }
+
+    fn rule(enabled: bool, restore_on_alt_tab: bool) -> Rule {
+        Rule {
+            exe: "game.exe".into(),
+            profile: String::new(),
+            revert_on_exit: true,
+            enabled,
+            window: None,
+            launch: None,
+            isolate: false,
+            keep_monitor: None,
+            restore_on_alt_tab,
+        }
+    }
+
+    #[test]
+    fn config_changes_wake_the_idle_engine() {
+        let sh = shared();
+        let observed_revision = lock(&sh).wake_revision;
+        let waiting_sh = sh.clone();
+        let (sent, received) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            wait_until_changed(&waiting_sh, observed_revision);
+            let _ = sent.send(());
+        });
+
+        notify_changed(&sh);
+
+        assert!(received.recv_timeout(Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn process_scans_skip_idle_without_enabled_automation() {
+        let mut cfg = Config::default();
+        assert!(!should_scan_processes(&cfg, false));
+
+        cfg.rules.push(rule(false, false));
+        assert!(!should_scan_processes(&cfg, false));
+
+        cfg.rules[0].enabled = true;
+        assert!(should_scan_processes(&cfg, false));
+    }
+
+    #[test]
+    fn process_scans_continue_for_fullscreen_or_tracked_work() {
+        let mut cfg = Config::default();
+        cfg.fullscreen.enabled = true;
+        assert!(should_scan_processes(&cfg, false));
+
+        cfg.fullscreen.enabled = false;
+        assert!(should_scan_processes(&cfg, true));
+
+        cfg.watcher_enabled = false;
+        assert!(!should_scan_processes(&cfg, true));
+    }
+
+    #[test]
+    fn focus_checks_only_run_when_automation_needs_them() {
+        let mut cfg = Config::default();
+        assert!(!should_poll_focus(&cfg, None, false, false));
+        assert!(should_poll_focus(&cfg, Some(true), false, false));
+        assert!(!should_poll_focus(&cfg, Some(false), false, false));
+
+        cfg.fullscreen.enabled = true;
+        assert!(should_poll_focus(&cfg, None, false, false));
+        assert!(!should_poll_focus(&cfg, Some(false), false, false));
+        assert!(!should_poll_focus(&cfg, None, true, false));
+        assert!(should_poll_focus(&cfg, None, false, true));
+
+        cfg.fullscreen.restore_on_alt_tab = false;
+        assert!(!should_poll_focus(&cfg, None, false, true));
+
+        cfg.watcher_enabled = false;
+        assert!(!should_poll_focus(&cfg, Some(true), false, false));
+    }
+
+    #[test]
+    fn active_engine_waits_for_the_next_poll_deadline() {
+        let cfg = Config::default();
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                None,
+                false,
+                false,
+                Duration::from_millis(400),
+                Duration::ZERO,
+            ),
+            Duration::from_millis(600)
+        );
+
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                Some(true),
+                false,
+                false,
+                Duration::from_millis(400),
+                Duration::from_millis(200),
+            ),
+            Duration::from_millis(300)
+        );
+    }
+
+    #[test]
+    fn active_engine_bounds_untrusted_poll_intervals() {
+        let cfg = Config {
+            poll_ms: u64::MAX,
+            ..Config::default()
+        };
+        assert_eq!(
+            next_poll_delay(&cfg, None, false, false, Duration::ZERO, Duration::ZERO,),
+            MAX_ENGINE_WAIT
+        );
+    }
 }

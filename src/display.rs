@@ -53,29 +53,29 @@ fn query_paths() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE
 }
 
 /// (gdi name, stable monitor device path, friendly name) for a path.
-fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String, String)> {
+fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
     unsafe {
         let mut s: DISPLAYCONFIG_SOURCE_DEVICE_NAME = zeroed();
         s.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         s.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         s.header.adapterId = p.sourceInfo.adapterId;
         s.header.id = p.sourceInfo.id;
-        if DisplayConfigGetDeviceInfo(&mut s as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
-            != 0
-        {
-            return None;
+        let result =
+            DisplayConfigGetDeviceInfo(&mut s as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER);
+        if result != 0 {
+            bail!("reading source display name failed ({result})");
         }
         let mut t: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
         t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         t.header.adapterId = p.targetInfo.adapterId;
         t.header.id = p.targetInfo.id;
-        if DisplayConfigGetDeviceInfo(&mut t as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
-            != 0
-        {
-            return None;
+        let result =
+            DisplayConfigGetDeviceInfo(&mut t as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER);
+        if result != 0 {
+            bail!("reading target display name failed ({result})");
         }
-        Some((
+        Ok((
             from_wide(&s.viewGdiDeviceName),
             from_wide(&t.monitorDevicePath),
             from_wide(&t.monitorFriendlyDeviceName),
@@ -86,16 +86,16 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String, String)> {
 pub fn enumerate() -> Result<Vec<Active>> {
     let (paths, _) = query_paths()?;
     let mut out = Vec::new();
-    for p in &paths {
-        if let Some((gdi, device_path, friendly)) = names_for(p) {
-            out.push(Active {
-                adapter: p.sourceInfo.adapterId,
-                source_id: p.sourceInfo.id,
-                gdi,
-                device_path,
-                friendly,
-            });
-        }
+    for (index, p) in paths.iter().enumerate() {
+        let (gdi, device_path, friendly) =
+            names_for(p).with_context(|| format!("reading active display path {index}"))?;
+        out.push(Active {
+            adapter: p.sourceInfo.adapterId,
+            source_id: p.sourceInfo.id,
+            gdi,
+            device_path,
+            friendly,
+        });
     }
     Ok(out)
 }
@@ -123,6 +123,9 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             refresh: dm.dmDisplayFrequency,
             scale: dpi::get_scale(m.adapter, m.source_id)?,
         });
+    }
+    if v.is_empty() {
+        bail!("no active monitors found");
     }
     v.sort_by_key(|m| m.x);
     Ok(v)
@@ -312,10 +315,10 @@ pub fn isolate(keep: &str) -> Result<()> {
     let (mut paths, mut modes) = query_paths()?;
     let mut keep_idx = None;
     for (i, p) in paths.iter().enumerate() {
-        if let Some((_, dp, _)) = names_for(p) {
-            if dp == keep {
-                keep_idx = Some(i);
-            }
+        let (_, device_path, _) =
+            names_for(p).with_context(|| format!("reading active display path {i}"))?;
+        if device_path == keep {
+            keep_idx = Some(i);
         }
     }
     let ki = keep_idx.ok_or_else(|| anyhow!("monitor to keep is not active"))?;
