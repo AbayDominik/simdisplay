@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
 };
 
+const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
+
 /// 32x32 icon drawn in code: three "monitors" (small, tall, small) on a dark tile.
 fn make_icon() -> Option<Icon> {
     let (w, h) = (32usize, 32usize);
@@ -94,8 +96,10 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
             restore.id().clone(),
             quit.id().clone(),
         );
-        let mut last_sync = Instant::now() - Duration::from_secs(10);
+        let mut last_sync = Instant::now() - TRAY_SYNC_INTERVAL;
         let mut last_tip = String::new();
+        let mut last_working_set_trim = Instant::now();
+        let mut working_set_trim_failed = false;
 
         loop {
             unsafe {
@@ -130,7 +134,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     sys::show_main_window(true);
                 }
             }
-            if last_sync.elapsed() >= Duration::from_secs(1) {
+            if last_sync.elapsed() >= TRAY_SYNC_INTERVAL {
                 last_sync = Instant::now();
                 let (on, status, current_language) = {
                     let g = engine::lock(&sh);
@@ -152,8 +156,29 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                     last_tip = tip;
                 }
             }
+            if last_working_set_trim.elapsed() >= Duration::from_secs(30) {
+                last_working_set_trim = Instant::now();
+                if !sys::main_window_visible() {
+                    match sys::trim_working_set() {
+                        Ok(()) => working_set_trim_failed = false,
+                        Err(error) if !working_set_trim_failed => {
+                            engine::log(
+                                &sh,
+                                format!("could not reduce idle working set: {error:#}"),
+                            );
+                            working_set_trim_failed = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ = MsgWaitForMultipleObjectsEx(
+                    None,
+                    TRAY_SYNC_INTERVAL.as_millis() as u32,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
             }
         }
     });

@@ -11,6 +11,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Overview" => "Áttekintés",
         "Display layouts" => "Kijelző-elrendezések",
         "Game rules" => "Játékszabályok",
+        "Window sizing" => "Ablakméretezés",
         "Fullscreen automation" => "Teljes képernyős automatizálás",
         "Settings" => "Beállítások",
         "Activity log" => "Eseménynapló",
@@ -21,7 +22,59 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Choose what happens when each game starts" => {
             "A játékok indításakor végrehajtott műveletek beállítása"
         }
+        "Window resizing" => "Ablak átméretezése",
+        "Set up automatic and one-click window sizing profiles for games." => {
+            "Játékablakok automatikus méretezésének és egykattintásos alkalmazásának beállítása."
+        }
+        "Window sizing profiles" => "Ablakméretezési profilok",
+        "Set a game's window size and position, apply it automatically at game start, or resize a running game with one click." => {
+            "Állítsd be a játékablak méretét és pozícióját, alkalmazd automatikusan indításkor, vagy méretezd át a futó játékot egy kattintással."
+        }
+        "No game rules yet. Add a window sizing profile to get started." => {
+            "Még nincs játékszabály. Kezdésként adj hozzá egy ablakméretezési profilt."
+        }
+        "Window spans all monitors" => "Az ablak az összes kijelzőre kiterjed",
+        "Custom window position and size" => "Egyéni ablakpozíció és -méret",
+        "Borderless" => "Keret nélkül",
+        "Windowed" => "Ablakos",
+        "No window sizing saved" => "Nincs mentett ablakméretezés",
+        "Edit window settings" => "Ablakbeállítások szerkesztése",
+        "Set up window sizing" => "Ablakméretezés beállítása",
+        "Add a window sizing profile" => "Ablakméretezési profil hozzáadása",
+        "Disabled" => "Letiltva",
+        "Set each game's window size and position here. Rules apply automatically at game start; Resize window now applies the saved rule to a running game." => {
+            "Itt állíthatod be a játék ablakának méretét és pozícióját. A szabályok automatikusan érvényesülnek a játék indításakor; az Ablak átméretezése most gomb a futó játékra alkalmazza a mentett szabályt."
+        }
+        "Configure display and window behavior for games" => {
+            "Játékok kijelző- és ablakviselkedésének beállítása"
+        }
         "Control automatic monitor isolation" => "Automatikus kijelző-leválasztás beállítása",
+        "When the game loses focus" => "Amikor a játék elveszíti a fókuszt",
+        "Restore monitors when I Alt-Tab away" => "Kijelzők visszaállítása Alt-Tab használatakor",
+        "Temporarily restore the previous display layout while the game is in the background." => {
+            "Az előző kijelzőelrendezés ideiglenes visszaállítása, amíg a játék a háttérben fut."
+        }
+        "Keep monitors off until the game exits" => "Kijelzők kikapcsolva tartása a játék bezárásáig",
+        "Alt-Tab will not restore displays. The previous layout is still restored automatically when the game exits." => {
+            "Az Alt-Tab nem állítja vissza a kijelzőket. Az előző elrendezés a játék bezárásakor automatikusan visszaáll."
+        }
+        "Fullscreen game detection" => "Teljes képernyős játékok felismerése",
+        "Detect all fullscreen apps" => "Minden teljes képernyős alkalmazás felismerése",
+        "Any fullscreen app can trigger monitor isolation unless it is listed under Exceptions." => {
+            "Bármely teljes képernyős alkalmazás kikapcsolhatja a többi kijelzőt, kivéve ha a Kivételek között szerepel."
+        }
+        "Detect selected executables only" => "Csak a kiválasztott programok felismerése",
+        "Only selected executables can trigger isolation. Entries under Exceptions are still ignored." => {
+            "Csak a kiválasztott programok kapcsolhatják ki a többi kijelzőt. A Kivételek között szereplő programok továbbra is figyelmen kívül maradnak."
+        }
+        "Selected games" => "Kiválasztott játékok",
+        "Add game executable…" => "Játékfájl hozzáadása…",
+        "No games selected yet. Add an executable to enable selected-game detection." => {
+            "Még nincs kiválasztott játék. A kiválasztott játékok felismeréséhez adj hozzá egy végrehajtható fájlt."
+        }
+        "Remove this executable from selected-game detection." => {
+            "A végrehajtható fájl eltávolítása a kiválasztott játékok közül."
+        }
         "Tune startup and detection behavior" => "Indítási és felismerési beállítások",
         "Recent actions and recovery messages" => "Legutóbbi műveletek és helyreállítási üzenetek",
         "MONITOR CONTROL" => "KIJELZŐVEZÉRLÉS",
@@ -30,6 +83,9 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Quit" => "Kilépés",
         "Open Sim Display" => "Sim Display megnyitása",
         "Restore displays" => "Kijelzők visszaállítása",
+        "Restore the layout saved before the last automatic display change." => {
+            "A legutóbbi automatikus kijelzőváltás előtt mentett elrendezés visszaállítása."
+        }
         "Enable all monitors / restore layout" => {
             "Összes kijelző engedélyezése / elrendezés visszaállítása"
         }
@@ -75,11 +131,38 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "English" => "Angol",
         "Hungarian" => "Magyar",
         "Watch for games" => "Játékok figyelése",
+        "Monitor configured games and fullscreen apps for automatic actions." => {
+            "Beállított játékok és teljes képernyős alkalmazások figyelése az automatikus műveletekhez."
+        }
         "Start hidden in the tray" => "Indítás rejtve a tálcán",
+        "Start with the main window hidden; the tray icon remains available." => {
+            "Indítás a főablak elrejtésével; a tálcaikon továbbra is elérhető."
+        }
         "Start with Windows" => "Indítás a Windowszal",
+        "Register Sim Display to start automatically when you sign in." => {
+            "A Sim Display automatikus indítása a Windowsba való bejelentkezéskor."
+        }
         "process check every" => "folyamatellenőrzés",
+        "How often active automation checks whether configured processes are running." => {
+            "Milyen gyakran ellenőrizze az aktív automatizálás a beállított folyamatok futását."
+        }
+        "Lower values detect games sooner but perform process checks more often." => {
+            "Az alacsonyabb érték gyorsabban észleli a játékokat, de gyakrabban ellenőrzi a folyamatokat."
+        }
         "   alt-tab delay" => "   Alt-Tab késleltetés",
+        "Wait this long after focus changes before restoring or reapplying a layout." => {
+            "Ennyi várakozás a fókuszváltás után az elrendezés visszaállítása vagy újbóli alkalmazása előtt."
+        }
+        "Use 0 for immediate switching; higher values ignore brief focus changes." => {
+            "Az azonnali váltáshoz állítsd 0-ra; a magasabb értékek figyelmen kívül hagyják a rövid fókuszváltásokat."
+        }
         "   launch timeout" => "   indítási időkorlát",
+        "How long to wait for a game started with Launch before giving up and restoring displays." => {
+            "Mennyi ideig várjon az Indítás gombbal elindított játékra, mielőtt feladja és visszaállítja a kijelzőket."
+        }
+        "Increase this for games or launchers that take longer to start." => {
+            "Növeld meg, ha a játék vagy az indítóprogram lassan indul el."
+        }
         "When no enabled or active automation needs monitoring, process and focus polling is skipped. Active process checks run every {} ms; focus checks run only when needed." => {
             "Ha nincs aktív automatizálás, a folyamat- és fókuszellenőrzés szünetel. Az aktív folyamatellenőrzés {} ms-onként fut; a fókusz ellenőrzése csak szükség esetén történik."
         }
@@ -89,14 +172,29 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Switch the other monitors off when a fullscreen game is detected" => {
             "A többi kijelző kikapcsolása teljes képernyős játék észlelésekor"
         }
+        "Automatically disable other monitors while a fullscreen app is active." => {
+            "A többi kijelző automatikus kikapcsolása, amíg egy alkalmazás teljes képernyőn fut."
+        }
         "must be fullscreen for" => "teljes képernyő legalább",
+        "Require a fullscreen window to remain detected before switching monitors." => {
+            "A kijelzőváltás előtt a teljes képernyős ablaknak ennyi ideig észlelhetőnek kell maradnia."
+        }
+        "A longer wait avoids reacting to brief fullscreen menus or videos." => {
+            "A hosszabb várakozás elkerüli a rövid ideig teljes képernyős menükre vagy videókra való reagálást."
+        }
         "Bring the monitors back when I alt-tab away (and when the game closes)" => {
             "Kijelzők visszaállítása Alt-Tab használatakor és a játék bezárásakor"
+        }
+        "Restore the previous monitor layout when fullscreen activity ends or loses focus." => {
+            "Az előző kijelzőelrendezés visszaállítása, amikor a teljes képernyős tevékenység véget ér vagy elveszíti a fókuszt."
         }
         "monitor to keep" => "Bekapcsolva maradó kijelző",
         "the monitor the game is on" => "a játék kijelzője",
         "Exceptions" => "Kivételek",
         "Add executable…" => "Végrehajtható fájl hozzáadása…",
+        "Choose an app that should never trigger fullscreen automation." => {
+            "Válassz olyan alkalmazást, amely soha ne indítsa el a teljes képernyős automatizálást."
+        }
         "No exceptions. Choose an executable to exclude fullscreen apps such as browsers or video players." => {
             "Nincsenek kivételek. Válassz ki egy böngészőt vagy videólejátszót a teljes képernyős automatizálás kihagyásához."
         }
@@ -116,6 +214,9 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Még nincs mentett elrendezés. Lent elmentheted a jelenlegit."
         }
         "Apply now" => "Alkalmazás",
+        "Switch the connected monitors to this saved layout." => {
+            "A csatlakoztatott kijelzők átállítása erre a mentett elrendezésre."
+        }
         "Delete" => "Törlés",
         "Confirm delete" => "Törlés megerősítése",
         "Cancel deletion" => "Törlés megszakítása",
@@ -141,14 +242,47 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Még nincs játékszabály. Lent hozzáadhatsz egyet a kijelzők automatikus beállításához."
         }
         "Enabled" => "Engedélyezve",
+        "Enable or disable this game's automatic display and window actions." => {
+            "A játék automatikus kijelző- és ablakműveleteinek engedélyezése vagy letiltása."
+        }
         "Launch" => "Indítás",
+        "Switch the configured displays, then start this game's launch target." => {
+            "A kijelzők beállítása után elindítja a játékhoz megadott célt."
+        }
         "Window now" => "Ablakbeállítás most",
+        "Resize window now" => "Ablak átméretezése most",
+        "Apply this game's saved size, position, and borderless settings immediately." => {
+            "A játék mentett méretének, pozíciójának és keret nélküli beállításának azonnali alkalmazása."
+        }
         "Edit" => "Szerkesztés",
+        "Load this game rule into the editor so you can change and save it." => {
+            "A játékszabály betöltése a szerkesztőbe módosításhoz és mentéshez."
+        }
+        "Remove this game's automatic display and window rule." => {
+            "A játék automatikus kijelző- és ablakbeállítási szabályának eltávolítása."
+        }
         "Game executable:" => "Játék végrehajtható fájlja:",
+        "Windows applications" => "Windows-alkalmazások",
+        "Choose an executable file for this game." => {
+            "Válaszd ki ehhez a játékhoz a végrehajtható fájlt."
+        }
+        "Choose a launch target file." => "Válaszd ki az indítási cél fájlját.",
+        "Choose the game's .exe. Sim Display matches its running process by executable name." => {
+            "Válaszd ki a játék .exe fájlját. A Sim Display a futó folyamatot a fájlnév alapján keresi."
+        }
+        "The selected executable name is used to find the running game window." => {
+            "A kiválasztott végrehajtható fájl neve alapján keresi meg a futó játék ablakát."
+        }
         "Browse…" => "Tallózás…",
         "profile" => "Profil",
         "(no layout change)" => "(nincs elrendezésváltás)",
         "launch target (optional):" => "Indítási cél (nem kötelező):",
+        "Optional executable, shortcut, or Steam URL used by the Launch button." => {
+            "Az Indítás gombhoz használható opcionális végrehajtható fájl, parancsikon vagy Steam-hivatkozás."
+        }
+        "Leave empty if you only want automatic detection and window resizing." => {
+            "Hagyd üresen, ha csak az automatikus felismerést és ablakátméretezést szeretnéd."
+        }
         "   path to an exe/shortcut, or a link like steam://rungameid/266410" => {
             "   Végrehajtható fájl, parancsikon vagy hivatkozás, például steam://rungameid/266410"
         }
@@ -156,16 +290,46 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Fent válaszd ki a játék fájlját; indítási cél csak az Indítás gombhoz kell."
         }
         "switch other monitors off" => "a többi kijelző kikapcsolása",
+        "Turn off every monitor except the selected one while this game is running." => {
+            "A kiválasztott kijelző kivételével az összes kikapcsolása a játék futása alatt."
+        }
+        "Restore the saved monitor layout when this game exits." => {
+            "A mentett kijelzőelrendezés visszaállítása a játék bezárásakor."
+        }
+        "restore when game exits" => "Visszaállítás a játék bezárásakor",
         "keep" => "Bekapcsolva marad",
         "primary monitor" => "Elsődleges kijelző",
         "restore when I alt-tab away" => "Visszaállítás Alt-Tab használatakor",
+        "Restore the previous layout after focus leaves this game." => {
+            "Az előző elrendezés visszaállítása, miután a játék elveszíti a fókuszt."
+        }
         "window" => "Ablak",
         "no window rule" => "nincs ablakbeállítás",
         "no layout change" => "nincs elrendezésváltás",
         "span all monitors" => "kiterjesztés az összes kijelzőre",
         "custom rect" => "egyéni téglalap",
         "borderless" => "Keret nélkül",
+        "Remove the title bar and window borders before applying the size and position." => {
+            "A méret és pozíció alkalmazása előtt eltávolítja a címsort és az ablakkeretet."
+        }
         "delay" => "Késleltetés",
+        "Wait after detecting the game before resizing. Keep at 0 for immediate resizing; increase only if the game creates its window late." => {
+            "Várakozás a játék észlelése után az átméretezés előtt. Az azonnali átméretezéshez hagyd 0-n; csak akkor növeld, ha a játék későn hozza létre az ablakát."
+        }
+        "New rules default to 0 ms. A longer delay can help games whose window is not ready immediately." => {
+            "Az új szabályok alapértelmezése 0 ms. A hosszabb várakozás segíthet, ha a játék ablaka nem készül el azonnal."
+        }
+        "Window width and height must be positive, and the position plus size must fit the supported coordinate range." => {
+            "Az ablak szélességének és magasságának pozitívnak kell lennie, a pozíciónak és méretnek pedig a támogatott tartományba kell esnie."
+        }
+        "Width" => "Szélesség",
+        "Height" => "Magasság",
+        "Coordinates use Windows desktop pixels; negative positions are valid for monitors left of or above the primary display." => {
+            "A koordináták a Windows asztal képpontjait használják; a negatív pozíció érvényes a fő kijelzőtől balra vagy fölötte lévő monitorokon."
+        }
+        "Save this game's display automation and optional window-resize profile." => {
+            "A játék kijelző-automatizálásának és opcionális ablakméretezési profiljának mentése."
+        }
         "Save rule" => "Szabály mentése",
         "Add rule" => "Szabály hozzáadása",
         "Cancel edit" => "Szerkesztés megszakítása",
@@ -188,6 +352,12 @@ pub fn status(language: Language, value: &str) -> Cow<'_, str> {
     if value == "idle" {
         return Cow::Borrowed("Készenlét");
     }
+    if let Some(name) = value
+        .strip_prefix("waiting for ")
+        .and_then(|value| value.strip_suffix(" focus"))
+    {
+        return Cow::Owned(format!("Várakozás a fókuszra: {name}"));
+    }
     for (prefix, translated) in [
         ("game running: ", "Játék fut: "),
         ("waiting for ", "Várakozás erre: "),
@@ -201,6 +371,199 @@ pub fn status(language: Language, value: &str) -> Cow<'_, str> {
         return Cow::Owned(format!("{name} a háttérben"));
     }
     Cow::Borrowed(value)
+}
+
+pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
+    if language == Language::English {
+        return Cow::Borrowed(value);
+    }
+
+    let Some((timestamp, message)) = value.split_once("  ") else {
+        return Cow::Borrowed(value);
+    };
+    let fixed = [
+        (
+            "restoring previous layout...",
+            "Előző elrendezés visszaállítása...",
+        ),
+        ("previous layout restored", "Előző elrendezés visszaállítva"),
+        ("other monitors switched off", "A többi kijelző kikapcsolva"),
+        ("revert.json unreadable", "A revert.json fájl nem olvasható"),
+        (
+            "no saved layout - switching all monitors on",
+            "Nincs mentett elrendezés – minden kijelző bekapcsolása",
+        ),
+        ("all monitors on", "Minden kijelző bekapcsolva"),
+        ("window rule applied", "Ablakszabály alkalmazva"),
+        (
+            "no window found for that process yet",
+            "A folyamathoz még nem található ablak",
+        ),
+        (
+            "gave up: no game window found",
+            "Feladva: nem található játékablak",
+        ),
+        (
+            "fullscreen game closed",
+            "A teljes képernyős játék bezárult",
+        ),
+        (
+            "left the fullscreen game - monitors back on",
+            "Kilépés a teljes képernyős játékból – a kijelzők visszaállítva",
+        ),
+        (
+            "will start with Windows as administrator (no UAC prompt)",
+            "Rendszergazdaként indul a Windowszal (UAC-kérés nélkül)",
+        ),
+        (
+            "will start with Windows (normal user; restart as admin and re-tick for admin start)",
+            "Normál felhasználóként indul a Windowszal; rendszergazdai indításhoz rendszergazdaként indítsd újra, majd jelöld be ismét",
+        ),
+        (
+            "start with Windows disabled",
+            "A Windowszal való indítás kikapcsolva",
+        ),
+    ];
+    let translated = fixed
+        .iter()
+        .find_map(|(english, hungarian)| (message == *english).then(|| (*hungarian).to_string()))
+        .or_else(|| {
+            if let Some(exe) = message
+                .strip_prefix("could not find ")
+                .and_then(|value| value.strip_suffix(" process"))
+            {
+                return Some(format!("Nem található a folyamat: {exe}"));
+            }
+            if let Some(exe) = message
+                .strip_prefix("launching ")
+                .and_then(|value| value.strip_suffix(": switching displays first"))
+            {
+                return Some(format!("Kijelzőváltás a játék indítása előtt: {exe}"));
+            }
+            if let Some(exe) = message
+                .strip_suffix(" lost focus - restoring layout")
+            {
+                return Some(format!("{exe} elvesztette a fókuszt – elrendezés visszaállítása"));
+            }
+            if let Some(exe) = message
+                .strip_suffix(" has focus again - switching display")
+            {
+                return Some(format!("{exe} ismét fókuszban – kijelzőváltás"));
+            }
+            if let Some(profile) = message
+                .strip_prefix("profile '")
+                .and_then(|value| value.strip_suffix("' does not exist"))
+            {
+                return Some(format!("Nem létezik ez a profil: „{profile}”"));
+            }
+            if let Some(profile) = message
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix("' was already active"))
+            {
+                return Some(format!("A „{profile}” profil már aktív"));
+            }
+            if let Some(exe) = message
+                .strip_prefix("rule ")
+                .and_then(|value| value.strip_suffix(" has no launch target"))
+            {
+                return Some(format!("A(z) {exe} szabályhoz nincs indítási cél"));
+            }
+            if let Some(exe) = message
+                .strip_prefix("rule ")
+                .and_then(|value| value.strip_suffix(" has no window rule"))
+            {
+                return Some(format!("Nincs ablakbeállítás ehhez: {exe}"));
+            }
+            for (suffix, translated) in [
+                (" is already running", "már fut"),
+                (" is not running", "nem fut"),
+                (" exited", "bezárult"),
+                (" did not start in time", "nem indult el időben"),
+            ] {
+                if let Some(exe) = message.strip_suffix(suffix) {
+                    return Some(format!("{exe} {translated}"));
+                }
+            }
+            None
+        })
+        .or_else(|| {
+            [
+                ("detected ", "Észlelve: "),
+                ("could not read connected monitors: ", "A csatlakoztatott kijelzők beolvasása nem sikerült: "),
+                ("monitor refresh failed: ", "A kijelzők frissítése nem sikerült: "),
+                ("capture failed: ", "A mentés nem sikerült: "),
+                ("triple failed: ", "A háromkijelzős profil készítése nem sikerült: "),
+                ("startup: ", "Indítás: "),
+                ("could not reduce idle working set: ", "Az üresjárati memóriaterület csökkentése nem sikerült: "),
+                ("save failed: ", "A mentés nem sikerült: "),
+                ("could not save watcher setting: ", "A játékfigyelő beállításának mentése nem sikerült: "),
+                (
+                    "configuration load failed; defaults are in use: ",
+                    "A konfiguráció betöltése nem sikerült; alapbeállítások használata: ",
+                ),
+                (
+                    "could not remove recovery file: ",
+                    "A helyreállítási fájl eltávolítása nem sikerült: ",
+                ),
+                ("restore failed: ", "A visszaállítás nem sikerült: "),
+                (
+                    "could not locate recovery file: ",
+                    "A helyreállítási fájl helye nem található: ",
+                ),
+                (
+                    "could not save current layout: ",
+                    "A jelenlegi elrendezés mentése nem sikerült: ",
+                ),
+                (
+                    "could not read current layout: ",
+                    "A jelenlegi elrendezés beolvasása nem sikerült: ",
+                ),
+                (
+                    "could not switch monitors off: ",
+                    "A kijelzők kikapcsolása nem sikerült: ",
+                ),
+                ("applied '", "Alkalmazva: '"),
+                ("applying '", "Alkalmazás: '"),
+                ("apply failed: ", "Az alkalmazás nem sikerült: "),
+                ("no profile '", "Nem található profil: '"),
+                ("no rule for ", "Nincs szabály ehhez: "),
+                (
+                    "could not verify running games; keeping recovery layout: ",
+                    "A futó játékok ellenőrzése nem sikerült; a helyreállítási elrendezés megőrzése: ",
+                ),
+                (
+                    "could not check whether ",
+                    "Nem sikerült ellenőrizni, hogy fut-e: ",
+                ),
+                ("launching ", "Indítás: "),
+                ("started ", "Elindítva: "),
+                ("launch failed: ", "Az indítás nem sikerült: "),
+                ("failed: ", "Nem sikerült: "),
+                ("could not find ", "Nem található: "),
+                ("window rule failed: ", "Az ablakszabály nem sikerült: "),
+                ("window rule applied to ", "Ablakszabály alkalmazva erre: "),
+                ("process list failed: ", "A folyamatlista lekérése nem sikerült: "),
+                (
+                    "could not enumerate displays for fullscreen automation: ",
+                    "A kijelzők felsorolása nem sikerült a teljes képernyős automatizáláshoz: ",
+                ),
+                (
+                    "could not identify the game display: ",
+                    "A játék kijelzője nem azonosítható: ",
+                ),
+                ("engine crashed - restarting in ", "A motor összeomlott – újraindítás "),
+            ]
+            .iter()
+            .find_map(|(prefix, translated)| {
+                message
+                    .strip_prefix(prefix)
+                    .map(|suffix| format!("{translated}{suffix}"))
+            })
+        });
+    match translated {
+        Some(message) => Cow::Owned(format!("{timestamp}  {message}")),
+        None => Cow::Borrowed(value),
+    }
 }
 
 #[cfg(test)]
@@ -219,12 +582,51 @@ mod tests {
             text(Language::Hungarian, "no layout change"),
             "nincs elrendezésváltás"
         );
+        assert_eq!(
+            text(Language::Hungarian, "Resize window now"),
+            "Ablak átméretezése most"
+        );
+        assert_eq!(text(Language::Hungarian, "Width"), "Szélesség");
+        assert_ne!(
+            text(
+                Language::Hungarian,
+                "The selected executable name is used to find the running game window."
+            ),
+            "The selected executable name is used to find the running game window."
+        );
         assert_eq!(text(Language::Hungarian, "untranslated"), "untranslated");
         assert_eq!(status(Language::Hungarian, "idle"), "Készenlét");
         assert_eq!(
             status(Language::Hungarian, "game running: game.exe"),
             "Játék fut: game.exe"
         );
+        assert_eq!(
+            status(Language::Hungarian, "waiting for game.exe focus"),
+            "Várakozás a fókuszra: game.exe"
+        );
         assert_eq!(status(Language::English, "idle"), "idle");
+    }
+
+    #[test]
+    fn common_activity_messages_are_localized_without_losing_timestamps() {
+        assert_eq!(
+            log_line(Language::Hungarian, "12:34:56  previous layout restored"),
+            "12:34:56  Előző elrendezés visszaállítva"
+        );
+        assert_eq!(
+            log_line(Language::Hungarian, "12:34:56  detected game.exe (pid 42)"),
+            "12:34:56  Észlelve: game.exe (pid 42)"
+        );
+        assert_eq!(
+            log_line(
+                Language::Hungarian,
+                "12:34:56  iracing.exe lost focus - restoring layout"
+            ),
+            "12:34:56  iracing.exe elvesztette a fókuszt – elrendezés visszaállítása"
+        );
+        assert_eq!(
+            log_line(Language::English, "12:34:56  previous layout restored"),
+            "12:34:56  previous layout restored"
+        );
     }
 }
