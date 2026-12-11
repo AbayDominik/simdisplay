@@ -107,6 +107,8 @@ own window, not game frames. Like any running app, it still uses some CPU and
 memory, but it does not add work to a game's rendering loop. Alt-tab restore
 is immediate by default and checks foreground focus every 100 ms while that
 behavior is active; increase the optional delay to ignore brief focus changes.
+The tray worker waits for Windows messages and refreshes its status at most
+every ten seconds; tray clicks wake it immediately.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
