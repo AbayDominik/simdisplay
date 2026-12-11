@@ -1704,9 +1704,7 @@ fn main() -> Result<(), eframe::Error> {
         }),
     );
 
-    if park_in_tray(&tray_ok) {
-        return Ok(());
-    }
+    park_in_tray(&tray_ok);
     res
 }
 
