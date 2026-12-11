@@ -134,6 +134,12 @@ fn sample_loop(sh: SharedRef, path: std::path::PathBuf) -> anyhow::Result<()> {
             })
             .collect();
         rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.2));
+        let total_ticks: u64 = rows.iter().map(|row| row.2).sum();
+        let total_process_percent = if elapsed_ticks > 0.0 {
+            total_ticks as f64 / elapsed_ticks / logical_processors as f64 * 100.0
+        } else {
+            0.0
+        };
 
         writeln!(
             output,
@@ -144,6 +150,7 @@ fn sample_loop(sh: SharedRef, path: std::path::PathBuf) -> anyhow::Result<()> {
                 .as_secs(),
             elapsed.as_millis()
         )?;
+        writeln!(output, "process_total_cpu={total_process_percent:.2}%")?;
         for (id, label, ticks) in rows {
             let cpu_ms = ticks as f64 / 10_000.0;
             let process_percent = if elapsed_ticks > 0.0 {
