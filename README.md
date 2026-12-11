@@ -14,6 +14,7 @@ command-line tool.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
+- Automatically apply or manually trigger a saved window-resize rule for a game.
 - Restore the previous display configuration when a game exits or loses focus.
 
 Display-mode changes can cause the screens to blink briefly. Keep the recovery
@@ -40,7 +41,11 @@ for 64-bit Windows.
 3. If you have three monitors, create a triple profile such as `sim`. Choose a
    resolution and refresh rate supported by all three, then check its preview.
 4. Open **Game rules**, browse to the game's `.exe`, select a layout, and
-   configure window spanning or monitor isolation if needed. A separate
+   configure window spanning or monitor isolation if needed. Under **Window
+   resizing**, choose a borderless span across all displays or enter a custom
+   desktop position and size. New rules resize immediately after detection;
+   increase the optional delay only if a game creates its window later. Use
+   **Resize window now** to apply the saved rule to a running game. A separate
    optional launch target lets the app start the game or a Steam URL.
 5. Test the rule before relying on it. Use **Restore displays** in the header or
    the tray menu to recover the saved layout.
@@ -88,9 +93,14 @@ fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
 per second while focused and every ten seconds while unfocused; input still
 triggers immediate updates. Live monitor details refresh at most every ten
 seconds while the window is focused on the Overview or Display layouts page;
-the Refresh button updates them immediately. It draws its own window, not game
-frames. Like any running app, it still uses some CPU and memory, but it does
-not add work to a game's rendering loop.
+the Refresh button updates them immediately. While the main window is hidden
+or minimized, Windows is asked to trim the process working set every 30
+seconds; pages needed by background automation may be brought back into
+memory, and pages used by the interface are needed again when it is shown.
+This reduces resident memory but does not reduce committed virtual memory or
+guarantee a particular RAM figure. It draws its own window, not game frames.
+Like any running app, it still uses some CPU and memory, but it does not add
+work to a game's rendering loop.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.

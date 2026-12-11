@@ -3,6 +3,7 @@ use eframe::egui;
 use sim_display::config::{self, Config, Language, Rule, WindowRule};
 use sim_display::display::{self, MonitorState, Profile};
 use sim_display::engine::{self, Cmd, SharedRef};
+use sim_display::layout;
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +12,9 @@ use std::time::{Duration, Instant};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
-fn pick_executable() -> Option<std::path::PathBuf> {
+fn pick_executable(language: Language) -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
-        .add_filter("Windows applications", &["exe"])
+        .add_filter(i18n::text(language, "Windows applications"), &["exe"])
         .pick_file()
 }
 
@@ -29,6 +30,26 @@ fn process_name(path: &str) -> Option<String> {
 
 fn profile_is_in_use(cfg: &Config, name: &str) -> bool {
     cfg.rules.iter().any(|rule| rule.profile == name)
+}
+
+fn valid_window_rect(rect: [i32; 4]) -> bool {
+    let [x, y, width, height] = rect;
+    width > 0 && height > 0 && x.checked_add(width).is_some() && y.checked_add(height).is_some()
+}
+
+fn default_window_rect(monitors: &[MonitorState]) -> [i32; 4] {
+    layout::bounding_box(monitors)
+        .map(|(x, y, width, height)| [x, y, width, height])
+        .unwrap_or([0, 0, 1920, 1080])
+}
+
+fn yes_no(language: Language, value: bool) -> &'static str {
+    match (language, value) {
+        (Language::Hungarian, true) => "Igen",
+        (Language::Hungarian, false) => "Nem",
+        (Language::English, true) => "Yes",
+        (Language::English, false) => "No",
+    }
 }
 
 fn modify(sh: &SharedRef, f: impl FnOnce(&mut Config)) {
@@ -95,7 +116,6 @@ fn monitor_map(
         );
         return;
     }
-
     let min_x = connected.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
     let min_y = connected.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
     let max_x = connected
@@ -240,6 +260,7 @@ impl App {
                 Vec::new()
             }
         };
+        let rect = default_window_rect(&monitors);
         App {
             shared,
             tray_ok,
@@ -272,8 +293,8 @@ impl App {
             rule_keep: None,
             win_mode: 1,
             borderless: true,
-            delay_ms: 3000,
-            rect: [-1920, 0, 5760, 1080],
+            delay_ms: 0,
+            rect,
         }
     }
 
@@ -329,8 +350,8 @@ impl App {
         self.rule_keep = None;
         self.win_mode = 1;
         self.borderless = true;
-        self.delay_ms = 3000;
-        self.rect = [-1920, 0, 5760, 1080];
+        self.delay_ms = 0;
+        self.rect = default_window_rect(&self.monitors);
     }
 
     fn save_or_confirm_profile(&mut self, sh: &SharedRef, cfg: &Config, profile: Profile) {
@@ -400,7 +421,21 @@ impl eframe::App for App {
                     (Page::Layouts, i18n::text(language, "Display layouts")),
                     (Page::Games, i18n::text(language, "Game rules")),
                 ] {
-                    if ui.selectable_label(self.page == page, label).clicked() {
+                    if ui
+                        .selectable_label(self.page == page, label)
+                        .on_hover_text(i18n::text(
+                            language,
+                            match page {
+                                Page::Overview => "Your display setup at a glance",
+                                Page::Layouts => "Preview and switch saved monitor arrangements",
+                                Page::Games => "Configure display and window behavior for games",
+                                Page::Automation => "Control automatic monitor isolation",
+                                Page::Settings => "Tune startup and detection behavior",
+                                Page::Activity => "Recent actions and recovery messages",
+                            },
+                        ))
+                        .clicked()
+                    {
                         self.page = page;
                     }
                 }
@@ -442,7 +477,7 @@ impl eframe::App for App {
                     "Display layouts",
                     "Preview and switch saved monitor arrangements",
                 ),
-                Page::Games => ("Game rules", "Choose what happens when each game starts"),
+                Page::Games => ("Game rules", "Configure display and window behavior for games"),
                 Page::Automation => (
                     "Fullscreen automation",
                     "Control automatic monitor isolation",
@@ -459,7 +494,14 @@ impl eframe::App for App {
                     if ui.button(i18n::text(language, "Quit")).clicked() {
                         std::process::exit(0);
                     }
-                    if ui.button(i18n::text(language, "Restore displays")).clicked() {
+                    if ui
+                        .button(i18n::text(language, "Restore displays"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Restore the layout saved before the last automatic display change.",
+                        ))
+                        .clicked()
+                    {
                         engine::send(&sh, Cmd::Revert);
                     }
                     let status_color = if status == "idle" {
@@ -622,15 +664,36 @@ impl eframe::App for App {
                         modify(&sh, |c| c.language = selected_language);
                     }
                     let mut watch = cfg.watcher_enabled;
-                    if ui.checkbox(&mut watch, i18n::text(language, "Watch for games")).changed() {
+                    if ui
+                        .checkbox(&mut watch, i18n::text(language, "Watch for games"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Monitor configured games and fullscreen apps for automatic actions.",
+                        ))
+                        .changed()
+                    {
                         modify(&sh, |c| c.watcher_enabled = watch);
                     }
                     let mut hidden = cfg.start_hidden;
-                    if ui.checkbox(&mut hidden, i18n::text(language, "Start hidden in the tray")).changed() {
+                    if ui
+                        .checkbox(&mut hidden, i18n::text(language, "Start hidden in the tray"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Start with the main window hidden; the tray icon remains available.",
+                        ))
+                        .changed()
+                    {
                         modify(&sh, |c| c.start_hidden = hidden);
                     }
                     let mut st = self.startup_on;
-                    if ui.checkbox(&mut st, i18n::text(language, "Start with Windows")).changed() {
+                    if ui
+                        .checkbox(&mut st, i18n::text(language, "Start with Windows"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Register Sim Display to start automatically when you sign in.",
+                        ))
+                        .changed()
+                    {
                         match sys::set_startup(st) {
                             Ok(msg) => engine::log(&sh, msg),
                             Err(e) => engine::log(&sh, format!("startup: {e:#}")),
@@ -639,18 +702,48 @@ impl eframe::App for App {
                     }
                     ui.horizontal(|ui| {
                         let mut v = cfg.poll_ms;
-                        ui.label(i18n::text(language, "process check every"));
-                        if ui.add(egui::DragValue::new(&mut v).range(250..=10000).suffix(" ms")).changed() {
+                        ui.label(i18n::text(language, "process check every"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "How often active automation checks whether configured processes are running.",
+                            ));
+                        if ui.add(egui::DragValue::new(&mut v).range(250..=10000).suffix(" ms"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Lower values detect games sooner but perform process checks more often.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, |c| c.poll_ms = v);
                         }
                         let mut a = cfg.alt_tab_delay_s;
-                        ui.label(i18n::text(language, "   alt-tab delay"));
-                        if ui.add(egui::DragValue::new(&mut a).range(1..=30).suffix(" s")).changed() {
+                        ui.label(i18n::text(language, "   alt-tab delay"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Wait this long after focus changes before restoring or reapplying a layout.",
+                            ));
+                        if ui.add(egui::DragValue::new(&mut a).range(1..=30).suffix(" s"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Prevents brief focus changes from triggering an unnecessary display switch.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, |c| c.alt_tab_delay_s = a);
                         }
                         let mut l = cfg.launch_timeout_s;
-                        ui.label(i18n::text(language, "   launch timeout"));
-                        if ui.add(egui::DragValue::new(&mut l).range(10..=1800).suffix(" s")).changed() {
+                        ui.label(i18n::text(language, "   launch timeout"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "How long to wait for a game started with Launch before giving up and restoring displays.",
+                            ));
+                        if ui.add(egui::DragValue::new(&mut l).range(10..=1800).suffix(" s"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Increase this for games or launchers that take longer to start.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, |c| c.launch_timeout_s = l);
                         }
                     });
@@ -667,18 +760,40 @@ impl eframe::App for App {
                     |ui| {
                         let fs = cfg.fullscreen.clone();
                         let mut en = fs.enabled;
-                        if ui.checkbox(&mut en, i18n::text(language, "Switch the other monitors off when a fullscreen game is detected")).changed() {
+                        if ui.checkbox(&mut en, i18n::text(language, "Switch the other monitors off when a fullscreen game is detected"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Automatically disable other monitors while a fullscreen app is active.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, |c| c.fullscreen.enabled = en);
                         }
                         ui.horizontal(|ui| {
                             let mut d = fs.delay_s;
-                            ui.label(i18n::text(language, "must be fullscreen for"));
-                            if ui.add(egui::DragValue::new(&mut d).range(1..=60).suffix(" s")).changed() {
+                            ui.label(i18n::text(language, "must be fullscreen for"))
+                                .on_hover_text(i18n::text(
+                                    language,
+                                    "Require a fullscreen window to remain detected before switching monitors.",
+                                ));
+                            if ui.add(egui::DragValue::new(&mut d).range(1..=60).suffix(" s"))
+                                .on_hover_text(i18n::text(
+                                    language,
+                                    "A longer wait avoids reacting to brief fullscreen menus or videos.",
+                                ))
+                                .changed()
+                            {
                                 modify(&sh, |c| c.fullscreen.delay_s = d);
                             }
                         });
                         let mut r = fs.restore_on_alt_tab;
-                        if ui.checkbox(&mut r, i18n::text(language, "Bring the monitors back when I alt-tab away (and when the game closes)")).changed() {
+                        if ui.checkbox(&mut r, i18n::text(language, "Bring the monitors back when I alt-tab away (and when the game closes)"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Restore the previous monitor layout when fullscreen activity ends or loses focus.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, |c| c.fullscreen.restore_on_alt_tab = r);
                         }
                         egui::ComboBox::from_label(i18n::text(language, "monitor to keep"))
@@ -696,8 +811,14 @@ impl eframe::App for App {
                             });
                         ui.horizontal(|ui| {
                             ui.label(i18n::text(language, "Exceptions"));
-                            if ui.button(i18n::text(language, "Add executable…")).clicked() {
-                                if let Some(path) = pick_executable() {
+                            if ui.button(i18n::text(language, "Add executable…"))
+                                .on_hover_text(i18n::text(
+                                    language,
+                                    "Choose an app that should never trigger fullscreen automation.",
+                                ))
+                                .clicked()
+                            {
+                                if let Some(path) = pick_executable(language) {
                                     if let Some(name) = process_name(&path.to_string_lossy()) {
                                         if !fs.exclude.iter().any(|entry| entry.eq_ignore_ascii_case(&name)) {
                                             modify(&sh, move |c| c.fullscreen.exclude.push(name));
@@ -810,7 +931,13 @@ impl eframe::App for App {
                     });
                     monitor_map(ui, &p.monitors, 150.0, name, language);
                     ui.horizontal(|ui| {
-                        if ui.button(i18n::text(language, "Apply now")).clicked() {
+                        if ui.button(i18n::text(language, "Apply now"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Switch the connected monitors to this saved layout.",
+                            ))
+                            .clicked()
+                        {
                             engine::send(&sh, Cmd::Apply(name.clone()));
                         }
                         if self.pending_profile_delete.as_deref() == Some(name.as_str()) {
@@ -907,6 +1034,12 @@ impl eframe::App for App {
 
                 // ------------------------------------------------ rules
                 if self.page == Page::Games {
+                ui.heading(i18n::text(language, "Window resizing"));
+                ui.small(i18n::text(
+                    language,
+                    "Set each game's window size and position here. Rules apply automatically at game start; Resize window now applies the saved rule to a running game.",
+                ));
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.heading(i18n::text(language, "Configured games"));
                     ui.label(format!("{}", cfg.rules.len()));
@@ -918,7 +1051,13 @@ impl eframe::App for App {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut en = r.enabled;
-                        if ui.checkbox(&mut en, i18n::text(language, "Enabled")).changed() {
+                        if ui.checkbox(&mut en, i18n::text(language, "Enabled"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Enable or disable this game's automatic display and window actions.",
+                            ))
+                            .changed()
+                        {
                             modify(&sh, move |c| {
                                 if let Some(r) = c.rules.get_mut(i) {
                                     r.enabled = en;
@@ -926,16 +1065,41 @@ impl eframe::App for App {
                             });
                         }
                         ui.strong(&r.exe);
-                        if r.launch.as_deref().is_some_and(|l| !l.trim().is_empty()) && ui.button(i18n::text(language, "Launch")).clicked() {
+                        if r.launch.as_deref().is_some_and(|l| !l.trim().is_empty())
+                            && ui.button(i18n::text(language, "Launch"))
+                                .on_hover_text(i18n::text(
+                                    language,
+                                    "Switch the configured displays, then start this game's launch target.",
+                                ))
+                                .clicked()
+                        {
                             engine::send(&sh, Cmd::Launch(r.exe.clone()));
                         }
-                        if r.window.is_some() && ui.button(i18n::text(language, "Window now")).clicked() {
+                        if r.window.is_some() && ui.button(i18n::text(language, "Resize window now"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Apply this game's saved size, position, and borderless settings immediately.",
+                            ))
+                            .clicked()
+                        {
                             engine::send(&sh, Cmd::ApplyWindow(r.exe.clone()));
                         }
-                        if ui.button(i18n::text(language, "Edit")).clicked() {
+                        if ui.button(i18n::text(language, "Edit"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Load this game rule into the editor so you can change and save it.",
+                            ))
+                            .clicked()
+                        {
                             self.load_rule_for_edit(i, r);
                         }
-                        if ui.button(i18n::text(language, "Delete")).clicked() {
+                        if ui.button(i18n::text(language, "Delete"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Remove this game's automatic display and window rule.",
+                            ))
+                            .clicked()
+                        {
                             modify(&sh, move |c| {
                                 if i < c.rules.len() {
                                     c.rules.remove(i);
@@ -992,17 +1156,19 @@ impl eframe::App for App {
                             "all monitors stay on".to_string()
                         }
                     };
+                    let revert_label = yes_no(language, r.wants_revert());
+                    let alt_tab_label = yes_no(language, r.restore_on_alt_tab);
                     if language == Language::Hungarian {
                         ui.label(format!(
                             "      {prof} | {iso} | visszaállítás kilépéskor: {} | visszaállítás Alt-Tabkor: {} | {win}",
-                            r.wants_revert(),
-                            r.restore_on_alt_tab
+                            revert_label,
+                            alt_tab_label
                         ));
                     } else {
                         ui.label(format!(
                             "      {prof} | {iso} | revert: {} | restore on alt-tab: {} | {win}",
-                            r.wants_revert(),
-                            r.restore_on_alt_tab
+                            revert_label,
+                            alt_tab_label
                         ));
                     }
                     });
@@ -1010,10 +1176,24 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(i18n::text(language, "Add a game rule")).default_open(true).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(i18n::text(language, "Game executable:"));
-                    ui.text_edit_singleline(&mut self.rule_exe);
-                    if ui.button(i18n::text(language, "Browse…")).clicked() {
-                        if let Some(path) = pick_executable() {
+                    ui.label(i18n::text(language, "Game executable:"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Choose the game's .exe. Sim Display matches its running process by executable name.",
+                        ));
+                    ui.text_edit_singleline(&mut self.rule_exe)
+                        .on_hover_text(i18n::text(
+                            language,
+                            "The selected executable name is used to find the running game window.",
+                        ));
+                    if ui.button(i18n::text(language, "Browse…"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Choose an executable file for this game.",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_executable(language) {
                             if let Some(name) = process_name(&path.to_string_lossy()) {
                                 self.rule_exe = name;
                                 self.rule_error = None;
@@ -1034,10 +1214,21 @@ impl eframe::App for App {
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(i18n::text(language, "launch target (optional):"));
-                    ui.text_edit_singleline(&mut self.rule_launch);
-                    if ui.button(i18n::text(language, "Browse…")).clicked() {
-                        if let Some(path) = pick_executable() {
+                    ui.label(i18n::text(language, "launch target (optional):"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Optional executable, shortcut, or Steam URL used by the Launch button.",
+                        ));
+                    ui.text_edit_singleline(&mut self.rule_launch)
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Leave empty if you only want automatic detection and window resizing.",
+                        ));
+                    if ui.button(i18n::text(language, "Browse…"))
+                        .on_hover_text(i18n::text(language, "Choose a launch target file."))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_executable(language) {
                             self.rule_launch = path.to_string_lossy().into_owned();
                         }
                     }
@@ -1045,7 +1236,11 @@ impl eframe::App for App {
                 ui.label(i18n::text(language, "   path to an exe/shortcut, or a link like steam://rungameid/266410"));
                 ui.small(i18n::text(language, "Choose the game executable above; the launch target is only needed for the Launch button."));
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.rule_isolate, i18n::text(language, "switch other monitors off"));
+                    ui.checkbox(&mut self.rule_isolate, i18n::text(language, "switch other monitors off"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Turn off every monitor except the selected one while this game is running.",
+                        ));
                     if self.rule_isolate {
                         self.rule_revert = true;
                         egui::ComboBox::from_label(i18n::text(language, "keep"))
@@ -1059,8 +1254,19 @@ impl eframe::App for App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_enabled(!self.rule_isolate, egui::Checkbox::new(&mut self.rule_revert, "restore when game exits"));
-                    ui.checkbox(&mut self.rule_alttab, i18n::text(language, "restore when I alt-tab away"));
+                    ui.add_enabled(!self.rule_isolate, egui::Checkbox::new(
+                        &mut self.rule_revert,
+                        i18n::text(language, "restore when game exits"),
+                    ))
+                    .on_hover_text(i18n::text(
+                        language,
+                        "Restore the saved monitor layout when this game exits.",
+                    ));
+                    ui.checkbox(&mut self.rule_alttab, i18n::text(language, "restore when I alt-tab away"))
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Restore the previous layout after focus leaves this game.",
+                        ));
                 });
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_label(i18n::text(language, "window"))
@@ -1071,25 +1277,42 @@ impl eframe::App for App {
                             ui.selectable_value(&mut self.win_mode, 2, i18n::text(language, "custom rect"));
                         });
                     if self.win_mode > 0 {
-                        ui.checkbox(&mut self.borderless, i18n::text(language, "borderless"));
-                        ui.label(i18n::text(language, "delay"));
-                        ui.add(egui::DragValue::new(&mut self.delay_ms).suffix(" ms").range(0..=60000));
+                        ui.checkbox(&mut self.borderless, i18n::text(language, "borderless"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Remove the title bar and window borders before applying the size and position.",
+                            ));
+                        ui.label(i18n::text(language, "delay"))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Wait after detecting the game before resizing. Keep at 0 for immediate resizing; increase only if the game creates its window late.",
+                            ));
+                        ui.add(egui::DragValue::new(&mut self.delay_ms).suffix(" ms").range(0..=60000))
+                            .on_hover_text(i18n::text(
+                                language,
+                                "New rules default to 0 ms. A longer delay can help games whose window is not ready immediately.",
+                            ));
                     }
                 });
                 if self.win_mode == 2 {
                     ui.horizontal(|ui| {
-                        for (v, l) in self.rect.iter_mut().zip(["x", "y", "w", "h"]) {
-                            ui.label(if language == Language::Hungarian {
-                                match l {
-                                    "x" => "x",
-                                    "y" => "y",
-                                    "w" => "sz",
-                                    _ => "m",
-                                }
+                        for (index, (value, label)) in self
+                            .rect
+                            .iter_mut()
+                            .zip(["x", "y", "Width", "Height"])
+                            .enumerate()
+                        {
+                            ui.label(i18n::text(language, label));
+                            let drag = egui::DragValue::new(value).speed(1);
+                            let response = if index >= 2 {
+                                ui.add(drag.range(1..=65535))
                             } else {
-                                l
-                            });
-                            ui.add(egui::DragValue::new(v));
+                                ui.add(drag)
+                            };
+                            response.on_hover_text(i18n::text(
+                                language,
+                                "Coordinates use Windows desktop pixels; negative positions are valid for monitors left of or above the primary display.",
+                            ));
                         }
                     });
                 }
@@ -1097,7 +1320,13 @@ impl eframe::App for App {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
                 ui.horizontal(|ui| {
-                if ui.button(i18n::text(language, if self.edit_rule_index.is_some() { "Save rule" } else { "Add rule" })).clicked() {
+                if ui.button(i18n::text(language, if self.edit_rule_index.is_some() { "Save rule" } else { "Add rule" }))
+                    .on_hover_text(i18n::text(
+                        language,
+                        "Save this game's display automation and optional window-resize profile.",
+                    ))
+                    .clicked()
+                {
                     let Some(exe) = process_name(&self.rule_exe) else {
                         self.rule_error = Some(if language == Language::Hungarian {
                             "Válassz ki egy érvényes .exe fájlt ehhez a játékhoz.".into()
@@ -1117,6 +1346,16 @@ impl eframe::App for App {
                         });
                         return;
                     }
+                    if self.win_mode == 2 && !valid_window_rect(self.rect) {
+                        self.rule_error = Some(
+                            i18n::text(
+                                language,
+                                "Window width and height must be positive, and the position plus size must fit the supported coordinate range.",
+                            )
+                            .to_string(),
+                        );
+                        return;
+                    }
                     let window = match self.win_mode {
                         0 => None,
                         1 => Some(WindowRule { borderless: self.borderless, rect: None, delay_ms: self.delay_ms }),
@@ -1134,6 +1373,7 @@ impl eframe::App for App {
                         keep_monitor: if self.rule_isolate { self.rule_keep.clone() } else { None },
                         restore_on_alt_tab: self.rule_alttab,
                     };
+                    self.rule_error = None;
                     let edit_rule_index = self.edit_rule_index;
                     modify(&sh, move |c| {
                         if let Some(index) = edit_rule_index {
@@ -1164,7 +1404,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().id_salt("log").max_height(600.0).stick_to_bottom(true).show(ui, |ui| {
                     for l in &logs {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.monospace(l);
+                            ui.monospace(i18n::log_line(language, l).as_ref());
                         });
                     }
                 });
@@ -1213,8 +1453,9 @@ fn main() -> Result<(), eframe::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{process_name, profile_is_in_use};
-    use sim_display::config::{Config, Rule};
+    use super::{default_window_rect, process_name, profile_is_in_use, valid_window_rect, yes_no};
+    use sim_display::config::{Config, Language, Rule};
+    use sim_display::display::MonitorState;
 
     #[test]
     fn executable_picker_accepts_exe_paths_and_returns_process_name() {
@@ -1245,5 +1486,51 @@ mod tests {
         };
         assert!(profile_is_in_use(&config, "sim"));
         assert!(!profile_is_in_use(&config, "desktop"));
+    }
+
+    #[test]
+    fn custom_window_rect_requires_positive_size_and_non_overflowing_edges() {
+        assert!(valid_window_rect([0, 0, 1920, 1080]));
+        assert!(valid_window_rect([-1920, -100, 1920, 1080]));
+        assert!(!valid_window_rect([0, 0, 0, 1080]));
+        assert!(!valid_window_rect([0, 0, 1920, -1]));
+        assert!(!valid_window_rect([i32::MAX, 0, 1, 1080]));
+        assert!(!valid_window_rect([0, i32::MAX, 1920, 1]));
+    }
+
+    #[test]
+    fn new_window_rect_defaults_to_the_current_desktop_bounds() {
+        let monitors = vec![
+            MonitorState {
+                device_path: "left".into(),
+                name: "Left".into(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh: 60,
+                scale: 100,
+            },
+            MonitorState {
+                device_path: "main".into(),
+                name: "Main".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh: 144,
+                scale: 100,
+            },
+        ];
+        assert_eq!(default_window_rect(&monitors), [-1920, 0, 4480, 1440]);
+        assert_eq!(default_window_rect(&[]), [0, 0, 1920, 1080]);
+    }
+
+    #[test]
+    fn game_rule_summary_booleans_follow_the_selected_language() {
+        assert_eq!(yes_no(Language::English, true), "Yes");
+        assert_eq!(yes_no(Language::English, false), "No");
+        assert_eq!(yes_no(Language::Hungarian, true), "Igen");
+        assert_eq!(yes_no(Language::Hungarian, false), "Nem");
     }
 }

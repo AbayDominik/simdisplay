@@ -96,6 +96,8 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         );
         let mut last_sync = Instant::now() - Duration::from_secs(10);
         let mut last_tip = String::new();
+        let mut last_working_set_trim = Instant::now();
+        let mut working_set_trim_failed = false;
 
         loop {
             unsafe {
@@ -150,6 +152,22 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                 if tip != last_tip {
                     let _ = tray.set_tooltip(Some(tip.clone()));
                     last_tip = tip;
+                }
+            }
+            if last_working_set_trim.elapsed() >= Duration::from_secs(30) {
+                last_working_set_trim = Instant::now();
+                if !sys::main_window_visible() {
+                    match sys::trim_working_set() {
+                        Ok(()) => working_set_trim_failed = false,
+                        Err(error) if !working_set_trim_failed => {
+                            engine::log(
+                                &sh,
+                                format!("could not reduce idle working set: {error:#}"),
+                            );
+                            working_set_trim_failed = true;
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             unsafe {
