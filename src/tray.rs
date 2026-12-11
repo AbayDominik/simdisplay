@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -21,18 +21,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    MF_UNCHECKED, MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TRAY_DISPATCH_MESSAGE: u32 = WM_APP + 2;
 const TRAY_RESTORE_MESSAGE: u32 = WM_APP + 3;
+const TRAY_STATUS_TIMER_ID: usize = 1;
 const ICON_ID: u32 = 1;
 const OPEN_ITEM: u32 = 1001;
 const WATCH_ITEM: u32 = 1002;
@@ -214,6 +214,34 @@ fn add_icon(data: &mut NOTIFYICONDATAW) -> Result<()> {
     Ok(())
 }
 
+fn refresh_tooltip(
+    data: &mut NOTIFYICONDATAW,
+    sh: &SharedRef,
+    last_tip: &mut String,
+    update_failed: &mut bool,
+) {
+    let (status, language) = {
+        let shared = engine::lock(sh);
+        (shared.status.clone(), shared.cfg.language)
+    };
+    let tip = format!("Sim Display - {}", i18n::status(language, &status));
+    if tip == *last_tip {
+        return;
+    }
+
+    set_tip(data, &tip);
+    data.uFlags = NIF_TIP;
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, data) }.as_bool() {
+        if !*update_failed {
+            engine::log(sh, "tray: could not update notification tooltip");
+            *update_failed = true;
+        }
+    } else {
+        *last_tip = tip;
+        *update_failed = false;
+    }
+}
+
 fn append_item(
     menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     id: u32,
@@ -350,91 +378,61 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
         }
         ok.store(true, Ordering::Relaxed);
 
-        let mut last_sync = Instant::now();
         let mut last_tip = initial_tip;
         let mut tooltip_update_failed = false;
-        let mut last_working_set_trim = Instant::now();
-        let mut working_set_trim_failed = false;
+        if unsafe {
+            SetTimer(
+                hwnd,
+                TRAY_STATUS_TIMER_ID,
+                TRAY_SYNC_INTERVAL.as_millis() as u32,
+                None,
+            )
+        } == 0
+        {
+            engine::log(&sh, "tray: could not schedule status tooltip refresh");
+        }
         let mut running = true;
 
         while running {
-            unsafe {
-                let mut msg: MSG = zeroed();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == TRAY_DISPATCH_MESSAGE {
-                        match msg.lParam.0 as u32 {
-                            WM_LBUTTONDBLCLK => sys::show_main_window(true),
-                            WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                                Ok(Some(command)) => running = !handle_menu_command(command, &sh),
-                                Ok(None) => {}
-                                Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
-                            },
-                            _ => {}
-                        }
-                    } else if msg.message == TRAY_RESTORE_MESSAGE {
-                        if let Err(error) = add_icon(&mut data) {
-                            engine::log(
-                                &sh,
-                                format!("tray: could not restore icon after Explorer restart: {error:#}"),
-                            );
-                        }
-                    } else {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if !running {
-                        break;
-                    }
+            let mut msg: MSG = unsafe { zeroed() };
+            let message_result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if message_result.0 <= 0 {
+                if message_result.0 < 0 {
+                    engine::log(
+                        &sh,
+                        format!(
+                            "tray: message wait failed: {}",
+                            std::io::Error::last_os_error()
+                        ),
+                    );
                 }
-            }
-            if !running {
                 break;
             }
 
-            if last_sync.elapsed() >= TRAY_SYNC_INTERVAL {
-                last_sync = Instant::now();
-                let (status, current_language) = {
-                    let shared = engine::lock(&sh);
-                    (shared.status.clone(), shared.cfg.language)
-                };
-                let tip = format!("Sim Display - {}", i18n::status(current_language, &status));
-                if tip != last_tip {
-                    set_tip(&mut data, &tip);
-                    data.uFlags = NIF_TIP;
-                    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-                        if !tooltip_update_failed {
-                            engine::log(&sh, "tray: could not update notification tooltip");
-                            tooltip_update_failed = true;
-                        }
-                    } else {
-                        last_tip = tip;
-                        tooltip_update_failed = false;
-                    }
+            if msg.message == TRAY_DISPATCH_MESSAGE {
+                match msg.lParam.0 as u32 {
+                    WM_LBUTTONDBLCLK => sys::show_main_window(true),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                        Ok(Some(command)) => running = !handle_menu_command(command, &sh),
+                        Ok(None) => {}
+                        Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
+                    },
+                    _ => {}
                 }
-            }
-            if last_working_set_trim.elapsed() >= Duration::from_secs(30) {
-                last_working_set_trim = Instant::now();
-                if !sys::main_window_visible() {
-                    match sys::trim_working_set() {
-                        Ok(()) => working_set_trim_failed = false,
-                        Err(error) if !working_set_trim_failed => {
-                            engine::log(
-                                &sh,
-                                format!("could not reduce idle working set: {error:#}"),
-                            );
-                            working_set_trim_failed = true;
-                        }
-                        Err(_) => {}
-                    }
+            } else if msg.message == TRAY_RESTORE_MESSAGE {
+                if let Err(error) = add_icon(&mut data) {
+                    engine::log(
+                        &sh,
+                        format!("tray: could not restore icon after Explorer restart: {error:#}"),
+                    );
                 }
-            }
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(
-                    None,
-                    TRAY_SYNC_INTERVAL.as_millis() as u32,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
+            } else if msg.message == WM_TIMER && msg.wParam.0 == TRAY_STATUS_TIMER_ID {
+                refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
+            } else {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 

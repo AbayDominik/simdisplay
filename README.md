@@ -107,11 +107,11 @@ every five seconds while focused, every ten seconds while unfocused, and every
 Live monitor details refresh at most every 60 seconds while the window is
 focused on the Overview or Display layouts page; the Refresh button updates them
 immediately. When the main window is hidden, the working set is trimmed
-immediately and then every 30 seconds; pages needed by background automation
-may be brought back into memory, and pages used by the interface are needed
-again when it is shown. This reduces resident memory but does not reduce
-committed virtual memory or guarantee a particular RAM figure. It draws its
-own window, not game frames. Like any running app, it still uses some CPU and
+immediately; pages needed by background automation may be brought back into
+memory, and pages used by the interface are needed again when it is shown. This
+reduces resident memory but does not reduce committed virtual memory or
+guarantee a particular RAM figure. It draws its own window, not game frames.
+Like any running app, it still uses some CPU and
 memory, but it does not add work to a game's rendering loop. Alt-tab restore
 waits one second by default and checks foreground focus every 100 ms while that
 behavior is active; increase the optional delay to ignore brief focus changes.
