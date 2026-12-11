@@ -1671,7 +1671,7 @@ fn main() -> Result<(), eframe::Error> {
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
     let gui_context = Arc::new(std::sync::Mutex::new(None));
-    tray::spawn(shared.clone(), tray_ok.clone(), gui_context.clone());
+    tray::spawn(shared.clone(), tray_ok_for_app, gui_context.clone());
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     if start_hidden {
@@ -1692,6 +1692,7 @@ fn main() -> Result<(), eframe::Error> {
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
+    let tray_ok_for_app = tray_ok.clone();
     let res = eframe::run_native(
         sys::WINDOW_TITLE,
         opts,
