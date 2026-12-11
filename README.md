@@ -9,6 +9,7 @@ command-line tool.
 - Capture and apply monitor profiles, including resolution, refresh rate,
   position, and scaling.
 - Create a three-monitor side-by-side profile for a sim-racing setup.
+- Confirm before replacing an existing saved display profile.
 - Optionally turn off other monitors for a configured game or detected
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
