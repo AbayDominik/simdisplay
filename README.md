@@ -115,8 +115,9 @@ own window, not game frames. Like any running app, it still uses some CPU and
 memory, but it does not add work to a game's rendering loop. Alt-tab restore
 waits one second by default and checks foreground focus every 100 ms while that
 behavior is active; increase the optional delay to ignore brief focus changes.
-The tray worker waits for Windows messages and refreshes its status at most
-every ten seconds; tray clicks wake it immediately.
+The tray icon uses the native Windows notification area and waits for messages;
+it does not poll cursor position while the pointer is over the icon. Its status
+refreshes at most every ten seconds.
 
 Uninstall from **Windows Settings > Apps**. The uninstaller removes Sim
 Display's Windows startup entries but keeps your profiles and logs in
