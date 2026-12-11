@@ -4,7 +4,7 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
@@ -316,7 +316,6 @@ fn show_menu(hwnd: HWND, sh: &SharedRef) -> Result<Option<u32>> {
 
 fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     match command {
-        OPEN_ITEM => sys::show_main_window(true),
         WATCH_ITEM => {
             let result = {
                 let mut shared = engine::lock(sh);
@@ -335,7 +334,23 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
+fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+    let context = gui_context
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(context) = context {
+        context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+    } else {
+        sys::show_main_window(true);
+    }
+}
+
+pub fn spawn(
+    sh: SharedRef,
+    ok: Arc<AtomicBool>,
+    gui_context: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
     thread::spawn(move || {
         crate::cpu_diag::register_current_thread("tray");
         let mut initial_message: MSG = unsafe { zeroed() };
@@ -412,8 +427,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
 
             if msg.message == TRAY_DISPATCH_MESSAGE {
                 match msg.lParam.0 as u32 {
-                    WM_LBUTTONDBLCLK => sys::show_main_window(true),
+                    WM_LBUTTONDBLCLK => show_main_window(&gui_context),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context),
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
