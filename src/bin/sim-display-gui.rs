@@ -207,6 +207,7 @@ struct App {
     last_monitor_refresh: Instant,
     last_monitor_error: Option<String>,
     pending_profile_overwrite: Option<Profile>,
+    pending_profile_delete: Option<String>,
     profile_warning: Option<&'static str>,
     startup_on: bool,
     // forms
@@ -252,6 +253,7 @@ impl App {
             last_monitor_refresh: Instant::now(),
             last_monitor_error: None,
             pending_profile_overwrite: None,
+            pending_profile_delete: None,
             profile_warning: None,
             startup_on: sys::startup_enabled(),
             cap_name: "desktop".into(),
@@ -811,23 +813,38 @@ impl eframe::App for App {
                         if ui.button(i18n::text(language, "Apply now")).clicked() {
                             engine::send(&sh, Cmd::Apply(name.clone()));
                         }
-                        if ui.button(i18n::text(language, "Delete")).clicked() {
+                        if self.pending_profile_delete.as_deref() == Some(name.as_str()) {
+                            if ui.button(i18n::text(language, "Confirm delete")).clicked() {
+                                if profile_is_in_use(&cfg, name) {
+                                    self.profile_warning = Some(
+                                        "This profile is assigned to a game rule. Change that rule before deleting the profile.",
+                                    );
+                                } else {
+                                    let n = name.clone();
+                                    modify(&sh, move |c| {
+                                        c.profiles.remove(&n);
+                                    });
+                                    if self
+                                        .pending_profile_overwrite
+                                        .as_ref()
+                                        .is_some_and(|profile| profile.name == *name)
+                                    {
+                                        self.pending_profile_overwrite = None;
+                                    }
+                                }
+                                self.pending_profile_delete = None;
+                            }
+                            if ui.button(i18n::text(language, "Cancel deletion")).clicked() {
+                                self.pending_profile_delete = None;
+                            }
+                        } else if ui.button(i18n::text(language, "Delete")).clicked() {
                             let n = name.clone();
                             if profile_is_in_use(&cfg, &n) {
                                 self.profile_warning = Some(
                                     "This profile is assigned to a game rule. Change that rule before deleting the profile.",
                                 );
                             } else {
-                                modify(&sh, move |c| {
-                                    c.profiles.remove(&n);
-                                });
-                                if self
-                                    .pending_profile_overwrite
-                                    .as_ref()
-                                    .is_some_and(|profile| profile.name == *name)
-                                {
-                                    self.pending_profile_overwrite = None;
-                                }
+                                self.pending_profile_delete = Some(n);
                             }
                         }
                     });
