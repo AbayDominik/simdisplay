@@ -137,7 +137,7 @@ impl NvApi {
         let unload_fn = if unload_ptr.is_null() {
             None
         } else {
-            Some(unsafe { std::mem::transmute(unload_ptr) })
+            Some(unsafe { std::mem::transmute::<*const c_void, FnNvUnload>(unload_ptr) })
         };
 
         Ok(Self {
@@ -224,10 +224,12 @@ impl NvApi {
                 }
                 let mut vps: [NvMosaicViewport; NVAPI_MAX_VIEWPORTS] = unsafe { zeroed() };
                 let mut vp_count: u32 = 0;
-                let mut setting = NvMosaicDisplaySetting::default();
-                setting.width = 5760;
-                setting.height = 1080;
-                setting.freq = hz;
+                let setting = NvMosaicDisplaySetting {
+                    width: 5760,
+                    height: 1080,
+                    freq: hz,
+                    ..Default::default()
+                };
                 let probe = unsafe {
                     get_vp(
                         chosen.topo,
