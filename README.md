@@ -95,7 +95,7 @@ instead of polling processes and focus. With automation enabled, process checks
 run once per second by default, while focus checks run only when needed for
 fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
 every five seconds while focused, every ten seconds while unfocused, and every
-sixty seconds while hidden; input still triggers immediate updates. Live
+24 hours while hidden; native window events still trigger immediate updates. Live
 monitor details refresh at most every ten seconds while the window is focused
 on the Overview or Display layouts page; the Refresh button updates them
 immediately. When the main window is hidden, the working set is trimmed
