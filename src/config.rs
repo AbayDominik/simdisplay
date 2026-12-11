@@ -62,6 +62,12 @@ pub struct Rule {
     /// Bring the monitors / layout back when the game loses focus, redo it when focus returns.
     #[serde(default)]
     pub restore_on_alt_tab: bool,
+    /// Use NVAPI driver-level 5760x1080 Surround when this game launches.
+    #[serde(default)]
+    pub nvapi_surround: bool,
+    /// Cap or target refresh rate in Hz (0 = auto-select highest supported).
+    #[serde(default)]
+    pub nvapi_max_hz: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -83,7 +89,7 @@ impl Default for FullscreenRule {
 impl Rule {
     /// Isolating monitors always needs a way back.
     pub fn wants_revert(&self) -> bool {
-        self.revert_on_exit || self.isolate
+        self.revert_on_exit || self.isolate || self.nvapi_surround
     }
 }
 

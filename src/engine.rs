@@ -4,7 +4,7 @@
 //! - Commands: apply, restore, launch, and test actions from the GUI, tray, and CLI.
 use crate::config::{self, Config, FullscreenCfg, Rule};
 use crate::display::{self, from_wide, Profile};
-use crate::{focus, sys, window};
+use crate::{focus, nvapi, sys, window};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
@@ -437,7 +437,20 @@ impl Engine {
         if rule.wants_revert() && !save_revert(sh) {
             return;
         }
-        if !rule.profile.is_empty() {
+        let mut surround_active = false;
+        if rule.nvapi_surround {
+            match nvapi::apply_surround_5760x1080(rule.nvapi_max_hz) {
+                Ok(hz) => {
+                    surround_active = true;
+                    log(
+                        sh,
+                        format!("{}: NVAPI Surround 5760x1080 @{hz}Hz active", rule.exe),
+                    );
+                }
+                Err(e) => log(sh, format!("{}: NVAPI Surround failed ({e:#})", rule.exe)),
+            }
+        }
+        if !surround_active && !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
                 Some(p) => match display::apply(p) {
                     Ok(true) => log(sh, format!("applied '{}'", rule.profile)),
@@ -517,6 +530,7 @@ impl Engine {
                     revert(&sh);
                 } else {
                     log(&sh, "no saved layout - switching all monitors on");
+                    let _ = nvapi::restore_from_surround();
                     match display::enable_all() {
                         Ok(()) => log(&sh, "all monitors on"),
                         Err(e) => log(&sh, format!("failed: {e:#}")),
@@ -1033,6 +1047,8 @@ mod tests {
             isolate: false,
             keep_monitor: None,
             restore_on_alt_tab,
+            nvapi_surround: false,
+            nvapi_max_hz: 0,
         }
     }
 
