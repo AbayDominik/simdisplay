@@ -84,9 +84,11 @@ instead of polling processes and focus. With automation enabled, process checks
 run once per second by default, while focus checks run only when needed for
 fullscreen detection or alt-tab handling. The GUI schedules idle redraws once
 per second while focused and every ten seconds while unfocused; input still
-triggers immediate updates. It draws its own window, not game frames. Like any
-running app, it still uses some CPU and memory, but it does not add work to a
-game's rendering loop.
+triggers immediate updates. Live monitor details refresh at most every ten
+seconds while the window is focused on the Overview or Display layouts page;
+the Refresh button updates them immediately. It draws its own window, not game
+frames. Like any running app, it still uses some CPU and memory, but it does
+not add work to a game's rendering loop.
 
 Uninstall from **Windows Settings > Apps**. Your profiles and logs in
 `%APPDATA%\sim-display\` are kept, so reinstalling does not discard them.
