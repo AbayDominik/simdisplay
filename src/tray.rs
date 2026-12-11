@@ -1,159 +1,368 @@
 //! System tray icon (own thread with its own message loop).
 use crate::engine::{self, Cmd, SharedRef};
 use crate::{config, i18n, sys};
+use anyhow::{anyhow, Context, Result};
+use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{mem::zeroed, thread};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use std::{ptr, thread};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HDC,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
+const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+const ICON_ID: u32 = 1;
+const OPEN_ITEM: u32 = 1001;
+const WATCH_ITEM: u32 = 1002;
+const RESTORE_ITEM: u32 = 1003;
+const QUIT_ITEM: u32 = 1004;
+const ICON_SIZE: i32 = 32;
 
-/// 32x32 icon drawn in code: three "monitors" (small, tall, small) on a dark tile.
-fn make_icon() -> Option<Icon> {
-    let (w, h) = (32usize, 32usize);
-    let mut px = vec![0u8; w * h * 4];
-    let put = |px: &mut Vec<u8>, x: usize, y: usize, c: [u8; 4]| {
-        let i = (y * w + x) * 4;
-        px[i..i + 4].copy_from_slice(&c);
+fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ICON_SIZE,
+            biHeight: -ICON_SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
     };
-    for y in 0..h {
-        for x in 0..w {
-            // rounded tile
-            let (cx, cy) = (x as i32 - 15, y as i32 - 15);
-            let corner = cx.abs() > 11
+
+    let mut bits = ptr::null_mut();
+    let color_bitmap = unsafe {
+        CreateDIBSection(
+            HDC::default(),
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            HANDLE::default(),
+            0,
+        )
+    }
+    .context("could not create tray icon bitmap")?;
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(color_bitmap);
+        }
+        return Err(anyhow!("tray icon bitmap has no pixel buffer"));
+    }
+
+    let pixels = unsafe {
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), (ICON_SIZE * ICON_SIZE) as usize)
+    };
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let cx = x - 15;
+            let cy = y - 15;
+            let outside_corner = cx.abs() > 11
                 && cy.abs() > 11
                 && (cx.abs() - 11).pow(2) + (cy.abs() - 11).pow(2) > 25;
-            if !corner {
-                put(&mut px, x, y, [30, 35, 39, 255]);
+            if !outside_corner {
+                pixels[(y * ICON_SIZE + x) as usize] = 0xff1e2327;
             }
         }
     }
-    let bars: [(usize, usize, usize, usize); 3] =
-        [(3, 11, 10, 21), (12, 7, 20, 25), (22, 11, 29, 21)];
-    for (x0, y0, x1, y1) in bars {
+    for (x0, y0, x1, y1) in [(3, 11, 10, 21), (12, 7, 20, 25), (22, 11, 29, 21)] {
         for y in y0..y1 {
             for x in x0..x1 {
-                put(&mut px, x, y, [78, 201, 176, 255]);
+                pixels[(y * ICON_SIZE + x) as usize] = 0xff4ec9b0;
             }
         }
     }
-    Icon::from_rgba(px, w as u32, h as u32).ok()
+
+    let mask_bits = [0u8; (ICON_SIZE as usize * ICON_SIZE as usize) / 8];
+    let mask_bitmap =
+        unsafe { CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
+    if mask_bitmap.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(color_bitmap);
+        }
+        return Err(anyhow!("could not create tray icon mask"));
+    }
+
+    let icon_info = windows::Win32::UI::WindowsAndMessaging::ICONINFO {
+        fIcon: BOOL(1),
+        hbmMask: mask_bitmap,
+        hbmColor: color_bitmap,
+        ..Default::default()
+    };
+    let icon = unsafe { windows::Win32::UI::WindowsAndMessaging::CreateIconIndirect(&icon_info) };
+    unsafe {
+        let _ = DeleteObject(mask_bitmap);
+        let _ = DeleteObject(color_bitmap);
+    }
+    icon.context("could not create tray icon")
+}
+
+fn create_window() -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Sim Display Tray"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            HINSTANCE::default(),
+            None,
+        )
+    }
+    .context("could not create tray message window")
+}
+
+fn notification_data(
+    hwnd: HWND,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        ..Default::default()
+    }
+}
+
+fn set_tip(data: &mut NOTIFYICONDATAW, tip: &str) {
+    data.szTip.fill(0);
+    let mut index = 0;
+    for character in tip.chars() {
+        let mut encoded = [0; 2];
+        let units = character.encode_utf16(&mut encoded);
+        if index + units.len() >= data.szTip.len() {
+            break;
+        }
+        data.szTip[index..index + units.len()].copy_from_slice(units);
+        index += units.len();
+    }
+}
+
+fn add_icon(data: &mut NOTIFYICONDATAW) -> Result<()> {
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    if !unsafe { Shell_NotifyIconW(NIM_ADD, data) }.as_bool() {
+        return Err(anyhow!(std::io::Error::last_os_error()))
+            .context("could not add Sim Display to the notification area");
+    }
+    Ok(())
+}
+
+fn append_item(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    id: u32,
+    label: &str,
+    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
+) -> Result<()> {
+    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr())) }
+        .context("could not add tray menu item")
+}
+
+fn show_menu(hwnd: HWND, sh: &SharedRef) -> Result<Option<u32>> {
+    let (language, watcher_enabled) = {
+        let shared = engine::lock(sh);
+        (shared.cfg.language, shared.cfg.watcher_enabled)
+    };
+    let menu = unsafe { CreatePopupMenu() }.context("could not create tray menu")?;
+    let result = (|| {
+        append_item(
+            menu,
+            OPEN_ITEM,
+            i18n::text(language, "Open Sim Display"),
+            MF_STRING,
+        )?;
+        append_item(
+            menu,
+            WATCH_ITEM,
+            i18n::text(language, "Watch for games"),
+            MF_STRING
+                | if watcher_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+        )?;
+        append_item(
+            menu,
+            RESTORE_ITEM,
+            i18n::text(language, "Enable all monitors / restore layout"),
+            MF_STRING,
+        )?;
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+            .context("could not add tray menu separator")?;
+        append_item(menu, QUIT_ITEM, i18n::text(language, "Quit"), MF_STRING)?;
+
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) }.context("could not read cursor position")?;
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let selection = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                cursor.x,
+                cursor.y,
+                0,
+                hwnd,
+                None,
+            )
+        };
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        Ok((selection.0 != 0).then_some(selection.0 as u32))
+    })();
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    result
+}
+
+fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
+    match command {
+        OPEN_ITEM => sys::show_main_window(true),
+        WATCH_ITEM => {
+            let result = {
+                let mut shared = engine::lock(sh);
+                shared.cfg.watcher_enabled = !shared.cfg.watcher_enabled;
+                config::save(&shared.cfg)
+            };
+            engine::notify_changed(sh);
+            if let Err(error) = result {
+                engine::log(sh, format!("could not save watcher setting: {error:#}"));
+            }
+        }
+        RESTORE_ITEM => engine::send(sh, Cmd::Revert),
+        QUIT_ITEM => return true,
+        _ => {}
+    }
+    false
 }
 
 pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let (enabled, mut language) = {
-            let shared = engine::lock(&sh);
-            (shared.cfg.watcher_enabled, shared.cfg.language)
-        };
-        let open = MenuItem::new(i18n::text(language, "Open Sim Display"), true, None);
-        let watch =
-            CheckMenuItem::new(i18n::text(language, "Watch for games"), true, enabled, None);
-        let restore = MenuItem::new(
-            i18n::text(language, "Enable all monitors / restore layout"),
-            true,
-            None,
-        );
-        let quit = MenuItem::new(i18n::text(language, "Quit"), true, None);
-        let menu = Menu::new();
-        if menu
-            .append_items(&[
-                &open,
-                &watch,
-                &restore,
-                &PredefinedMenuItem::separator(),
-                &quit,
-            ])
-            .is_err()
-        {
-            engine::log(&sh, "tray: could not build menu");
-            return;
-        }
-        let mut builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Sim Display");
-        if let Some(icon) = make_icon() {
-            builder = builder.with_icon(icon);
-        }
-        let tray = match builder.build() {
-            Ok(t) => t,
-            Err(e) => {
-                engine::log(&sh, format!("tray: could not create icon: {e}"));
+        let hwnd = match create_window() {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                engine::log(&sh, format!("tray: {error:#}"));
                 return;
             }
         };
+        let icon = match make_icon() {
+            Ok(icon) => icon,
+            Err(error) => {
+                engine::log(&sh, format!("tray: {error:#}"));
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return;
+            }
+        };
+        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let (language, status) = {
+            let shared = engine::lock(&sh);
+            (shared.cfg.language, shared.status.clone())
+        };
+        let mut data = notification_data(hwnd, icon);
+        let initial_tip = format!("Sim Display - {}", i18n::status(language, &status));
+        set_tip(&mut data, &initial_tip);
+        if let Err(error) = add_icon(&mut data) {
+            engine::log(&sh, format!("tray: {error:#}"));
+            unsafe {
+                let _ = DestroyIcon(icon);
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
         ok.store(true, Ordering::Relaxed);
 
-        let (open_id, watch_id, restore_id, quit_id) = (
-            open.id().clone(),
-            watch.id().clone(),
-            restore.id().clone(),
-            quit.id().clone(),
-        );
-        let mut last_sync = Instant::now() - TRAY_SYNC_INTERVAL;
-        let mut last_tip = String::new();
+        let mut last_sync = Instant::now();
+        let mut last_tip = initial_tip;
+        let mut tooltip_update_failed = false;
         let mut last_working_set_trim = Instant::now();
         let mut working_set_trim_failed = false;
+        let mut running = true;
 
-        loop {
+        while running {
             unsafe {
                 let mut msg: MSG = zeroed();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                if ev.id == open_id {
-                    sys::show_main_window(true);
-                } else if ev.id == watch_id {
-                    let on = watch.is_checked();
-                    let result = {
-                        let mut g = engine::lock(&sh);
-                        g.cfg.watcher_enabled = on;
-                        config::save(&g.cfg)
-                    };
-                    engine::notify_changed(&sh);
-                    if let Err(e) = result {
-                        engine::log(&sh, format!("could not save watcher setting: {e:#}"));
+                    if msg.message == TRAY_CALLBACK_MESSAGE {
+                        match msg.lParam.0 as u32 {
+                            WM_LBUTTONDBLCLK => sys::show_main_window(true),
+                            WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                                Ok(Some(command)) => running = !handle_menu_command(command, &sh),
+                                Ok(None) => {}
+                                Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
+                            },
+                            _ => {}
+                        }
+                    } else if taskbar_created != 0 && msg.message == taskbar_created {
+                        if let Err(error) = add_icon(&mut data) {
+                            engine::log(
+                                &sh,
+                                format!("tray: could not restore icon after Explorer restart: {error:#}"),
+                            );
+                        }
+                    } else {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
-                } else if ev.id == restore_id {
-                    engine::send(&sh, Cmd::Revert);
-                } else if ev.id == quit_id {
-                    std::process::exit(0);
+                    if !running {
+                        break;
+                    }
                 }
             }
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::DoubleClick { .. } = ev {
-                    sys::show_main_window(true);
-                }
+            if !running {
+                break;
             }
+
             if last_sync.elapsed() >= TRAY_SYNC_INTERVAL {
                 last_sync = Instant::now();
-                let (on, status, current_language) = {
-                    let g = engine::lock(&sh);
-                    (g.cfg.watcher_enabled, g.status.clone(), g.cfg.language)
+                let (status, current_language) = {
+                    let shared = engine::lock(&sh);
+                    (shared.status.clone(), shared.cfg.language)
                 };
-                if current_language != language {
-                    language = current_language;
-                    open.set_text(i18n::text(language, "Open Sim Display"));
-                    watch.set_text(i18n::text(language, "Watch for games"));
-                    restore.set_text(i18n::text(language, "Enable all monitors / restore layout"));
-                    quit.set_text(i18n::text(language, "Quit"));
-                }
-                if watch.is_checked() != on {
-                    watch.set_checked(on);
-                }
-                let tip = format!("Sim Display - {}", i18n::status(language, &status));
+                let tip = format!("Sim Display - {}", i18n::status(current_language, &status));
                 if tip != last_tip {
-                    let _ = tray.set_tooltip(Some(tip.clone()));
-                    last_tip = tip;
+                    set_tip(&mut data, &tip);
+                    data.uFlags = NIF_TIP;
+                    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+                        if !tooltip_update_failed {
+                            engine::log(&sh, "tray: could not update notification tooltip");
+                            tooltip_update_failed = true;
+                        }
+                    } else {
+                        last_tip = tip;
+                        tooltip_update_failed = false;
+                    }
                 }
             }
             if last_working_set_trim.elapsed() >= Duration::from_secs(30) {
@@ -181,5 +390,13 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
                 );
             }
         }
+
+        data.uFlags = NIF_ICON;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = DestroyIcon(icon);
+            let _ = DestroyWindow(hwnd);
+        }
+        std::process::exit(0);
     });
 }
