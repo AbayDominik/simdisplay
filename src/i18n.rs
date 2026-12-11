@@ -113,6 +113,10 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Apply now" => "Alkalmazás",
         "Delete" => "Törlés",
+        "Dismiss" => "Bezárás",
+        "This profile is assigned to a game rule. Change that rule before deleting the profile." => {
+            "Ehhez a profilhoz játékszabály tartozik. Törlés előtt módosítsd a játékszabályt."
+        }
         "A profile with this name already exists. Confirm to replace it." => {
             "Már létezik ilyen nevű profil. A cseréhez erősítsd meg a műveletet."
         }
