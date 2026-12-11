@@ -33,6 +33,15 @@ pub enum Cmd {
     Isolate(Option<String>),
 }
 
+fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
+    cfg.watcher_enabled
+        && cfg.rules.iter().filter(|rule| rule.enabled).any(|rule| {
+            processes
+                .iter()
+                .any(|(_, name)| name.eq_ignore_ascii_case(&rule.exe))
+        })
+}
+
 pub struct Shared {
     pub cfg: Config,
     pub log: VecDeque<String>,
@@ -148,9 +157,34 @@ struct Active {
     last_apply: Option<Instant>,
     /// display changes for this game are currently in effect
     entered: bool,
+    /// Keep a manual restore from being undone until this process exits.
+    manually_reverted: bool,
     seen_focus: bool,
     focus_state: bool,
     focus_since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveFocusAction {
+    Restore,
+    Reapply,
+}
+
+fn active_focus_action(
+    active: &Active,
+    focused: bool,
+    delay_elapsed: bool,
+) -> Option<ActiveFocusAction> {
+    if !active.rule.restore_on_alt_tab || active.manually_reverted || !delay_elapsed {
+        return None;
+    }
+    if active.entered && !focused && active.seen_focus {
+        Some(ActiveFocusAction::Restore)
+    } else if !active.entered && focused {
+        Some(ActiveFocusAction::Reapply)
+    } else {
+        None
+    }
 }
 
 struct AutoIso {
@@ -168,6 +202,7 @@ struct Cand {
 struct Pending {
     rule: Rule,
     since: Instant,
+    manually_reverted: bool,
 }
 
 fn processes() -> Result<Vec<(u32, String)>> {
@@ -415,11 +450,7 @@ impl Engine {
             let cfg = lock(&self.sh).cfg.clone();
             match processes() {
                 Ok(processes) => {
-                    let running = cfg.rules.iter().any(|r| {
-                        processes
-                            .iter()
-                            .any(|(_, n)| n.eq_ignore_ascii_case(&r.exe))
-                    });
+                    let running = has_running_enabled_rule(&cfg, &processes);
                     if !running {
                         log(
                             &self.sh,
@@ -475,8 +506,26 @@ impl Engine {
                 self.auto = None;
                 self.cand = None;
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                if let Some(pending) = &mut self.pending {
+                    pending.manually_reverted = true;
+                    log(
+                        &sh,
+                        format!(
+                            "automatic display changes for {} paused until it exits",
+                            pending.rule.exe
+                        ),
+                    );
+                }
                 if let Some(a) = &mut self.active {
                     a.entered = false;
+                    a.manually_reverted = true;
+                    log(
+                        &sh,
+                        format!(
+                            "automatic display changes for {} paused until it exits",
+                            a.exe
+                        ),
+                    );
                 }
             }
             Cmd::Isolate(keep) => {
@@ -519,6 +568,7 @@ impl Engine {
                         self.pending = Some(Pending {
                             rule,
                             since: Instant::now(),
+                            manually_reverted: false,
                         });
                     }
                     Err(e) => {
@@ -567,13 +617,18 @@ impl Engine {
         }
         self.cand = None;
 
-        let launched_by_us =
-            matches!(&self.pending, Some(p) if p.rule.exe.eq_ignore_ascii_case(&r.exe));
+        let pending_manual_revert = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.rule.exe.eq_ignore_ascii_case(&r.exe))
+            .map(|pending| pending.manually_reverted);
+        let launched_by_us = pending_manual_revert.is_some();
         if launched_by_us {
             self.pending = None;
         }
-        let mut entered = launched_by_us;
-        if !entered && !r.restore_on_alt_tab {
+        let manually_reverted = pending_manual_revert.unwrap_or(false);
+        let mut entered = launched_by_us && !manually_reverted;
+        if !entered && !manually_reverted && !r.restore_on_alt_tab {
             self.enter(r, &cfg.profiles);
             entered = true;
         }
@@ -593,6 +648,7 @@ impl Engine {
             applies: 0,
             last_apply: None,
             entered,
+            manually_reverted,
             seen_focus: false,
             focus_state: false,
             focus_since: Instant::now(),
@@ -697,13 +753,14 @@ impl Engine {
                     a.focus_state = f;
                     a.focus_since = Instant::now();
                 }
-                if a.rule.restore_on_alt_tab && a.focus_since.elapsed() >= delay {
-                    if a.entered && !f && a.seen_focus {
+                match active_focus_action(&a, f, a.focus_since.elapsed() >= delay) {
+                    Some(ActiveFocusAction::Restore) => {
                         log(&sh, format!("{} lost focus - restoring layout", a.exe));
                         revert(&sh);
                         a.entered = false;
                         set_status(&sh, format!("{} in background", a.exe));
-                    } else if !a.entered && f {
+                    }
+                    Some(ActiveFocusAction::Reapply) => {
                         log(
                             &sh,
                             format!("{} has focus again - switching display", a.exe),
@@ -715,6 +772,7 @@ impl Engine {
                         a.last_apply = None;
                         set_status(&sh, format!("game running: {}", a.exe));
                     }
+                    None => {}
                 }
             }
             self.active = Some(a);
@@ -883,7 +941,7 @@ impl Engine {
                 let active_rule_restores_on_alt_tab = self
                     .active
                     .as_ref()
-                    .map(|active| active.rule.restore_on_alt_tab);
+                    .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
                 let focus_interval = focus_poll_interval(
                     &cfg,
                     active_rule_restores_on_alt_tab,
@@ -898,7 +956,7 @@ impl Engine {
                     &cfg,
                     self.active
                         .as_ref()
-                        .map(|active| active.rule.restore_on_alt_tab),
+                        .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted),
                     self.pending.is_some(),
                     self.auto.is_some(),
                     self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
@@ -958,6 +1016,22 @@ mod tests {
         }
     }
 
+    fn sample_active(manually_reverted: bool, entered: bool) -> Active {
+        Active {
+            exe: "game.exe".into(),
+            pid: 1,
+            rule: rule(true, true),
+            since: Instant::now(),
+            applies: 0,
+            last_apply: None,
+            entered,
+            manually_reverted,
+            seen_focus: true,
+            focus_state: true,
+            focus_since: Instant::now(),
+        }
+    }
+
     #[test]
     fn config_changes_wake_the_idle_engine() {
         let sh = shared();
@@ -997,6 +1071,57 @@ mod tests {
 
         cfg.watcher_enabled = false;
         assert!(!should_scan_processes(&cfg, true));
+    }
+
+    #[test]
+    fn startup_recovery_only_waits_for_enabled_watched_rules() {
+        let processes = vec![(1, "GAME.EXE".to_string())];
+        let disabled_rule_config = Config {
+            rules: vec![rule(false, false)],
+            ..Config::default()
+        };
+        assert!(!has_running_enabled_rule(&disabled_rule_config, &processes));
+
+        let enabled_rule_config = Config {
+            rules: vec![rule(true, false)],
+            ..Config::default()
+        };
+        assert!(has_running_enabled_rule(&enabled_rule_config, &processes));
+
+        let watcher_off_config = Config {
+            watcher_enabled: false,
+            ..enabled_rule_config
+        };
+        assert!(!has_running_enabled_rule(&watcher_off_config, &processes));
+    }
+
+    #[test]
+    fn manual_revert_suppresses_focus_based_reentry_until_process_exit() {
+        let active = sample_active(true, false);
+        assert_eq!(active_focus_action(&active, true, true), None);
+        let cfg = Config::default();
+        let restores_on_alt_tab = Some(active.rule.restore_on_alt_tab && !active.manually_reverted);
+        assert_eq!(
+            focus_poll_interval(&cfg, restores_on_alt_tab, false, false),
+            None
+        );
+        assert_eq!(
+            next_poll_delay(
+                &cfg,
+                restores_on_alt_tab,
+                false,
+                false,
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            Duration::from_secs(1)
+        );
+
+        let active = sample_active(false, false);
+        assert_eq!(
+            active_focus_action(&active, true, true),
+            Some(ActiveFocusAction::Reapply)
+        );
     }
 
     #[test]

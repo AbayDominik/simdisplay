@@ -143,7 +143,7 @@ impl Default for Config {
             poll_ms: 1000,
             start_hidden: false,
             launch_timeout_s: 180,
-            alt_tab_delay_s: 0,
+            alt_tab_delay_s: 1,
             fullscreen: FullscreenCfg::default(),
         }
     }
@@ -326,11 +326,13 @@ mod tests {
     fn config_without_language_keeps_english_default() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.language, Language::English);
+        assert_eq!(config.alt_tab_delay_s, 1);
     }
 
     #[test]
-    fn alt_tab_switching_has_no_default_grace_period() {
-        assert_eq!(Config::default().alt_tab_delay_s, 0);
+    fn saved_alt_tab_delay_is_preserved() {
+        let config: Config = serde_json::from_str(r#"{"alt_tab_delay_s":0}"#).unwrap();
+        assert_eq!(config.alt_tab_delay_s, 0);
     }
 
     #[test]
