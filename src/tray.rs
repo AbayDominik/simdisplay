@@ -337,6 +337,7 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
 
 pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
     thread::spawn(move || {
+        crate::cpu_diag::register_current_thread("tray");
         let mut initial_message: MSG = unsafe { zeroed() };
         unsafe {
             let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);

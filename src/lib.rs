@@ -1,4 +1,5 @@
 pub mod config;
+pub mod cpu_diag;
 pub mod display;
 pub mod dpi;
 pub mod engine;

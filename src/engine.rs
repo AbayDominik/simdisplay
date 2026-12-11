@@ -987,15 +987,19 @@ impl Engine {
 
 /// Runs the engine on its own thread; if it ever panics it is logged and restarted.
 pub fn spawn(sh: SharedRef) {
-    thread::spawn(move || loop {
-        let s = sh.clone();
-        let r =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || Engine::new(s).run()));
-        if r.is_err() {
-            log(&sh, "engine crashed - restarting in 2 s");
-            thread::sleep(Duration::from_secs(2));
-        } else {
-            break;
+    thread::spawn(move || {
+        crate::cpu_diag::register_current_thread("engine");
+        loop {
+            let s = sh.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                Engine::new(s).run()
+            }));
+            if r.is_err() {
+                log(&sh, "engine crashed - restarting in 2 s");
+                thread::sleep(Duration::from_secs(2));
+            } else {
+                break;
+            }
         }
     });
 }

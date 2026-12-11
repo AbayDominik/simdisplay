@@ -118,6 +118,9 @@ behavior is active; increase the optional delay to ignore brief focus changes.
 The tray icon uses the native Windows notification area and waits for messages;
 it does not poll cursor position while the pointer is over the icon. Its status
 refreshes at most every ten seconds.
+For opt-in per-thread CPU sampling, set `SIM_DISPLAY_CPU_DIAGNOSTICS=1` before
+launching the GUI; samples are written to
+`%TEMP%\sim-display-cpu-diagnostic.log`.
 
 Uninstall from **Windows Settings > Apps**. The uninstaller removes Sim
 Display's Windows startup entries but keeps your profiles and logs in

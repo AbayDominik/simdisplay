@@ -1654,6 +1654,7 @@ impl eframe::App for App {
 
 fn main() -> Result<(), eframe::Error> {
     sim_display::init_process();
+    sim_display::cpu_diag::register_current_thread("gui");
     let args: Vec<String> = std::env::args().collect();
     let tray_flag = args.iter().any(|a| a == "--tray");
     let elevated_restart = args.iter().any(|a| a == "--elevated");
@@ -1668,6 +1669,7 @@ fn main() -> Result<(), eframe::Error> {
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
     tray::spawn(shared.clone(), tray_ok.clone());
+    sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
