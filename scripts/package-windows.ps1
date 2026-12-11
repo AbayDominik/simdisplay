@@ -33,7 +33,7 @@ $portableDir = Join-Path ([System.IO.Path]::GetTempPath()) (
     "sim-display-portable-$PID-$([guid]::NewGuid().ToString('N'))"
 )
 $portableFiles = $binaries + @("README.md", "LICENSE")
-$portableZip = "sim-display-portable-windows-x64.zip"
+$portableZip = Join-Path "dist" "sim-display-portable-windows-x64.zip"
 New-Item -ItemType Directory $portableDir | Out-Null
 try {
     Copy-Item -Path $portableFiles -Destination $portableDir
@@ -51,4 +51,4 @@ $checksums = foreach ($asset in $assets) {
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $(Split-Path $asset -Leaf)"
 }
-$checksums | Set-Content -Encoding ascii "sim-display-checksums.sha256"
+$checksums | Set-Content -Encoding ascii (Join-Path "dist" "sim-display-checksums.sha256")
