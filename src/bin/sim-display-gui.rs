@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const HIDDEN_REPAINT_FALLBACK: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn idle_repaint_interval(visible: bool, focused: bool) -> Duration {
     if !visible {
-        Duration::from_secs(60)
+        HIDDEN_REPAINT_FALLBACK
     } else if focused {
         Duration::from_secs(5)
     } else {
@@ -1471,7 +1472,7 @@ fn main() -> Result<(), eframe::Error> {
 mod tests {
     use super::{
         default_window_rect, idle_repaint_interval, process_name, profile_is_in_use,
-        valid_window_rect, yes_no,
+        valid_window_rect, yes_no, HIDDEN_REPAINT_FALLBACK,
     };
     use sim_display::config::{Config, Language, Rule};
     use sim_display::display::MonitorState;
@@ -1481,8 +1482,8 @@ mod tests {
     fn idle_repaints_slow_down_when_unfocused_or_hidden() {
         assert_eq!(idle_repaint_interval(true, true), Duration::from_secs(5));
         assert_eq!(idle_repaint_interval(true, false), Duration::from_secs(10));
-        assert_eq!(idle_repaint_interval(false, false), Duration::from_secs(60));
-        assert_eq!(idle_repaint_interval(false, true), Duration::from_secs(60));
+        assert_eq!(idle_repaint_interval(false, false), HIDDEN_REPAINT_FALLBACK);
+        assert_eq!(idle_repaint_interval(false, true), HIDDEN_REPAINT_FALLBACK);
     }
 
     #[test]
