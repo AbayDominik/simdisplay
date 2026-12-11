@@ -113,6 +113,11 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Apply now" => "Alkalmazás",
         "Delete" => "Törlés",
+        "A profile with this name already exists. Confirm to replace it." => {
+            "Már létezik ilyen nevű profil. A cseréhez erősítsd meg a műveletet."
+        }
+        "Confirm overwrite" => "Csere megerősítése",
+        "Cancel overwrite" => "Csere megszakítása",
         "Save current as" => "Jelenlegi mentése más néven",
         "Capture current layout" => "Jelenlegi elrendezés mentése",
         "Triple profile" => "Háromkijelzős profil",

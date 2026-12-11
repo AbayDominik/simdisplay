@@ -202,6 +202,7 @@ struct App {
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
     last_monitor_error: Option<String>,
+    pending_profile_overwrite: Option<Profile>,
     startup_on: bool,
     // forms
     cap_name: String,
@@ -245,6 +246,7 @@ impl App {
             monitors,
             last_monitor_refresh: Instant::now(),
             last_monitor_error: None,
+            pending_profile_overwrite: None,
             startup_on: sys::startup_enabled(),
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
@@ -321,6 +323,16 @@ impl App {
         self.borderless = true;
         self.delay_ms = 3000;
         self.rect = [-1920, 0, 5760, 1080];
+    }
+
+    fn save_or_confirm_profile(&mut self, sh: &SharedRef, cfg: &Config, profile: Profile) {
+        if cfg.profiles.contains_key(&profile.name) {
+            self.pending_profile_overwrite = Some(profile);
+        } else {
+            modify(sh, move |c| {
+                c.profiles.insert(profile.name.clone(), profile);
+            });
+        }
     }
 }
 
@@ -707,6 +719,31 @@ impl eframe::App for App {
 
                 // ------------------------------------------------ monitors
                 if self.page == Page::Layouts {
+                    if let Some(profile) = self.pending_profile_overwrite.clone() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(i18n::text(
+                                language,
+                                "A profile with this name already exists. Confirm to replace it.",
+                            ));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(i18n::text(language, "Confirm overwrite"))
+                                    .clicked()
+                                {
+                                    modify(&sh, move |c| {
+                                        c.profiles.insert(profile.name.clone(), profile);
+                                    });
+                                    self.pending_profile_overwrite = None;
+                                }
+                                if ui
+                                    .button(i18n::text(language, "Cancel overwrite"))
+                                    .clicked()
+                                {
+                                    self.pending_profile_overwrite = None;
+                                }
+                            });
+                        });
+                    }
                     ui.heading(i18n::text(language, "Connected displays"));
                     ui.label(i18n::text(language, "The preview preserves the relative position and size of each display."));
                     if ui.button(i18n::text(language, "Refresh displays")).clicked() {
@@ -762,6 +799,13 @@ impl eframe::App for App {
                             modify(&sh, move |c| {
                                 c.profiles.remove(&n);
                             });
+                            if self
+                                .pending_profile_overwrite
+                                .as_ref()
+                                .is_some_and(|profile| profile.name == *name)
+                            {
+                                self.pending_profile_overwrite = None;
+                            }
                         }
                     });
                     for m in &p.monitors {
@@ -779,9 +823,14 @@ impl eframe::App for App {
                         match display::capture() {
                             Ok(m) => {
                                 let n = self.cap_name.clone();
-                                modify(&sh, move |c| {
-                                    c.profiles.insert(n.clone(), Profile { name: n, monitors: m });
-                                });
+                                self.save_or_confirm_profile(
+                                    &sh,
+                                    &cfg,
+                                    Profile {
+                                        name: n,
+                                        monitors: m,
+                                    },
+                                );
                             }
                             Err(e) => engine::log(&sh, format!("capture failed: {e:#}")),
                         }
@@ -797,10 +846,7 @@ impl eframe::App for App {
                     if ui.button(i18n::text(language, "Create triple from current monitors")).clicked() && !self.sim_name.is_empty() {
                         match display::sim_triple(&self.sim_name, self.sim_w, self.sim_h, self.sim_hz) {
                             Ok(p) => {
-                                let n = self.sim_name.clone();
-                                modify(&sh, move |c| {
-                                    c.profiles.insert(n, p);
-                                });
+                                self.save_or_confirm_profile(&sh, &cfg, p);
                             }
                             Err(e) => engine::log(&sh, format!("triple failed: {e:#}")),
                         }
