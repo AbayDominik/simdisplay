@@ -255,6 +255,9 @@ struct App {
     edit_rule_index: Option<usize>,
     rule_revert: bool,
     rule_alttab: bool,
+    rule_nvapi_surround: bool,
+    rule_nvapi_max_hz: u32,
+    last_ppp: f32,
     rule_isolate: bool,
     rule_keep: Option<String>,
     win_mode: usize, // 0 none, 1 span all, 2 custom rect
@@ -297,6 +300,9 @@ impl App {
             edit_rule_index: None,
             rule_revert: true,
             rule_alttab: false,
+            rule_nvapi_surround: false,
+            rule_nvapi_max_hz: 0,
+            last_ppp: 1.0,
             rule_isolate: false,
             rule_keep: None,
             win_mode: 1,
@@ -329,6 +335,8 @@ impl App {
         self.rule_launch = rule.launch.clone().unwrap_or_default();
         self.rule_revert = rule.revert_on_exit;
         self.rule_alttab = rule.restore_on_alt_tab;
+        self.rule_nvapi_surround = rule.nvapi_surround;
+        self.rule_nvapi_max_hz = rule.nvapi_max_hz;
         self.rule_isolate = rule.isolate;
         self.rule_keep = rule.keep_monitor.clone();
         self.win_mode = match &rule.window {
@@ -354,6 +362,8 @@ impl App {
         self.rule_error = None;
         self.rule_revert = true;
         self.rule_alttab = false;
+        self.rule_nvapi_surround = false;
+        self.rule_nvapi_max_hz = 0;
         self.rule_isolate = false;
         self.rule_keep = None;
         self.win_mode = 1;
@@ -1497,6 +1507,31 @@ impl eframe::App for App {
                             language,
                             "Restore the previous layout after focus leaves this game.",
                         ));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.rule_nvapi_surround,
+                            i18n::text(language, "NVIDIA Surround 5760x1080 (driver-level)"),
+                        )
+                        .on_hover_text(i18n::text(
+                            language,
+                            "Merge 3 monitors into one 5760x1080 display via NVAPI at max Hz (G-SYNC Compatible works over DisplayPort).",
+                        ));
+                        if self.rule_nvapi_surround {
+                            let hz_label = if self.rule_nvapi_max_hz == 0 {
+                                "Auto (Max Hz)".to_string()
+                            } else {
+                                format!("{} Hz", self.rule_nvapi_max_hz)
+                            };
+                            egui::ComboBox::from_id_salt("nvapi_max_hz_combo")
+                                .selected_text(hz_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.rule_nvapi_max_hz, 0, "Auto (Max Hz)");
+                                    for hz in [240u32, 180, 165, 144, 120] {
+                                        ui.selectable_value(&mut self.rule_nvapi_max_hz, hz, format!("{hz} Hz"));
+                                    }
+                                });
+                        }
+                    });
                 });
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_label(i18n::text(language, "window"))
@@ -1602,6 +1637,8 @@ impl eframe::App for App {
                         isolate: self.rule_isolate,
                         keep_monitor: if self.rule_isolate { self.rule_keep.clone() } else { None },
                         restore_on_alt_tab: self.rule_alttab,
+                        nvapi_surround: self.rule_nvapi_surround,
+                        nvapi_max_hz: self.rule_nvapi_max_hz,
                     };
                     self.rule_error = None;
                     let edit_rule_index = self.edit_rule_index;
@@ -1684,6 +1721,8 @@ fn main() -> Result<(), eframe::Error> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 820.0])
+            .with_min_inner_size([640.0, 480.0])
+            .with_min_inner_size([640.0, 480.0])
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
@@ -1750,6 +1789,8 @@ mod tests {
                 isolate: false,
                 keep_monitor: None,
                 restore_on_alt_tab: false,
+                nvapi_surround: false,
+                nvapi_max_hz: 0,
             }],
             ..Config::default()
         };

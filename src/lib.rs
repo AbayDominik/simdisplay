@@ -6,6 +6,7 @@ pub mod engine;
 pub mod focus;
 pub mod i18n;
 pub mod layout;
+pub mod nvapi;
 pub mod sys;
 pub mod tray;
 pub mod window;
