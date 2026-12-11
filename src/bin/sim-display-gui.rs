@@ -380,6 +380,7 @@ impl eframe::App for App {
         if tray_ok && ctx.input(|i| i.viewport().close_requested()) {
             if !self.closing_to_tray {
                 self.closing_to_tray = true;
+                sys::hide_main_window();
                 if let Err(error) = sys::trim_working_set() {
                     engine::log(
                         &self.shared,
@@ -1643,13 +1644,9 @@ impl eframe::App for App {
     }
 }
 
-fn park_in_tray(tray_ok: &AtomicBool) -> bool {
-    if !tray_ok.load(Ordering::Relaxed) {
-        return false;
-    }
-    let _ = sys::trim_working_set();
-    loop {
-        std::thread::park();
+fn park_in_tray(tray_ok: &AtomicBool) {
+    if tray_ok.load(Ordering::Relaxed) {
+        sys::idle_message_loop();
     }
 }
 
@@ -1681,9 +1678,7 @@ fn main() -> Result<(), eframe::Error> {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        if park_in_tray(&tray_ok) {
-            return Ok(());
-        }
+        park_in_tray(&tray_ok);
     }
 
     let opts = eframe::NativeOptions {
