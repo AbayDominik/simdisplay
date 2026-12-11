@@ -15,7 +15,8 @@ command-line tool.
   fullscreen app.
 - Resize a game window to span the display layout or a custom rectangle.
 - Automatically apply or manually trigger a saved window-resize rule for a game.
-- Restore the previous display configuration when a game exits or loses focus.
+- Restore the previous display configuration when a game exits, with an
+  optional restore while it is in the background.
 
 Display-mode changes can cause the screens to blink briefly. Keep the recovery
 option in the tray menu available while testing a new profile.
@@ -129,6 +130,11 @@ using them automatically.
 On a clean Windows x64 account, install both the setup executable and portable
 ZIP without Rust installed. Check first launch, tray behavior, saved settings
 after restart, and that uninstall leaves the per-user configuration intact.
+For tray-idle CPU regression testing, start Sim Display, hide it to the tray,
+move the pointer over the tray icon and away again, then leave it idle for at
+least 30 seconds. Record CPU before and after right-clicking the icon and
+dismissing its menu; opening and closing the menu should not be required to
+stop background CPU activity.
 Test profile capture/apply/restore and recovery, then exercise game start,
 fullscreen detection, alt-tab, game exit, exceptions, and failed launches.
 Confirm the profile overwrite/delete protections and both language settings.
