@@ -89,7 +89,7 @@ pub fn restart_as_admin() -> Result<()> {
 }
 
 /// Returns true if we are the only instance. With `wait`, retry for a few seconds
-/// (used when an old instance is just shutting down for an elevated restart).
+/// (used when an old instance is just shutting down for an elevated restart or reopen).
 pub fn single_instance(wait: bool) -> bool {
     let tries = if wait { 24 } else { 1 };
     for i in 0..tries {
@@ -149,6 +149,10 @@ fn find_window(own_process_only: bool) -> Option<HWND> {
     f.found
 }
 
+pub fn has_main_window() -> bool {
+    find_window(true).is_some()
+}
+
 pub fn main_window_visible() -> bool {
     find_window(true).is_some_and(|window| unsafe {
         IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
@@ -169,6 +173,21 @@ pub fn show_main_window(own: bool) {
             let _ = ShowWindow(h, SW_SHOW);
             let _ = ShowWindow(h, SW_RESTORE);
             let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    if !own {
+        if let Ok(tray_hwnd) =
+            unsafe { FindWindowW(w!("SimDisplayTrayWindowClass"), w!("Sim Display Tray")) }
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    tray_hwnd,
+                    crate::tray::TRAY_OPEN_GUI_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
         }
     }
 }

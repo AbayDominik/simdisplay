@@ -32,6 +32,7 @@ const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TRAY_DISPATCH_MESSAGE: u32 = WM_APP + 2;
 const TRAY_RESTORE_MESSAGE: u32 = WM_APP + 3;
+pub const TRAY_OPEN_GUI_MESSAGE: u32 = WM_APP + 4;
 const TRAY_STATUS_TIMER_ID: usize = 1;
 const ICON_ID: u32 = 1;
 const OPEN_ITEM: u32 = 1001;
@@ -51,6 +52,10 @@ unsafe extern "system" fn tray_window_proc(
     let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
     if message == TRAY_CALLBACK_MESSAGE {
         let _ = PostThreadMessageW(thread_id, TRAY_DISPATCH_MESSAGE, wparam, lparam);
+        return LRESULT(0);
+    }
+    if message == TRAY_OPEN_GUI_MESSAGE {
+        let _ = PostThreadMessageW(thread_id, TRAY_OPEN_GUI_MESSAGE, WPARAM(0), LPARAM(0));
         return LRESULT(0);
     }
     let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
@@ -334,18 +339,27 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) {
-    let context = gui_context
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    if let Some(context) = context {
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-        context.request_repaint();
-    } else {
+fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) -> bool {
+    if sys::has_main_window() {
+        let context = gui_context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(context) = context {
+            context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            context.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+            context.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            context.request_repaint();
+        }
         sys::show_main_window(true);
+        false
+    } else if let Ok(exe) = std::env::current_exe() {
+        std::process::Command::new(exe)
+            .arg("--reopen")
+            .spawn()
+            .is_ok()
+    } else {
+        false
     }
 }
 
@@ -430,14 +444,26 @@ pub fn spawn(
 
             if msg.message == TRAY_DISPATCH_MESSAGE {
                 match msg.lParam.0 as u32 {
-                    WM_LBUTTONDBLCLK => show_main_window(&gui_context),
+                    WM_LBUTTONDBLCLK => {
+                        if show_main_window(&gui_context) {
+                            running = false;
+                        }
+                    }
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context),
+                        Ok(Some(OPEN_ITEM)) => {
+                            if show_main_window(&gui_context) {
+                                running = false;
+                            }
+                        }
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
                     },
                     _ => {}
+                }
+            } else if msg.message == TRAY_OPEN_GUI_MESSAGE {
+                if show_main_window(&gui_context) {
+                    running = false;
                 }
             } else if msg.message == TRAY_RESTORE_MESSAGE {
                 if let Err(error) = add_icon(&mut data) {
