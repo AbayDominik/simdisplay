@@ -1,6 +1,6 @@
 //! System tray icon (own thread with its own message loop).
 use crate::engine::{self, Cmd, SharedRef};
-use crate::{config, sys};
+use crate::{config, i18n, sys};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +8,8 @@ use std::{mem::zeroed, thread};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
 };
 
 /// 32x32 icon drawn in code: three "monitors" (small, tall, small) on a dark tile.
@@ -45,11 +46,19 @@ fn make_icon() -> Option<Icon> {
 
 pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let enabled = engine::lock(&sh).cfg.watcher_enabled;
-        let open = MenuItem::new("Open Sim Display", true, None);
-        let watch = CheckMenuItem::new("Watch for games", true, enabled, None);
-        let restore = MenuItem::new("Enable all monitors / restore layout", true, None);
-        let quit = MenuItem::new("Quit", true, None);
+        let (enabled, mut language) = {
+            let shared = engine::lock(&sh);
+            (shared.cfg.watcher_enabled, shared.cfg.language)
+        };
+        let open = MenuItem::new(i18n::text(language, "Open Sim Display"), true, None);
+        let watch =
+            CheckMenuItem::new(i18n::text(language, "Watch for games"), true, enabled, None);
+        let restore = MenuItem::new(
+            i18n::text(language, "Enable all monitors / restore layout"),
+            true,
+            None,
+        );
+        let quit = MenuItem::new(i18n::text(language, "Quit"), true, None);
         let menu = Menu::new();
         if menu
             .append_items(&[
@@ -123,20 +132,29 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>) {
             }
             if last_sync.elapsed() >= Duration::from_secs(1) {
                 last_sync = Instant::now();
-                let (on, status) = {
+                let (on, status, current_language) = {
                     let g = engine::lock(&sh);
-                    (g.cfg.watcher_enabled, g.status.clone())
+                    (g.cfg.watcher_enabled, g.status.clone(), g.cfg.language)
                 };
+                if current_language != language {
+                    language = current_language;
+                    open.set_text(i18n::text(language, "Open Sim Display"));
+                    watch.set_text(i18n::text(language, "Watch for games"));
+                    restore.set_text(i18n::text(language, "Enable all monitors / restore layout"));
+                    quit.set_text(i18n::text(language, "Quit"));
+                }
                 if watch.is_checked() != on {
                     watch.set_checked(on);
                 }
-                let tip = format!("Sim Display - {status}");
+                let tip = format!("Sim Display - {}", i18n::status(language, &status));
                 if tip != last_tip {
                     let _ = tray.set_tooltip(Some(tip.clone()));
                     last_tip = tip;
                 }
             }
-            thread::sleep(Duration::from_millis(250));
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
         }
     });
 }

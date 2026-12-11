@@ -180,6 +180,35 @@ fn ok(cmd: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn run_key_has_task(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(TASK))
+    })
+}
+
+fn remove_run_entry() -> Result<()> {
+    let query = run_quiet("reg", &["query", RUN_KEY])?;
+    if !query.status.success() {
+        bail!(
+            "reg query failed: {}",
+            String::from_utf8_lossy(&query.stderr).trim()
+        );
+    }
+    if !run_key_has_task(&String::from_utf8_lossy(&query.stdout)) {
+        return Ok(());
+    }
+    let output = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"])?;
+    if !output.status.success() {
+        bail!(
+            "reg delete failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 pub fn startup_enabled() -> bool {
     ok("schtasks", &["/Query", "/TN", TASK]) || ok("reg", &["query", RUN_KEY, "/v", TASK])
 }
@@ -204,7 +233,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
                     String::from_utf8_lossy(&o.stderr).trim()
                 );
             }
-            let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
+            remove_run_entry()?;
             Ok("will start with Windows as administrator (no UAC prompt)".into())
         } else {
             let o = run_quiet(
@@ -224,12 +253,27 @@ pub fn set_startup(enable: bool) -> Result<String> {
     } else {
         let had_task = ok("schtasks", &["/Query", "/TN", TASK]);
         let task_gone = !had_task || ok("schtasks", &["/Delete", "/TN", TASK, "/F"]);
-        let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
         if !task_gone {
             bail!(
                 "could not remove the scheduled task - restart as administrator and untick again"
             );
         }
+        remove_run_entry()?;
         Ok("start with Windows disabled".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_key_parser_matches_only_the_exact_value_name() {
+        assert!(run_key_has_task(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplay    REG_SZ    \"C:\\\\Sim Display.exe\" --tray\n"
+        ));
+        assert!(!run_key_has_task(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplayBackup    REG_SZ    \"C:\\\\backup.exe\"\n"
+        ));
     }
 }
