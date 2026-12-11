@@ -1671,7 +1671,7 @@ fn main() -> Result<(), eframe::Error> {
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
     let gui_context = Arc::new(std::sync::Mutex::new(None));
-    tray::spawn(shared.clone(), tray_ok_for_app, gui_context.clone());
+    tray::spawn(shared.clone(), tray_ok.clone(), gui_context.clone());
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     if start_hidden {
@@ -1705,7 +1705,7 @@ fn main() -> Result<(), eframe::Error> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(shared, tray_ok.clone())))
+            Ok(Box::new(App::new(shared, tray_ok_for_app)))
         }),
     );
 
