@@ -19,6 +19,17 @@ fn rect_covers_single_monitor(win: RECT, mon: RECT) -> bool {
     win_w <= mon_w + SHADOW_TOLERANCE && win_h <= mon_h + SHADOW_TOLERANCE
 }
 
+/// True for floating overlays / HUDs that should not trigger alt-tab layout restores.
+pub fn is_overlay_window(hwnd: HWND) -> bool {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_NOACTIVATE.0 != 0 {
+            return true;
+        }
+        (ex_style & WS_EX_TOOLWINDOW.0 != 0) && (ex_style & WS_EX_APPWINDOW.0 == 0)
+    }
+}
+
 /// (window, process id) of the foreground window; None while Windows is switching (alt-tab, UAC...).
 pub fn foreground() -> Option<(HWND, u32)> {
     unsafe {
@@ -61,7 +72,7 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut cls).max(0) as usize;
         let class_utf16 = &cls[..n];
-        if SHELL_CLASSES.contains(&class_utf16) {
+        if SHELL_CLASSES.contains(&class_utf16) || is_overlay_window(hwnd) {
             return None;
         }
         let mut r = RECT::default();

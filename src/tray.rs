@@ -3,7 +3,7 @@ use crate::engine::{self, Cmd, SharedRef};
 use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
@@ -28,8 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -47,25 +48,37 @@ const RESTORE_ITEM: u32 = 1003;
 const QUIT_ITEM: u32 = 1004;
 const ICON_SIZE: i32 = 32;
 static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
-pub fn reload_hotkey() {
+fn post_to_tray(msg: u32) {
+    let raw_hwnd = TRAY_HWND.load(Ordering::Relaxed);
+    if raw_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw_hwnd as *mut std::ffi::c_void),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return;
+    }
     let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
     if thread_id != 0 {
         unsafe {
-            let _ = PostThreadMessageW(thread_id, TRAY_RELOAD_HOTKEY_MESSAGE, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread_id, msg, WPARAM(0), LPARAM(0));
         }
     }
 }
 
+pub fn reload_hotkey() {
+    post_to_tray(TRAY_RELOAD_HOTKEY_MESSAGE);
+}
+
 pub fn request_quit() {
-    let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
-    if thread_id != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(thread_id, TRAY_QUIT_MESSAGE, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_to_tray(TRAY_QUIT_MESSAGE);
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -99,6 +112,20 @@ unsafe extern "system" fn tray_window_proc(
     }
     if message == TRAY_SYNC_CONFIG_MESSAGE {
         let _ = PostThreadMessageW(thread_id, TRAY_SYNC_CONFIG_MESSAGE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if message == TRAY_RELOAD_HOTKEY_MESSAGE {
+        let _ = PostThreadMessageW(thread_id, TRAY_RELOAD_HOTKEY_MESSAGE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if message == TRAY_QUIT_MESSAGE {
+        let _ = PostThreadMessageW(thread_id, TRAY_QUIT_MESSAGE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if message == WM_ENDSESSION && wparam.0 != 0 {
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::revert(sh);
+        }
         return LRESULT(0);
     }
     if message == WM_HOTKEY && wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
@@ -434,6 +461,7 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
             let result = {
                 let mut shared = engine::lock(sh);
                 shared.cfg.watcher_enabled = !shared.cfg.watcher_enabled;
+                shared.config_saved_revision = shared.config_saved_revision.wrapping_add(1);
                 config::save(&shared.cfg)
             };
             engine::notify_changed(sh);
@@ -466,6 +494,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
                 return;
             }
         };
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let icon = match make_icon() {
             Ok(icon) => icon,
             Err(error) => {
@@ -581,7 +610,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
             }
         }
 
+        TRAY_HWND.store(0, Ordering::Relaxed);
         sys::close_ui_window();
+        engine::revert(&sh);
         if !fg_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(fg_hook);
