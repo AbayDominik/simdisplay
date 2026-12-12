@@ -359,9 +359,10 @@ fn start_ipc_server(
         .map_err(|code| anyhow::anyhow!("CreateNamedPipeW failed ({code})"))?;
     let server_token = Arc::new(token.clone());
 
+    let first_pipe_raw = first_pipe.0 as usize;
     std::thread::spawn(move || {
         sim_display::cpu_diag::register_current_thread("ipc-accept");
-        let mut next_pipe = Some(first_pipe);
+        let mut next_pipe = Some(windows::Win32::Foundation::HANDLE(first_pipe_raw as *mut _));
         loop {
             let pipe = match next_pipe.take() {
                 Some(h) => h,
