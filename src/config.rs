@@ -90,8 +90,6 @@ pub struct Rule {
     #[serde(default)]
     pub post_exit: Option<String>,
     #[serde(default)]
-    pub audio_device: Option<String>,
-    #[serde(default)]
     pub hdr: Option<bool>,
     #[serde(default)]
     pub isolate: bool,
@@ -253,8 +251,6 @@ pub struct RevertFile {
     pub created_unix_s: u64,
     pub source: String,
     pub profile: Profile,
-    #[serde(default)]
-    pub previous_audio_device_id: Option<String>,
 }
 
 pub fn parse_revert_bytes(bytes: &[u8]) -> Option<RevertFile> {
@@ -268,7 +264,6 @@ pub fn parse_revert_bytes(bytes: &[u8]) -> Option<RevertFile> {
         created_unix_s: 0,
         source: "legacy".into(),
         profile,
-        previous_audio_device_id: None,
     })
 }
 
@@ -707,7 +702,6 @@ mod tests {
             launch_args: None,
             pre_launch: None,
             post_exit: None,
-            audio_device: None,
             hdr: None,
             isolate: false,
             keep_monitor: None,
