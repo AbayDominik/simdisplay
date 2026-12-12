@@ -1,12 +1,17 @@
 #[cfg(windows)]
 use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use blake2::{Blake2b512, Digest as _};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/AbayDominik/simdisplay/releases/latest";
+pub const MINISIGN_PUBKEY_B64: &str = "RWQFBpQCYhV1gSqZ9d+hE3rep2bAxj3ov3PughBsWM6t2Czki4xn/cMP";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -15,6 +20,7 @@ pub struct ReleaseInfo {
     pub setup_url: Option<String>,
     pub portable_url: Option<String>,
     pub checksums_url: Option<String>,
+    pub checksums_sig_url: Option<String>,
 }
 
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
@@ -72,7 +78,8 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
         .trim()
         .to_string();
     let version = tag.trim_start_matches(['v', 'V']).to_string();
-    let (mut setup_url, mut portable_url, mut checksums_url) = (None, None, None);
+    let (mut setup_url, mut portable_url, mut checksums_url, mut checksums_sig_url) =
+        (None, None, None, None);
     if let Some(assets) = root.get("assets").and_then(Value::as_array) {
         for a in assets {
             if let (Some(n), Some(u)) = (
@@ -85,6 +92,8 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
                     portable_url = Some(u.into());
                 } else if n.eq_ignore_ascii_case("sim-display-checksums.sha256") {
                     checksums_url = Some(u.into());
+                } else if n.eq_ignore_ascii_case("sim-display-checksums.sha256.minisig") {
+                    checksums_sig_url = Some(u.into());
                 }
             }
         }
@@ -95,6 +104,7 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
         setup_url,
         portable_url,
         checksums_url,
+        checksums_sig_url,
     })
 }
 
@@ -118,59 +128,196 @@ pub fn parse_sha256_for_asset(text: &str, filename: &str) -> Option<String> {
     None
 }
 
+/// Verify a Minisign `.minisig` signature (supporting both prehashed `ED` and legacy `Ed` modes).
+pub fn verify_minisign(message: &[u8], minisig_text: &str, pubkey_b64: &str) -> Result<()> {
+    let pk_raw = BASE64
+        .decode(pubkey_b64.trim())
+        .context("invalid base64 Minisign public key")?;
+    if pk_raw.len() != 42 || &pk_raw[0..2] != b"Ed" {
+        bail!("unsupported Minisign public key format");
+    }
+    let expected_key_id = &pk_raw[2..10];
+    let pk_bytes: [u8; 32] = pk_raw[10..42]
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad Ed25519 public key length"))?;
+    let verifying_key =
+        VerifyingKey::from_bytes(&pk_bytes).context("invalid Ed25519 public key")?;
+
+    let lines: Vec<&str> = minisig_text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if lines.len() < 4 {
+        bail!("Minisign signature file has fewer than 4 lines");
+    }
+    if !lines[0].starts_with("untrusted comment:") {
+        bail!("Minisign signature missing untrusted comment header");
+    }
+    let sig_raw = BASE64
+        .decode(lines[1].trim())
+        .context("invalid base64 Minisign signature line")?;
+    if sig_raw.len() != 74 {
+        bail!("unexpected Minisign signature packet length");
+    }
+    let sig_alg = &sig_raw[0..2];
+    let prehashed = match sig_alg {
+        b"ED" => true,
+        b"Ed" => false,
+        _ => bail!("unsupported Minisign signature algorithm"),
+    };
+    if &sig_raw[2..10] != expected_key_id {
+        bail!("Minisign key ID does not match trusted release key");
+    }
+    let sig_bytes: [u8; 64] = sig_raw[10..74]
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad Ed25519 signature length"))?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    let trusted_comment = lines[2]
+        .strip_prefix("trusted comment: ")
+        .context("Minisign signature missing trusted comment")?;
+    let global_raw = BASE64
+        .decode(lines[3].trim())
+        .context("invalid base64 Minisign global signature")?;
+    let global_bytes: [u8; 64] = global_raw
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad Minisign global signature length"))?;
+    let global_sig = Signature::from_bytes(&global_bytes);
+
+    if prehashed {
+        let digest = Blake2b512::digest(message);
+        verifying_key
+            .verify(digest.as_slice(), &signature)
+            .context("Minisign checksum signature verification failed")?;
+    } else {
+        verifying_key
+            .verify(message, &signature)
+            .context("Minisign checksum signature verification failed")?;
+    }
+
+    let mut global_payload = Vec::with_capacity(64 + trusted_comment.len());
+    global_payload.extend_from_slice(&sig_bytes);
+    global_payload.extend_from_slice(trusted_comment.as_bytes());
+    verifying_key
+        .verify(&global_payload, &global_sig)
+        .context("Minisign global signature verification failed")?;
+
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::win_acl::SecurityDescriptor;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::time::Duration;
+    use windows::core::PCWSTR;
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
 
     const NO_WIN: u32 = 0x0800_0000;
 
-    fn esc(s: &str) -> String {
-        s.replace('\'', "''")
+    fn ensure_https(url: &str) -> Result<()> {
+        if !url.starts_with("https://") {
+            bail!("refusing non-HTTPS update URL");
+        }
+        Ok(())
     }
 
-    fn ps(script: &str) -> Result<String> {
-        let o = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .creation_flags(NO_WIN)
-            .output()
-            .context("PowerShell failed")?;
-        if !o.status.success() {
-            bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
         }
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn random_hex_suffix() -> Result<String> {
+        let mut bytes = [0u8; 8];
+        unsafe {
+            BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+                .ok()
+                .context("BCryptGenRandom failed")?;
+        }
+        let mut out = String::with_capacity(16);
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        Ok(out)
+    }
+
+    fn is_reparse_point(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .map(|m| {
+                m.file_type().is_symlink()
+                    || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            })
+            .unwrap_or(false)
     }
 
     pub fn fetch(url: &str) -> Result<String> {
-        ps(&format!(
-            "$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='sim-display/{CURRENT_VERSION}';'Accept'='application/vnd.github+json'}} -Uri '{}';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$s=if($r.Content -is [byte[]]){{[System.Text.Encoding]::UTF8.GetString($r.Content)}}else{{$r.Content}};Write-Output $s",
-            esc(url)
-        ))
+        ensure_https(url)?;
+        let resp = ureq::get(url)
+            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .set("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(30))
+            .call()
+            .with_context(|| format!("HTTPS GET failed for {url}"))?;
+        resp.into_string().context("invalid UTF-8 in HTTP response")
     }
 
-    pub fn dl(url: &str, dest: &Path, sha: Option<&str>) -> Result<()> {
-        let chk = sha
-            .map(|h| {
-                format!(
-                    "$a=(Get-FileHash -Algorithm SHA256 -Path '{}').Hash.ToLowerInvariant();if($a -ne '{}'){{throw 'SHA-256 mismatch'}};",
-                    esc(&dest.to_string_lossy()),
-                    esc(h)
-                )
-            })
-            .unwrap_or_default();
-        ps(&format!(
-            "$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}';{chk}",
-            esc(url),
-            esc(&dest.to_string_lossy())
-        ))?;
+    pub fn dl(url: &str, dest: &Path, expected_sha: &str) -> Result<()> {
+        ensure_https(url)?;
+        let resp = ureq::get(url)
+            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .timeout(Duration::from_secs(120))
+            .call()
+            .with_context(|| format!("HTTPS download failed for {url}"))?;
+        let mut reader = resp.into_reader();
+        let mut file: File = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .with_context(|| format!("create staging file {}", dest.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buf).context("read update stream")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).context("write update file")?;
+            hasher.update(&buf[..n]);
+        }
+        file.flush().context("flush update file")?;
+        drop(file);
+
+        let digest = hasher.finalize();
+        let mut actual_hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(actual_hex, "{b:02x}");
+        }
+        if !constant_time_eq(
+            actual_hex.as_bytes(),
+            expected_sha.to_ascii_lowercase().as_bytes(),
+        ) {
+            let _ = std::fs::remove_file(dest);
+            bail!("SHA-256 mismatch for {}", dest.display());
+        }
         Ok(())
     }
 
@@ -192,27 +339,43 @@ mod win {
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
         };
-        let stage = base
-            .join("sim-display")
-            .join(format!("update-{clean_ver}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&stage);
-        std::fs::create_dir_all(&stage)?;
-        if elevated {
-            let status = Command::new("icacls.exe")
-                .args([
-                    stage.to_string_lossy().as_ref(),
-                    "/inheritance:r",
-                    "/grant:r",
-                    "*S-1-5-32-544:(OI)(CI)F",
-                    "*S-1-5-18:(OI)(CI)F",
-                ])
-                .creation_flags(NO_WIN)
-                .status()
-                .context("lock down elevated update staging directory")?;
-            if !status.success() {
-                let _ = std::fs::remove_dir_all(&stage);
-                bail!("failed to restrict ACLs on elevated staging directory");
-            }
+        if is_reparse_point(&base) {
+            bail!(
+                "refusing to stage update under reparse point {}",
+                base.display()
+            );
+        }
+        let parent = base.join("sim-display");
+        if is_reparse_point(&parent) {
+            bail!(
+                "refusing to stage update under reparse point {}",
+                parent.display()
+            );
+        }
+        std::fs::create_dir_all(&parent)?;
+        if is_reparse_point(&parent) {
+            bail!("staging parent became a reparse point {}", parent.display());
+        }
+
+        let sd = if elevated {
+            SecurityDescriptor::admins_and_system_only(FILE_ALL_ACCESS.0)?
+        } else {
+            SecurityDescriptor::current_user_only(FILE_ALL_ACCESS.0)?
+        };
+        let suffix = random_hex_suffix()?;
+        let stage = parent.join(format!(
+            "update-{clean_ver}-{}-{suffix}",
+            std::process::id()
+        ));
+        let wide_stage: Vec<u16> = stage
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateDirectoryW(PCWSTR(wide_stage.as_ptr()), Some(&sd.attrs))
+                .with_context(|| format!("CreateDirectoryW failed for {}", stage.display()))?;
         }
         Ok(stage)
     }
@@ -226,10 +389,7 @@ mod win {
         let exe = std::env::current_exe()?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let cmd = stage.join("upd-setup.cmd");
-        let setup_ps = esc(&setup.to_string_lossy());
-        let sha_ps = esc(expected_sha);
-        let script = format!(
-            "@echo off\r\n\
+        let script = "@echo off\r\n\
              set /a tries=0\r\n\
              :waitloop\r\n\
              tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
@@ -239,22 +399,20 @@ mod win {
              ping -n 2 127.0.0.1 >NUL\r\n\
              goto waitloop\r\n\
              :verify\r\n\
-             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$h=(Get-FileHash -Algorithm SHA256 -LiteralPath '{setup_ps}').Hash.ToLowerInvariant(); if($h -ne '{sha_ps}'){{ exit 1 }}\"\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }\"\r\n\
              if errorlevel 1 goto cleanup\r\n\
-             \"{setup}\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
+             \"%UPD_FILE%\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
              :cleanup\r\n\
-             if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
-             rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
-            setup_ps = setup_ps,
-            sha_ps = sha_ps,
-            setup = setup.display(),
-            exe = exe.display(),
-            flag = flag,
-            stage = stage.display(),
-        );
+             if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
+             rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
+            .env("UPD_FILE", setup)
+            .env("UPD_SHA", expected_sha)
+            .env("UPD_EXE", &exe)
+            .env("UPD_FLAG", flag)
+            .env("UPD_STAGE", stage)
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch update helper")?;
@@ -267,11 +425,7 @@ mod win {
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let cmd = stage.join("upd.cmd");
-        let zip_ps = esc(&zip.to_string_lossy());
-        let ext_ps = esc(&ext.to_string_lossy());
-        let sha_ps = esc(expected_sha);
-        let script = format!(
-            "@echo off\r\n\
+        let script = "@echo off\r\n\
              set /a tries=0\r\n\
              :waitloop\r\n\
              tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
@@ -281,24 +435,22 @@ mod win {
              ping -n 2 127.0.0.1 >NUL\r\n\
              goto waitloop\r\n\
              :verify\r\n\
-             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath '{zip_ps}').Hash.ToLowerInvariant(); if($h -ne '{sha_ps}'){{ exit 1 }}; Expand-Archive -Force -LiteralPath '{zip_ps}' -DestinationPath '{ext_ps}'\"\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }; Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT\"\r\n\
              if errorlevel 1 goto cleanup\r\n\
-             xcopy /E /Y /I \"{src}\\*\" \"{dst}\" >NUL\r\n\
+             xcopy /E /Y /I \"%UPD_EXT%\\*\" \"%UPD_DEST%\" >NUL\r\n\
              :cleanup\r\n\
-             if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
-             rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
-            zip_ps = zip_ps,
-            ext_ps = ext_ps,
-            sha_ps = sha_ps,
-            src = ext.display(),
-            dst = dir.display(),
-            exe = exe.display(),
-            flag = flag,
-            stage = stage.display(),
-        );
+             if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
+             rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
+            .env("UPD_FILE", zip)
+            .env("UPD_SHA", expected_sha)
+            .env("UPD_EXT", &ext)
+            .env("UPD_DEST", dir)
+            .env("UPD_EXE", &exe)
+            .env("UPD_FLAG", flag)
+            .env("UPD_STAGE", stage)
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch portable update helper")?;
@@ -321,41 +473,54 @@ pub fn check_latest() -> Result<Option<ReleaseInfo>> {
 pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let stage = win::secure_stage_dir(&rel.version)?;
         let sums_url = rel
             .checksums_url
             .as_deref()
             .ok_or_else(|| anyhow!("release {} missing checksums", rel.tag))?;
+        let sig_url = rel
+            .checksums_sig_url
+            .as_deref()
+            .ok_or_else(|| anyhow!("release {} missing Minisign signature", rel.tag))?;
         let sums = win::fetch(sums_url)?;
-        let is_inst = std::env::current_exe()
-            .ok()
-            .and_then(|p| {
-                p.parent().map(|d| {
-                    d.join("unins000.exe").exists()
-                        || d.to_string_lossy()
-                            .to_ascii_lowercase()
-                            .contains(r"programs\sim display")
+        let sig = win::fetch(sig_url)?;
+        verify_minisign(sums.as_bytes(), &sig, MINISIGN_PUBKEY_B64)?;
+
+        let stage = win::secure_stage_dir(&rel.version)?;
+        let res = (|| -> Result<()> {
+            let is_inst = std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.parent().map(|d| {
+                        d.join("unins000.exe").exists()
+                            || d.to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains(r"programs\sim display")
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if (is_inst || rel.portable_url.is_none()) && rel.setup_url.is_some() {
-            let u = rel.setup_url.as_deref().unwrap();
-            let d = stage.join("sim-display-setup.exe");
-            let sha = parse_sha256_for_asset(&sums, "sim-display-setup.exe")
-                .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?;
-            win::dl(u, &d, Some(&sha))?;
-            let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-            return win::run_setup(&d, &sha, &stage, reopen_gui);
+                .unwrap_or(false);
+            if (is_inst || rel.portable_url.is_none()) && rel.setup_url.is_some() {
+                let u = rel.setup_url.as_deref().unwrap();
+                let d = stage.join("sim-display-setup.exe");
+                let sha = parse_sha256_for_asset(&sums, "sim-display-setup.exe")
+                    .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?;
+                win::dl(u, &d, &sha)?;
+                let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
+                return win::run_setup(&d, &sha, &stage, reopen_gui);
+            }
+            if let Some(u) = rel.portable_url.as_deref() {
+                let d = stage.join("sim-display-portable-windows-x64.zip");
+                let sha = parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
+                    .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
+                win::dl(u, &d, &sha)?;
+                let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
+                return win::run_zip(&d, &sha, &stage, reopen_gui);
+            }
+            bail!("release {} has no Windows assets", rel.tag)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_dir_all(&stage);
         }
-        if let Some(u) = rel.portable_url.as_deref() {
-            let d = stage.join("sim-display-portable-windows-x64.zip");
-            let sha = parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
-                .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
-            win::dl(u, &d, Some(&sha))?;
-            let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-            return win::run_zip(&d, &sha, &stage, reopen_gui);
-        }
-        bail!("release {} has no Windows assets", rel.tag)
+        res
     }
     #[cfg(not(windows))]
     {
@@ -367,6 +532,34 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn sign_test_minisig(sk: &SigningKey, key_id: [u8; 8], msg: &[u8], prehashed: bool) -> String {
+        let alg = if prehashed { b"ED" } else { b"Ed" };
+        let sig = if prehashed {
+            let digest = Blake2b512::digest(msg);
+            sk.sign(digest.as_slice())
+        } else {
+            sk.sign(msg)
+        };
+        let mut packet = Vec::with_capacity(74);
+        packet.extend_from_slice(alg);
+        packet.extend_from_slice(&key_id);
+        packet.extend_from_slice(&sig.to_bytes());
+
+        let trusted = "timestamp:1700000000\tfile:sim-display-checksums.sha256";
+        let mut global_payload = Vec::with_capacity(64 + trusted.len());
+        global_payload.extend_from_slice(&sig.to_bytes());
+        global_payload.extend_from_slice(trusted.as_bytes());
+        let global_sig = sk.sign(&global_payload);
+
+        format!(
+            "untrusted comment: signature from minisign secret key\n{}\ntrusted comment: {}\n{}\n",
+            BASE64.encode(packet),
+            trusted,
+            BASE64.encode(global_sig.to_bytes())
+        )
+    }
 
     #[test]
     fn updater_parses_semver_and_sha() {
@@ -376,6 +569,26 @@ mod tests {
             parse_sha256_for_asset(sum, "sim-display-setup.exe").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn minisign_verifies_valid_and_rejects_tampered_checksums() {
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let key_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut pk_packet = Vec::with_capacity(42);
+        pk_packet.extend_from_slice(b"Ed");
+        pk_packet.extend_from_slice(&key_id);
+        pk_packet.extend_from_slice(sk.verifying_key().as_bytes());
+        let pub_b64 = BASE64.encode(pk_packet);
+
+        let checksums = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  sim-display-setup.exe\n";
+        for prehashed in [true, false] {
+            let minisig = sign_test_minisig(&sk, key_id, checksums, prehashed);
+            verify_minisign(checksums, &minisig, &pub_b64).unwrap();
+            assert!(verify_minisign(b"tampered", &minisig, &pub_b64).is_err());
+            let tampered_comment = minisig.replace("timestamp:1700000000", "timestamp:1700000001");
+            assert!(verify_minisign(checksums, &tampered_comment, &pub_b64).is_err());
+        }
     }
 
     #[test]

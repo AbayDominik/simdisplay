@@ -6,13 +6,30 @@ use sim_display::display::{self, MonitorState, Profile};
 use sim_display::engine::{self, Cmd, SharedRef};
 use sim_display::layout;
 use sim_display::updater::{self, ReleaseInfo};
+use sim_display::win_acl::SecurityDescriptor;
 use sim_display::{i18n, sys, tray};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read as _, Write};
+use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -62,14 +79,15 @@ struct OutgoingIpcRequest<'a> {
 }
 
 fn generate_ipc_token() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::fmt::Write as _;
-    use std::hash::{BuildHasher, Hasher};
-    let mut token = String::with_capacity(32);
-    for i in 0..2u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        let _ = write!(token, "{:016x}", h.finish());
+    let mut raw = [0u8; 32];
+    unsafe {
+        BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .expect("BCryptGenRandom failed");
+    }
+    let mut token = String::with_capacity(64);
+    for b in raw {
+        let _ = write!(token, "{b:02x}");
     }
     token
 }
@@ -93,6 +111,9 @@ fn looks_like_http_request(line: &str) -> bool {
         || trimmed.starts_with("PUT ")
         || trimmed.starts_with("DELETE ")
         || trimmed.starts_with("OPTIONS ")
+        || trimmed.starts_with("PATCH ")
+        || trimmed.starts_with("CONNECT ")
+        || trimmed.starts_with("TRACE ")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -290,32 +311,87 @@ fn handle_ipc_request(
     }
 }
 
+fn create_pipe_instance(
+    wide_name: &[u16],
+    sd: &SecurityDescriptor,
+    first: bool,
+) -> Result<HANDLE, u32> {
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide_name.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65536,
+            65536,
+            0,
+            Some(&sd.attrs),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        Err(unsafe { GetLastError().0 })
+    } else {
+        Ok(handle)
+    }
+}
+
 fn start_ipc_server(
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
     updates: UpdateHandle,
-) -> std::io::Result<(u16, String)> {
-    use std::io::Read as _;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
+) -> anyhow::Result<(String, String)> {
     let token = generate_ipc_token();
+    let pipe_name = format!(
+        r"\\.\pipe\sim-display-{}-{}",
+        std::process::id(),
+        &token[..16]
+    );
+    let wide_name: Arc<Vec<u16>> =
+        Arc::new(pipe_name.encode_utf16().chain(std::iter::once(0)).collect());
+    let sd = Arc::new(SecurityDescriptor::current_user_only(
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+    )?);
+    let first_pipe = create_pipe_instance(&wide_name, &sd, true)
+        .map_err(|code| anyhow::anyhow!("CreateNamedPipeW failed ({code})"))?;
     let server_token = Arc::new(token.clone());
+
     std::thread::spawn(move || {
         sim_display::cpu_diag::register_current_thread("ipc-accept");
-        for stream in listener.incoming().flatten() {
+        let mut next_pipe = Some(first_pipe);
+        loop {
+            let pipe = match next_pipe.take() {
+                Some(h) => h,
+                None => match create_pipe_instance(&wide_name, &sd, false) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                },
+            };
+
+            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                Ok(()) => true,
+                Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
+            };
+            if !connected {
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                continue;
+            }
+
             let shared = shared.clone();
             let tray_ok = tray_ok.clone();
             let updates = updates.clone();
             let expected_token = server_token.clone();
             std::thread::spawn(move || {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                let Ok(reader_stream) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(reader_stream);
-                let mut writer = stream;
+                let file = unsafe { File::from_raw_handle(pipe.0 as RawHandle) };
+                let mut reader = BufReader::new(file);
                 let mut line = String::new();
                 loop {
                     line.clear();
@@ -324,7 +400,7 @@ fn start_ipc_server(
                         .read_line(&mut line);
                     match read_res {
                         Ok(0) | Err(_) => break,
-                        Ok(n) if n > MAX_IPC_LINE_BYTES => break,
+                        Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => break,
                         Ok(_) => {}
                     }
                     let trimmed = line.trim();
@@ -343,6 +419,7 @@ fn start_ipc_server(
                         break;
                     };
                     encoded.push('\n');
+                    let writer = reader.get_mut();
                     if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
                         break;
                     }
@@ -350,25 +427,47 @@ fn start_ipc_server(
             });
         }
     });
-    Ok((port, token))
+
+    Ok((pipe_name, token))
 }
 
 struct IpcClientInner {
-    port: u16,
+    wide_pipe: Vec<u16>,
     token: String,
-    conn: Mutex<Option<TcpStream>>,
+    conn: Mutex<Option<BufReader<File>>>,
     latest_cfg: Mutex<Config>,
 }
 
 type IpcClient = Arc<IpcClientInner>;
 
-fn new_ipc_client(port: u16, token: String) -> IpcClient {
+fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
+    let wide_pipe = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     Arc::new(IpcClientInner {
-        port,
+        wide_pipe,
         token,
         conn: Mutex::new(None),
         latest_cfg: Mutex::new(Config::default()),
     })
+}
+
+fn connect_pipe_client(wide_pipe: &[u16]) -> Option<BufReader<File>> {
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_pipe.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()?;
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        return None;
+    }
+    let file = unsafe { File::from_raw_handle(handle.0 as RawHandle) };
+    Some(BufReader::new(file))
 }
 
 fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
@@ -381,23 +480,30 @@ fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
     let mut guard = client.conn.lock().unwrap_or_else(|e| e.into_inner());
     for _attempt in 0..2 {
         if guard.is_none() {
-            if let Ok(stream) = TcpStream::connect(("127.0.0.1", client.port)) {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                *guard = Some(stream);
+            *guard = connect_pipe_client(&client.wide_pipe);
+        }
+        let reader = guard.as_mut()?;
+        {
+            let writer = reader.get_mut();
+            if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
+                *guard = None;
+                continue;
             }
         }
-        let stream = guard.as_mut()?;
-        if stream.write_all(encoded.as_bytes()).is_err() || stream.flush().is_err() {
-            *guard = None;
-            continue;
-        }
         let mut line = String::new();
-        let mut reader = BufReader::new(&*stream);
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            *guard = None;
-            continue;
+        let read_res = reader
+            .take((MAX_IPC_LINE_BYTES + 1) as u64)
+            .read_line(&mut line);
+        match read_res {
+            Ok(0) | Err(_) => {
+                *guard = None;
+                continue;
+            }
+            Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => {
+                *guard = None;
+                continue;
+            }
+            Ok(_) => {}
         }
         if let Ok(resp) = serde_json::from_str::<IpcResponse>(line.trim()) {
             return Some(resp);
@@ -2851,14 +2957,18 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
         sys::focus_existing_ui_window();
         return Ok(());
     }
-    let Some(port) = arg_value(args, "--port").and_then(|s| s.parse::<u16>().ok()) else {
+    let Some(pipe_name) = arg_value(args, "--pipe").filter(|p| p.starts_with(r"\\.\pipe\")) else {
         return Ok(());
     };
-    let Some(token) = arg_value(args, "--token").filter(|t| !t.is_empty()) else {
+    let Ok(token) = std::env::var(sys::IPC_TOKEN_ENV) else {
         return Ok(());
     };
+    std::env::remove_var(sys::IPC_TOKEN_ENV);
+    if token.is_empty() {
+        return Ok(());
+    }
     let just_updated_version = arg_value(args, "--updated-version");
-    let ipc = new_ipc_client(port, token);
+    let ipc = new_ipc_client(pipe_name, token);
     let Some(IpcResponse::State(initial)) = ipc_call(
         &ipc,
         &IpcRequest::GetState {
@@ -2913,7 +3023,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     let tray_ok = Arc::new(AtomicBool::new(false));
     let updates = new_update_handle();
-    let Ok((ui_port, ipc_token)) =
+    let Ok((ui_pipe, ipc_token)) =
         start_ipc_server(shared.clone(), tray_ok.clone(), updates.clone())
     else {
         return Ok(());
@@ -2925,12 +3035,12 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
         updates_for_idle.1.notify_all();
     });
     engine::spawn(shared.clone());
-    tray::spawn(shared.clone(), tray_ok.clone(), ui_port);
+    tray::spawn(shared.clone(), tray_ok.clone(), ui_pipe.clone());
     spawn_update_worker(shared.clone(), tray_ok.clone(), updates.clone());
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
     if !start_hidden {
-        sys::open_ui_window(ui_port, just_updated_version.as_deref());
+        sys::open_ui_window(&ui_pipe, just_updated_version.as_deref());
     }
 
     sys::idle_message_loop();

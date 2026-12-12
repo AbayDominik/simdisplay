@@ -476,7 +476,7 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
+pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
     let _ = ENGINE_SHARED.set(sh.clone());
     thread::spawn(move || {
         crate::cpu_diag::register_current_thread("tray");
@@ -571,9 +571,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
                             &mut tooltip_update_failed,
                         );
                     }
-                    WM_LBUTTONDBLCLK => sys::open_ui_window(ui_port, None),
+                    WM_LBUTTONDBLCLK => sys::open_ui_window(&ui_pipe, None),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                        Ok(Some(OPEN_ITEM)) => sys::open_ui_window(ui_port, None),
+                        Ok(Some(OPEN_ITEM)) => sys::open_ui_window(&ui_pipe, None),
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
@@ -581,7 +581,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
                     _ => {}
                 }
             } else if msg.message == TRAY_OPEN_GUI_MESSAGE {
-                sys::open_ui_window(ui_port, None);
+                sys::open_ui_window(&ui_pipe, None);
             } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
                 engine::notify_changed(&sh);
                 refresh_tooltip(

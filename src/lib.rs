@@ -9,6 +9,8 @@ pub mod layout;
 pub mod sys;
 pub mod tray;
 pub mod updater;
+#[cfg(windows)]
+pub mod win_acl;
 pub mod window;
 
 /// Call once at startup so all coordinates are physical pixels.
