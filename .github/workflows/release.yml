@@ -39,3 +39,6 @@ jobs:
             dist/sim-display-setup.exe
             dist/sim-display-portable-windows-x64.zip
             dist/sim-display-checksums.sha256
+      with:
+        name: Sim Display ${{ github.ref_name }}
+        body_path: .github/RELEASE_NOTES.md
