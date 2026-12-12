@@ -34,6 +34,8 @@ enum IpcCmd {
     Launch(String),
 }
 
+const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+
 #[derive(Serialize, Deserialize)]
 enum IpcRequest {
     GetState { include_logs: bool },
@@ -45,6 +47,52 @@ enum IpcRequest {
     InstallUpdate,
     DismissUpdate,
     Quit,
+}
+
+#[derive(Deserialize)]
+struct AuthenticatedIpcRequest {
+    token: String,
+    req: IpcRequest,
+}
+
+#[derive(Serialize)]
+struct OutgoingIpcRequest<'a> {
+    token: &'a str,
+    req: &'a IpcRequest,
+}
+
+fn generate_ipc_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::fmt::Write as _;
+    use std::hash::{BuildHasher, Hasher};
+    let mut token = String::with_capacity(32);
+    for i in 0..2u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        let _ = write!(token, "{:016x}", h.finish());
+    }
+    token
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn looks_like_http_request(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("GET ")
+        || trimmed.starts_with("POST ")
+        || trimmed.starts_with("HEAD ")
+        || trimmed.starts_with("PUT ")
+        || trimmed.starts_with("DELETE ")
+        || trimmed.starts_with("OPTIONS ")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -250,17 +298,23 @@ fn start_ipc_server(
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
     updates: UpdateHandle,
-) -> std::io::Result<u16> {
+) -> std::io::Result<(u16, String)> {
+    use std::io::Read as _;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
+    let token = generate_ipc_token();
+    let server_token = Arc::new(token.clone());
     std::thread::spawn(move || {
         sim_display::cpu_diag::register_current_thread("ipc-accept");
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
             let tray_ok = tray_ok.clone();
             let updates = updates.clone();
+            let expected_token = server_token.clone();
             std::thread::spawn(move || {
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let Ok(reader_stream) = stream.try_clone() else {
                     return;
                 };
@@ -269,14 +323,26 @@ fn start_ipc_server(
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line) {
+                    let read_res = (&mut reader)
+                        .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                        .read_line(&mut line);
+                    match read_res {
                         Ok(0) | Err(_) => break,
+                        Ok(n) if n > MAX_IPC_LINE_BYTES => break,
                         Ok(_) => {}
                     }
-                    let Ok(req) = serde_json::from_str::<IpcRequest>(line.trim()) else {
-                        continue;
+                    let trimmed = line.trim();
+                    if looks_like_http_request(trimmed) {
+                        break;
+                    }
+                    let Ok(envelope) = serde_json::from_str::<AuthenticatedIpcRequest>(trimmed)
+                    else {
+                        break;
                     };
-                    let resp = handle_ipc_request(req, &shared, &tray_ok, &updates);
+                    if !constant_time_eq(envelope.token.as_bytes(), expected_token.as_bytes()) {
+                        break;
+                    }
+                    let resp = handle_ipc_request(envelope.req, &shared, &tray_ok, &updates);
                     let Ok(mut encoded) = serde_json::to_string(&resp) else {
                         break;
                     };
@@ -288,27 +354,33 @@ fn start_ipc_server(
             });
         }
     });
-    Ok(port)
+    Ok((port, token))
 }
 
 struct IpcClientInner {
     port: u16,
+    token: String,
     conn: Mutex<Option<TcpStream>>,
     latest_cfg: Mutex<Config>,
 }
 
 type IpcClient = Arc<IpcClientInner>;
 
-fn new_ipc_client(port: u16) -> IpcClient {
+fn new_ipc_client(port: u16, token: String) -> IpcClient {
     Arc::new(IpcClientInner {
         port,
+        token,
         conn: Mutex::new(None),
         latest_cfg: Mutex::new(Config::default()),
     })
 }
 
 fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
-    let mut encoded = serde_json::to_string(req).ok()?;
+    let envelope = OutgoingIpcRequest {
+        token: &client.token,
+        req,
+    };
+    let mut encoded = serde_json::to_string(&envelope).ok()?;
     encoded.push('\n');
     let mut guard = client.conn.lock().unwrap_or_else(|e| e.into_inner());
     for _attempt in 0..2 {
@@ -2776,8 +2848,11 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
     let Some(port) = arg_value(args, "--port").and_then(|s| s.parse::<u16>().ok()) else {
         return Ok(());
     };
+    let Some(token) = arg_value(args, "--token").filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
     let just_updated_version = arg_value(args, "--updated-version");
-    let ipc = new_ipc_client(port);
+    let ipc = new_ipc_client(port, token);
     let Some(IpcResponse::State(initial)) = ipc_call(
         &ipc,
         &IpcRequest::GetState {
@@ -2832,9 +2907,12 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     let tray_ok = Arc::new(AtomicBool::new(false));
     let updates = new_update_handle();
-    let Ok(ui_port) = start_ipc_server(shared.clone(), tray_ok.clone(), updates.clone()) else {
+    let Ok((ui_port, ipc_token)) =
+        start_ipc_server(shared.clone(), tray_ok.clone(), updates.clone())
+    else {
         return Ok(());
     };
+    sys::set_ipc_token(ipc_token);
 
     engine::spawn(shared.clone());
     tray::spawn(shared.clone(), tray_ok.clone(), ui_port);

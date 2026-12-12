@@ -71,3 +71,8 @@ pub fn set_scale(adapter: LUID, source_id: u32, percent: u32) -> Result<()> {
     }
     Ok(())
 }
+
+/// Current scale in percent, falling back to 100% if the DisplayConfig DPI query fails.
+pub fn get_scale_or_default(adapter: LUID, source_id: u32) -> u32 {
+    get_scale(adapter, source_id).unwrap_or(100)
+}

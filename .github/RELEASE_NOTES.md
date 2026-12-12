@@ -1,6 +1,8 @@
-Adds true 0 MB GPU/VRAM background tray mode and eliminates per-frame GUI and tray allocations.
+## What's Changed
 
-### What's Improved
-- **0 MB GPU / VRAM in Tray Mode:** Defers `eframe` and OpenGL context initialization when started with `--tray` or **Start hidden in the tray** until you open the window, keeping background GPU memory at 0 MB while you race.
-- **Lower Idle & Active RAM Footprint:** Releases cached logs and monitor snapshots, shrinks buffers, and trims the Windows working set when hiding the window to the tray or initializing the tray icon.
-- **Zero-Allocation GUI & Tray Hot Paths:** Caches `Config` and status strings across UI frames instead of deep-cloning on every repaint, avoids heap allocations on tray icon hover checks and right-click menu items, and uses stack UTF-16 buffers for Win32 window lookups.
+### Security
+* **Authenticated Local IPC**: Added a per-session random authentication token between the background service and UI process, capped incoming IPC line lengths, and rejected HTTP `GET`/`POST` probes.
+
+### Bug Fixes
+* **Best-Effort DPI & Safe Layout Restore**: Prevented DisplayConfig DPI read/write failures from aborting layout switches or triggering unnecessary resolution rollbacks, and ensured failed restores fall back to Windows Extend instead of re-isolating monitors.
+* **Triple-Screen Span & Identical Monitor Matching**: Ignored borderless windows spanning across multiple monitors during fullscreen auto-detection and added left-to-right position fallback when multiple identical monitors share the same model name.
