@@ -23,14 +23,29 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --release --locked
-      - name: Install Inno Setup
+      - name: Install Inno Setup & Minisign
         shell: pwsh
-        run: choco install innosetup --yes --no-progress
+        run: choco install innosetup minisign --yes --no-progress
       - name: Package release downloads
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           .\scripts\package-windows.ps1 -Version $version
+      - name: Sign release checksums with Minisign
+        shell: pwsh
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if (-not $env:MINISIGN_SECRET_KEY) { throw "MINISIGN_SECRET_KEY secret is not configured" }
+          $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
+          try {
+            [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
+            $env:MINISIGN_PASSWORD | minisign -S -s $keyPath -m "dist/sim-display-checksums.sha256" -x "dist/sim-display-checksums.sha256.minisig"
+            if ($LASTEXITCODE -ne 0) { throw "minisign signing failed" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
+          }
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -54,6 +69,7 @@ jobs:
           $argsList += @(
             "dist/sim-display-setup.exe",
             "dist/sim-display-portable-windows-x64.zip",
-            "dist/sim-display-checksums.sha256"
+            "dist/sim-display-checksums.sha256",
+            "dist/sim-display-checksums.sha256.minisig"
           )
           & gh @argsList

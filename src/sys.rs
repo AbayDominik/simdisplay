@@ -23,6 +23,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WINDOW_TITLE: &str = "Sim Display";
+pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
@@ -247,7 +248,7 @@ pub fn focus_existing_ui_window() {
     }
 }
 
-pub fn open_ui_window(ui_port: u16, updated_version: Option<&str>) {
+pub fn open_ui_window(pipe_name: &str, updated_version: Option<&str>) {
     if find_ui_window().is_some() {
         focus_existing_ui_window();
         return;
@@ -256,9 +257,9 @@ pub fn open_ui_window(ui_port: u16, updated_version: Option<&str>) {
         return;
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["--ui", "--port", &ui_port.to_string()]);
+    cmd.args(["--ui", "--pipe", pipe_name]);
     if let Some(token) = IPC_TOKEN.get() {
-        cmd.args(["--token", token]);
+        cmd.env(IPC_TOKEN_ENV, token);
     }
     if let Some(version) = updated_version {
         cmd.args(["--updated-version", version]);

@@ -10,8 +10,13 @@ keywords = ["windows", "monitor", "display", "gaming"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -29,11 +34,15 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
 ]
 
@@ -42,5 +51,6 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
