@@ -1,0 +1,98 @@
+
+name: Feature request
+description: Suggest a new feature or improvement for Sim Display.
+title: "[Feature]: "
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to suggest an improvement to Sim Display.
+
+        Before submitting, please check the existing issues and feature requests to avoid duplicates.
+
+        Use this form for new functionality or improvements. If something that already exists is not working correctly, please use the Bug report form instead.
+
+        Security vulnerabilities should be reported privately according to our [Security Policy](https://github.com/AbayDominik/simdisplay/blob/main/SECURITY.md).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Related component
+      description: Which part of Sim Display would this suggestion affect?
+      multiple: true
+      options:
+        - Display profiles and layouts
+        - Triple-monitor and mixed-resolution support
+        - Monitor isolation
+        - Game rules and process detection
+        - Fullscreen automation
+        - Window sizing
+        - Display restoration and recovery
+        - System tray and user interface
+        - Automatic updater
+        - Command-line interface
+        - Localization
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the limitation or inconvenience you're experiencing. Explain why the current behavior is insufficient.
+      placeholder: |
+        I'm trying to...
+        Currently, Sim Display...
+        This is difficult because...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like the feature to work. A detailed technical design is not necessary.
+      placeholder: |
+        Ideally, Sim Display would...
+        It would be useful to have...
+    validations:
+      required: false
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: When or how would you use this feature? Include relevant games, monitor configurations or workflows where applicable.
+      placeholder: |
+        For example, when switching between...
+        This would be particularly useful for...
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: Have you tried another approach? Describe any existing workaround and its limitations.
+      placeholder: Describe any alternatives you have considered.
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Include screenshots, mockups, examples or relevant references that help explain your suggestion.
+      placeholder: Add any other information that might be useful.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Before submitting
+      options:
+        - label: I have checked existing issues and feature requests for duplicates.
+          required: true
