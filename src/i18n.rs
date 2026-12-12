@@ -35,6 +35,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Up to date" => "Naprakész",
         "Update available" => "Frissítés érhető el",
         "Update now" => "Frissítés most",
+        "Updated to v{}" => "Frissítve erre a verzióra: v{}",
         "Invalid hotkey format. Use modifiers like Ctrl+Alt+Shift+R." => {
             "Érvénytelen gyorsbillentyű-formátum. Használj módosítókat, például: Ctrl+Alt+Shift+R."
         }
