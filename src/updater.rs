@@ -64,7 +64,7 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
     })
 }
 pub fn parse_sha256_for_asset(text: &str, filename: &str) -> Option<String> {
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let mut p = line.split_whitespace();
         let (Some(h), Some(n)) = (p.next(), p.next()) else {
             continue;
@@ -110,7 +110,7 @@ mod win {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     }
     pub fn fetch(url: &str) -> Result<String> {
-        ps(&format!("$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='sim-display/{CURRENT_VERSION}';'Accept'='application/vnd.github+json'}} -Uri '{}';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;Write-Output $r.Content", esc(url)))
+        ps(&format!("$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='sim-display/{CURRENT_VERSION}';'Accept'='application/vnd.github+json'}} -Uri '{}';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$s=if($r.Content -is [byte[]]){{[System.Text.Encoding]::UTF8.GetString($r.Content)}}else{{$r.Content}};Write-Output $s", esc(url)))
     }
     pub fn dl(url: &str, dest: &Path, sha: Option<&str>) -> Result<()> {
         let chk = sha.map(|h| format!("$a=(Get-FileHash -Algorithm SHA256 -Path '{}').Hash.ToLowerInvariant();if($a -ne '{}'){{throw 'SHA-256 mismatch'}};", esc(&dest.to_string_lossy()), esc(h))).unwrap_or_default();
