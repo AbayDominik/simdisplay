@@ -793,6 +793,7 @@ fn monitor_map(
                     fill
                 },
             ),
+            egui::StrokeKind::Inside,
         );
         if rect.width() >= 72.0 && rect.height() >= 42.0 {
             painter.text(
@@ -1032,16 +1033,8 @@ impl App {
         self.rule_keep = rule.keep_monitor.clone();
         self.win_mode = match &rule.window {
             None => 0,
-            Some(WindowRule {
-                enforce_for_s: 0,
-                rect: None,
-                ..
-            }) => 1,
-            Some(WindowRule {
-                enforce_for_s: 0,
-                rect: Some(_),
-                ..
-            }) => 2,
+            Some(WindowRule { rect: None, .. }) => 1,
+            Some(WindowRule { rect: Some(_), .. }) => 2,
         };
         if let Some(window) = &rule.window {
             self.borderless = window.borderless;
@@ -1081,7 +1074,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.tray_ok {
                 let _ = ipc_call(&self.ipc, &IpcRequest::Quit);
@@ -1089,7 +1082,7 @@ impl eframe::App for App {
             return;
         }
 
-        let sr = ctx.screen_rect();
+        let sr = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
         if (sr.width() > 0.0 && sr.width() < 420.0)
             || (sr.height() > 0.0 && sr.height() < 320.0)
@@ -1114,16 +1107,18 @@ impl eframe::App for App {
             self.last_monitor_refresh = Instant::now();
         }
         self.sync_from_daemon();
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ipc = self.ipc.clone();
         let tray_ok = self.tray_ok;
         let elevated = self.elevated;
         let language = self.cached_cfg.language;
 
-        egui::SidePanel::left("sim-display-navigation")
+        egui::Panel::left("sim-display-navigation")
             .resizable(false)
-            .exact_width(188.0)
-            .show(ctx, |ui| {
+            .exact_size(188.0)
+            .show(ui, |ui| {
                 ui.add_space(12.0);
                 ui.heading("SIM DISPLAY");
                 ui.small(i18n::text(language, "MONITOR CONTROL"));
@@ -1187,7 +1182,7 @@ impl eframe::App for App {
                 }
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let (title, subtitle) = match self.page {
                 Page::Overview => ("Overview", "Your display setup at a glance"),
                 Page::Layouts => (
@@ -1317,7 +1312,11 @@ impl eframe::App for App {
                                                 modify(&ipc, move |c| {
                                                     c.profiles.insert(
                                                         name.clone(),
-                                                        Profile { name, monitors },
+                                                        Profile {
+                                                        name,
+                                                        monitors,
+                                                        confirmed: true,
+                                                    },
                                                     );
                                                 });
                                             }
@@ -2145,6 +2144,7 @@ impl eframe::App for App {
                                             Profile {
                                                 name: n,
                                                 monitors: m,
+                                                confirmed: true,
                                             },
                                         );
                                     }
@@ -3155,7 +3155,10 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh: 60,
+                refresh_exact: None,
                 scale: 100,
+                orientation: 0,
+                hdr: None,
             },
             MonitorState {
                 device_path: "main".into(),
@@ -3165,7 +3168,10 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 refresh: 144,
+                refresh_exact: None,
                 scale: 100,
+                orientation: 0,
+                hdr: None,
             },
         ];
         assert_eq!(default_window_rect(&monitors), [-1920, 0, 4480, 1440]);

@@ -275,6 +275,14 @@ pub fn close_ui_window() {
     }
 }
 
+pub fn spawn_detached(program: &str, args: &[&str]) -> Result<()> {
+    Command::new(program)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .spawn()?;
+    Ok(())
+}
+
 pub fn trim_working_set() -> Result<()> {
     unsafe {
         K32EmptyWorkingSet(GetCurrentProcess()).ok()?;

@@ -27,6 +27,8 @@ fn save_revert_if_missing() -> Result<()> {
     let prev = Profile {
         name: "previous".into(),
         monitors: display::capture()?,
+
+        confirmed: true,
     };
     config::write_atomic(&path, &serde_json::to_vec_pretty(&prev)?)
 }
@@ -51,7 +53,9 @@ fn main() -> Result<()> {
         }
         ["capture", name] => {
             let mut cfg = config::load()?;
-            let p = Profile { name: name.to_string(), monitors: display::capture()? };
+            let p = Profile { name: name.to_string(), monitors: display::capture()?,
+                confirmed: true,
+            };
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
             config::save(&cfg)?;

@@ -16,6 +16,10 @@ use windows::Win32::Graphics::Gdi::*;
 pub struct Active {
     pub adapter: LUID,
     pub source_id: u32,
+    pub target_adapter: LUID,
+    pub target_id: u32,
+    pub refresh_numerator: u32,
+    pub refresh_denominator: u32,
     pub gdi: String,
     pub device_path: String,
     pub friendly: String,
@@ -172,6 +176,10 @@ pub fn enumerate() -> Result<Vec<Active>> {
         out.push(Active {
             adapter: p.sourceInfo.adapterId,
             source_id: p.sourceInfo.id,
+            target_adapter: p.targetInfo.adapterId,
+            target_id: p.targetInfo.id,
+            refresh_numerator: p.targetInfo.refreshRate.Numerator,
+            refresh_denominator: p.targetInfo.refreshRate.Denominator,
             gdi,
             device_path,
             friendly,
@@ -204,12 +212,9 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             height: dm.dmPelsHeight,
             refresh: dm.dmDisplayFrequency,
             scale: dpi::get_scale_or_default(m.adapter, m.source_id),
-            refresh_exact: Some((
-                a.path.targetInfo.refreshRate.Numerator,
-                a.path.targetInfo.refreshRate.Denominator,
-            )),
+            refresh_exact: Some((m.refresh_numerator, m.refresh_denominator)),
             orientation: unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 },
-            hdr: get_hdr_state(a.path.targetInfo.adapterId, a.path.targetInfo.id),
+            hdr: get_hdr_state(m.target_adapter, m.target_id),
         });
     }
     if v.is_empty() {
