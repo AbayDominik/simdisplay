@@ -507,8 +507,6 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
                 &Profile {
                     name: "rollback".into(),
                     monitors: before,
-                    hotkey: None,
-                    audio_device: None,
                     confirmed: true,
                 },
                 true,
@@ -544,8 +542,6 @@ pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
     Ok(Profile {
         name: name.to_string(),
         monitors: layout::sim_triple_layout(&cur, w, h, refresh)?,
-        hotkey: None,
-        audio_device: None,
         confirmed: true,
     })
 }
@@ -561,8 +557,6 @@ pub fn sim_triple_mixed(
     Ok(Profile {
         name: name.to_string(),
         monitors: layout::sim_triple_mixed_layout(&cur, cw, ch, sw, sh, refresh)?,
-        hotkey: None,
-        audio_device: None,
         confirmed: true,
     })
 }

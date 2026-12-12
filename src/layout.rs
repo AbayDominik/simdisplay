@@ -30,10 +30,6 @@ pub struct MonitorState {
 pub struct Profile {
     pub name: String,
     pub monitors: Vec<MonitorState>,
-    #[serde(default)]
-    pub hotkey: Option<String>,
-    #[serde(default)]
-    pub audio_device: Option<String>,
     #[serde(default = "yes_true")]
     pub confirmed: bool,
 }
@@ -43,8 +39,6 @@ impl Default for Profile {
         Self {
             name: String::new(),
             monitors: Vec::new(),
-            hotkey: None,
-            audio_device: None,
             confirmed: true,
         }
     }

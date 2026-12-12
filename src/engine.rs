@@ -372,8 +372,6 @@ fn save_revert(sh: &SharedRef) -> bool {
             let prev = Profile {
                 name: "previous".into(),
                 monitors: m,
-                hotkey: None,
-                audio_device: None,
                 confirmed: true,
             };
             match serde_json::to_vec_pretty(&prev)
