@@ -168,7 +168,27 @@ pub struct Config {
     pub check_updates: bool,
     #[serde(default)]
     pub auto_update: bool,
+    #[serde(default = "default_overlay_exclude")]
+    pub overlay_exclude: Vec<String>,
     pub fullscreen: FullscreenCfg,
+}
+
+fn default_overlay_exclude() -> Vec<String> {
+    [
+        "gamebar.exe",
+        "gamebarftserver.exe",
+        "gameoverlayui.exe",
+        "nvidia overlay.exe",
+        "nvidia share.exe",
+        "rtss.exe",
+        "rtsshooksloader64.exe",
+        "simhubwpf.exe",
+        "msiafterburner.exe",
+        "discord.exe",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 impl Default for Config {
@@ -185,6 +205,7 @@ impl Default for Config {
             restore_hotkey: String::new(),
             check_updates: true,
             auto_update: false,
+            overlay_exclude: default_overlay_exclude(),
             fullscreen: FullscreenCfg::default(),
         }
     }
@@ -491,6 +512,7 @@ mod tests {
         assert!(!config.fullscreen.only_selected);
         assert!(config.fullscreen.include.is_empty());
         assert!(config.fullscreen.rules.is_empty());
+        assert!(config.overlay_exclude.iter().any(|e| e == "gamebar.exe"));
     }
 
     #[test]

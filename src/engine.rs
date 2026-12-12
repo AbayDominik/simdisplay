@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::HRESULT;
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, STILL_ACTIVE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HWND, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -26,6 +26,11 @@ const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ALT_TAB_HOOK_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn set_on_idle_hook(f: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_IDLE_HOOK.set(Box::new(f));
+}
 
 pub fn set_fg_hook_active(active: bool) {
     FG_HOOK_ACTIVE.store(active, Ordering::Relaxed);
@@ -178,7 +183,14 @@ pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
 }
 
 fn set_status(s: &SharedRef, st: impl Into<String>) {
-    lock(s).status = st.into();
+    let next = st.into();
+    let became_idle = next == "idle";
+    lock(s).status = next;
+    if became_idle {
+        if let Some(hook) = ON_IDLE_HOOK.get() {
+            hook();
+        }
+    }
 }
 
 struct Active {
@@ -508,22 +520,22 @@ impl Engine {
     }
 
     fn refresh_cached_cfg(&mut self) {
-        let (wake_rev, saved_rev) = {
+        let (woken, saved_rev) = {
             let g = lock(&self.sh);
-            if g.wake_revision != self.observed_cfg_rev {
+            let woken = g.wake_revision != self.observed_cfg_rev;
+            if woken {
                 self.cfg = Arc::new(g.cfg.clone());
                 self.observed_cfg_rev = g.wake_revision;
             }
-            (g.wake_revision, g.config_saved_revision)
+            (woken, g.config_saved_revision)
         };
-        let _ = wake_rev;
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
             self.last_cfg_mtime = config_file_mtime();
             self.last_mtime_check = Instant::now();
             return;
         }
-        if self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL {
+        if !woken && self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL {
             return;
         }
         self.last_mtime_check = Instant::now();
@@ -534,8 +546,10 @@ impl Engine {
                 let arc_reloaded = Arc::new(reloaded.clone());
                 let mut g = lock(&self.sh);
                 g.cfg = reloaded;
+                g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
                 self.cfg = arc_reloaded;
                 self.observed_cfg_rev = g.wake_revision;
+                self.observed_saved_rev = g.config_saved_revision;
                 drop(g);
                 log(&self.sh, "reloaded config.json after external change");
             }
@@ -962,6 +976,25 @@ impl Engine {
         }
     }
 
+    fn is_ignored_overlay(&mut self, cfg: &Config, hwnd: HWND, fpid: u32) -> bool {
+        if focus::is_overlay_window(hwnd) {
+            return true;
+        }
+        let exe = if let Some(n) = self.names.get(&fpid) {
+            Some(n.clone())
+        } else if let Some(n) = crate::sys::process_exe_name(fpid) {
+            self.names.insert(fpid, n.clone());
+            Some(n)
+        } else {
+            None
+        };
+        exe.is_some_and(|name| {
+            cfg.overlay_exclude
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&name))
+        })
+    }
+
     /// Several times per second (and immediately on foreground WinEvents): who has focus?
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
@@ -970,7 +1003,7 @@ impl Engine {
 
         // ---- a rule game is running ----
         if let Some(mut a) = self.active.take() {
-            if let Some((_, fpid)) = fg {
+            if let Some((hwnd, fpid)) = fg {
                 let same_exe = if fpid == a.pid {
                     true
                 } else if let Some(n) = self.names.get(&fpid) {
@@ -982,6 +1015,10 @@ impl Engine {
                 } else {
                     false
                 };
+                if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
+                    self.active = Some(a);
+                    return;
+                }
                 if same_exe {
                     a.pid = fpid;
                     a.seen_focus = true;
@@ -1031,7 +1068,7 @@ impl Engine {
 
         if let Some(mut au) = self.auto.take() {
             if cfg.fullscreen.restore_on_alt_tab {
-                if let Some((_, fpid)) = fg {
+                if let Some((hwnd, fpid)) = fg {
                     let same_exe = if fpid == au.pid {
                         true
                     } else if let Some(n) = self.names.get(&fpid) {
@@ -1043,6 +1080,10 @@ impl Engine {
                     } else {
                         false
                     };
+                    if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
+                        self.auto = Some(au);
+                        return;
+                    }
                     if same_exe {
                         au.pid = fpid;
                         au.away_since = None;

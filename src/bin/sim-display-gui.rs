@@ -204,20 +204,16 @@ fn handle_ipc_request(
             include_logs,
         ))),
         IpcRequest::ModifyConfig(new_cfg) => {
-            let (save_res, hotkey_changed, check_enabled, auto_enabled) = {
+            let (cfg_to_save, hotkey_changed, check_enabled, auto_enabled) = {
                 let mut g = engine::lock(shared);
                 let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
                 let check_enabled = !g.cfg.check_updates && new_cfg.check_updates;
                 let auto_enabled = !g.cfg.auto_update && new_cfg.auto_update;
                 g.cfg = new_cfg;
                 g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                (
-                    config::save(&g.cfg),
-                    hotkey_changed,
-                    check_enabled,
-                    auto_enabled,
-                )
+                (g.cfg.clone(), hotkey_changed, check_enabled, auto_enabled)
             };
+            let save_res = config::save(&cfg_to_save);
             engine::notify_changed(shared);
             if let Err(e) = save_res {
                 engine::log(shared, format!("save failed: {e:#}"));
@@ -794,6 +790,7 @@ struct App {
     rect: [i32; 4],
     cached_logs: Vec<String>,
     cached_log_count: u64,
+    ipc_failures: u8,
 }
 
 impl App {
@@ -809,6 +806,7 @@ impl App {
         let hotkey_draft = initial.cfg.restore_hotkey.clone();
         *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = initial.cfg.clone();
         App {
+            ipc_failures: 0,
             ipc,
             tray_ok: initial.tray_ok,
             cached_cfg: initial.cfg,
@@ -885,8 +883,16 @@ impl App {
     fn sync_from_daemon(&mut self) {
         let include_logs = self.page == Page::Activity;
         match ipc_call(&self.ipc, &IpcRequest::GetState { include_logs }) {
-            Some(IpcResponse::State(snap)) => self.apply_snapshot(*snap),
-            None => std::process::exit(0),
+            Some(IpcResponse::State(snap)) => {
+                self.ipc_failures = 0;
+                self.apply_snapshot(*snap);
+            }
+            None => {
+                self.ipc_failures = self.ipc_failures.saturating_add(1);
+                if self.ipc_failures >= 5 {
+                    std::process::exit(0);
+                }
+            }
             _ => {}
         }
     }
@@ -2914,6 +2920,10 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     };
     sys::set_ipc_token(ipc_token);
 
+    let updates_for_idle = updates.clone();
+    engine::set_on_idle_hook(move || {
+        updates_for_idle.1.notify_all();
+    });
     engine::spawn(shared.clone());
     tray::spawn(shared.clone(), tray_ok.clone(), ui_port);
     spawn_update_worker(shared.clone(), tray_ok.clone(), updates.clone());

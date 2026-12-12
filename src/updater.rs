@@ -174,24 +174,79 @@ mod win {
         Ok(())
     }
 
-    pub fn run_setup(setup: &Path, stage: &Path, reopen_gui: bool) -> Result<()> {
+    pub fn secure_stage_dir(version: &str) -> Result<PathBuf> {
+        let clean_ver: String = version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        let elevated = crate::sys::is_elevated();
+        let base = if elevated {
+            std::env::var_os("ProgramData")
+                .or_else(|| std::env::var_os("LOCALAPPDATA"))
+                .or_else(|| std::env::var_os("APPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+        } else {
+            std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("APPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        let stage = base
+            .join("sim-display")
+            .join(format!("update-{clean_ver}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        if elevated {
+            let status = Command::new("icacls.exe")
+                .args([
+                    stage.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                    "*S-1-5-18:(OI)(CI)F",
+                ])
+                .creation_flags(NO_WIN)
+                .status()
+                .context("lock down elevated update staging directory")?;
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(&stage);
+                bail!("failed to restrict ACLs on elevated staging directory");
+            }
+        }
+        Ok(stage)
+    }
+
+    pub fn run_setup(
+        setup: &Path,
+        expected_sha: &str,
+        stage: &Path,
+        reopen_gui: bool,
+    ) -> Result<()> {
         let exe = std::env::current_exe()?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let cmd = stage.join("upd-setup.cmd");
+        let setup_ps = esc(&setup.to_string_lossy());
+        let sha_ps = esc(expected_sha);
         let script = format!(
             "@echo off\r\n\
              set /a tries=0\r\n\
              :waitloop\r\n\
              tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
-             if errorlevel 1 goto install\r\n\
+             if errorlevel 1 goto verify\r\n\
              set /a tries+=1\r\n\
-             if %tries% GEQ 40 exit /b 1\r\n\
+             if %tries% GEQ 40 goto cleanup\r\n\
              ping -n 2 127.0.0.1 >NUL\r\n\
              goto waitloop\r\n\
-             :install\r\n\
+             :verify\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$h=(Get-FileHash -Algorithm SHA256 -LiteralPath '{setup_ps}').Hash.ToLowerInvariant(); if($h -ne '{sha_ps}'){{ exit 1 }}\"\r\n\
+             if errorlevel 1 goto cleanup\r\n\
              \"{setup}\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
+             :cleanup\r\n\
              if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
              rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
+            setup_ps = setup_ps,
+            sha_ps = sha_ps,
             setup = setup.display(),
             exe = exe.display(),
             flag = flag,
@@ -206,31 +261,35 @@ mod win {
         Ok(())
     }
 
-    pub fn run_zip(zip: &Path, stage: &Path, reopen_gui: bool) -> Result<()> {
+    pub fn run_zip(zip: &Path, expected_sha: &str, stage: &Path, reopen_gui: bool) -> Result<()> {
         let ext = stage.join("ext");
-        ps(&format!(
-            "$ProgressPreference='SilentlyContinue';Expand-Archive -Force -Path '{}' -DestinationPath '{}'",
-            esc(&zip.to_string_lossy()),
-            esc(&ext.to_string_lossy())
-        ))?;
         let exe = std::env::current_exe()?;
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let cmd = stage.join("upd.cmd");
+        let zip_ps = esc(&zip.to_string_lossy());
+        let ext_ps = esc(&ext.to_string_lossy());
+        let sha_ps = esc(expected_sha);
         let script = format!(
             "@echo off\r\n\
              set /a tries=0\r\n\
              :waitloop\r\n\
              tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
-             if errorlevel 1 goto copyfiles\r\n\
+             if errorlevel 1 goto verify\r\n\
              set /a tries+=1\r\n\
-             if %tries% GEQ 40 exit /b 1\r\n\
+             if %tries% GEQ 40 goto cleanup\r\n\
              ping -n 2 127.0.0.1 >NUL\r\n\
              goto waitloop\r\n\
-             :copyfiles\r\n\
+             :verify\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath '{zip_ps}').Hash.ToLowerInvariant(); if($h -ne '{sha_ps}'){{ exit 1 }}; Expand-Archive -Force -LiteralPath '{zip_ps}' -DestinationPath '{ext_ps}'\"\r\n\
+             if errorlevel 1 goto cleanup\r\n\
              xcopy /E /Y /I \"{src}\\*\" \"{dst}\" >NUL\r\n\
+             :cleanup\r\n\
              if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
              rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
+            zip_ps = zip_ps,
+            ext_ps = ext_ps,
+            sha_ps = sha_ps,
             src = ext.display(),
             dst = dir.display(),
             exe = exe.display(),
@@ -262,9 +321,7 @@ pub fn check_latest() -> Result<Option<ReleaseInfo>> {
 pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let stage = std::env::temp_dir().join(format!("sim-display-update-{}", rel.version));
-        let _ = std::fs::remove_dir_all(&stage);
-        std::fs::create_dir_all(&stage)?;
+        let stage = win::secure_stage_dir(&rel.version)?;
         let sums_url = rel
             .checksums_url
             .as_deref()
@@ -284,29 +341,19 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
         if (is_inst || rel.portable_url.is_none()) && rel.setup_url.is_some() {
             let u = rel.setup_url.as_deref().unwrap();
             let d = stage.join("sim-display-setup.exe");
-            win::dl(
-                u,
-                &d,
-                Some(
-                    &parse_sha256_for_asset(&sums, "sim-display-setup.exe")
-                        .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?,
-                ),
-            )?;
+            let sha = parse_sha256_for_asset(&sums, "sim-display-setup.exe")
+                .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?;
+            win::dl(u, &d, Some(&sha))?;
             let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-            return win::run_setup(&d, &stage, reopen_gui);
+            return win::run_setup(&d, &sha, &stage, reopen_gui);
         }
         if let Some(u) = rel.portable_url.as_deref() {
             let d = stage.join("sim-display-portable-windows-x64.zip");
-            win::dl(
-                u,
-                &d,
-                Some(
-                    &parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
-                        .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?,
-                ),
-            )?;
+            let sha = parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
+                .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
+            win::dl(u, &d, Some(&sha))?;
             let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-            return win::run_zip(&d, &stage, reopen_gui);
+            return win::run_zip(&d, &sha, &stage, reopen_gui);
         }
         bail!("release {} has no Windows assets", rel.tag)
     }
