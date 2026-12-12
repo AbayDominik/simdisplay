@@ -31,13 +31,29 @@ jobs:
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           .\scripts\package-windows.ps1 -Version $version
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: Sim Display ${{ github.ref_name }}
-          body_path: .github/RELEASE_NOTES.md
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
-            dist/sim-display-setup.exe
-            dist/sim-display-portable-windows-x64.zip
-            dist/sim-display-checksums.sha256
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $argsList = @(
+            "release", "create", $tag,
+            "--title", "Sim Display $tag",
+            "--generate-notes"
+          )
+          if (Test-Path ".github/RELEASE_NOTES.md") {
+            $body = (Get-Content ".github/RELEASE_NOTES.md" -Raw).Trim()
+            if ($body) {
+              $argsList += @("--notes", $body)
+            }
+          }
+          if ($tag -like "*-*") {
+            $argsList += "--prerelease"
+          }
+          $argsList += @(
+            "dist/sim-display-setup.exe",
+            "dist/sim-display-portable-windows-x64.zip",
+            "dist/sim-display-checksums.sha256"
+          )
+          & gh @argsList
