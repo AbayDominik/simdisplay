@@ -1,4 +1,5 @@
 //! RAII-safe Windows Security Descriptor helpers for Named Pipes and elevated staging folders.
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -11,7 +12,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     AllocateAndInitializeSid, FreeSid, GetTokenInformation, InitializeSecurityDescriptor,
     SetSecurityDescriptorDacl, TokenUser, ACL, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_REVISION, SECURITY_NT_AUTHORITY,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
