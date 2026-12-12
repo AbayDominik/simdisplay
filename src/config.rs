@@ -1,4 +1,4 @@
-use crate::display::Profile;
+use crate::layout::Profile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -496,6 +496,7 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(dir()?.join("log.txt"))
 }
 
+#[allow(dead_code)]
 struct LockGuard {
     file: File,
 }

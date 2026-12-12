@@ -1032,8 +1032,16 @@ impl App {
         self.rule_keep = rule.keep_monitor.clone();
         self.win_mode = match &rule.window {
             None => 0,
-            Some(WindowRule { rect: None, .. }) => 1,
-            Some(WindowRule { rect: Some(_), .. }) => 2,
+            Some(WindowRule {
+                enforce_for_s: 0,
+                rect: None,
+                ..
+            }) => 1,
+            Some(WindowRule {
+                enforce_for_s: 0,
+                rect: Some(_),
+                ..
+            }) => 2,
         };
         if let Some(window) = &rule.window {
             self.borderless = window.borderless;
@@ -1809,6 +1817,9 @@ impl eframe::App for App {
                                                             !entry.eq_ignore_ascii_case(&name)
                                                         });
                                                         c.fullscreen.rules.push(FullscreenRule {
+                                                    id: String::new(),
+                                                    exe_path: None,
+                                                    window_title: None,
                                                             exe: name,
                                                             enabled: true,
                                                         });
@@ -2865,11 +2876,13 @@ impl eframe::App for App {
                                         let window = match self.win_mode {
                                             0 => None,
                                             1 => Some(WindowRule {
+                                        enforce_for_s: 0,
                                                 borderless: self.borderless,
                                                 rect: None,
                                                 delay_ms: self.delay_ms,
                                             }),
                                             _ => Some(WindowRule {
+                                        enforce_for_s: 0,
                                                 borderless: self.borderless,
                                                 rect: Some(self.rect),
                                                 delay_ms: self.delay_ms,
@@ -2878,6 +2891,13 @@ impl eframe::App for App {
                                         let launch = Some(self.rule_launch.trim().to_string())
                                             .filter(|s| !s.is_empty());
                                         let rule = Rule {
+                                    id: String::new(),
+                                    exe_path: None,
+                                    window_title: None,
+                                    launch_args: None,
+                                    pre_launch: None,
+                                    post_exit: None,
+                                    hdr: None,
                                             exe,
                                             profile: self.rule_profile.clone(),
                                             revert_on_exit: self.rule_revert
@@ -3091,6 +3111,13 @@ mod tests {
     fn profile_cannot_be_deleted_while_a_rule_references_it() {
         let config = Config {
             rules: vec![Rule {
+                id: String::new(),
+                exe_path: None,
+                window_title: None,
+                launch_args: None,
+                pre_launch: None,
+                post_exit: None,
+                hdr: None,
                 exe: "game.exe".into(),
                 profile: "sim".into(),
                 revert_on_exit: true,
