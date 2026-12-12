@@ -102,6 +102,7 @@ fn main() -> Result<()> {
             println!("all monitors on");
         }
         ["run"] => {
+            if !sys::single_instance(false) { bail!("sim-display is already running"); }
             let sh = engine::new_shared();
             engine::spawn(sh.clone());
             let mut seen = 0u64;

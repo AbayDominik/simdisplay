@@ -130,7 +130,7 @@ mod win {
         let exe = std::env::current_exe()?;
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let cmd = stage.join("upd.cmd");
-        std::fs::write(&cmd, format!("@echo off\r\nping 127.0.0.1 -n 3 > nul\r\nxcopy /E /Y /I \"{src}\\*\" \"{dst}\" > nul\r\nstart \"\" \"{exe}\"\r\nrmdir /S /Q \"{stage}\" > nul 2>&1\r\n", src=ext.display(), dst=dir.display(), exe=exe.display(), stage=stage.display()))?;
+        std::fs::write(&cmd, format!("@echo off\r\nset /a tries=0\r\n:waitloop\r\ntasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\nif not errorlevel 1 (set /a tries+=1 & if %tries% GEQ 30 exit /b 1 & timeout /t 1 /nobreak >NUL & goto waitloop) > nul\r\nxcopy /E /Y /I \"{src}\\*\" \"{dst}\" > nul\r\nstart \"\" \"{exe}\"\r\nrmdir /S /Q \"{stage}\" > nul 2>&1\r\n", src=ext.display(), dst=dir.display(), exe=exe.display(), stage=stage.display()))?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
             .creation_flags(NO_WIN)
@@ -155,10 +155,8 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
         let stage = std::env::temp_dir().join(format!("sim-display-update-{}", rel.version));
         let _ = std::fs::remove_dir_all(&stage);
         std::fs::create_dir_all(&stage)?;
-        let sums = rel
-            .checksums_url
-            .as_deref()
-            .and_then(|u| win::fetch(u).ok());
+        let sums_url = rel.checksums_url.as_deref().ok_or_else(|| anyhow!("release {} missing checksums", rel.tag))?;
+        let sums = win::fetch(sums_url)?;
         let is_inst = std::env::current_exe()
             .ok()
             .and_then(|p| {
@@ -176,9 +174,7 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
             win::dl(
                 u,
                 &d,
-                sums.as_deref()
-                    .and_then(|t| parse_sha256_for_asset(t, "sim-display-setup.exe"))
-                    .as_deref(),
+                Some(&parse_sha256_for_asset(&sums, "sim-display-setup.exe").ok_or_else(|| anyhow!("missing SHA-256 for setup"))?),
             )?;
             return win::run_setup(&d);
         }
@@ -187,9 +183,7 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
             win::dl(
                 u,
                 &d,
-                sums.as_deref()
-                    .and_then(|t| parse_sha256_for_asset(t, "sim-display-portable-windows-x64.zip"))
-                    .as_deref(),
+                Some(&parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip").ok_or_else(|| anyhow!("missing SHA-256 for zip"))?),
             )?;
             return win::run_zip(&d, &stage);
         }

@@ -448,7 +448,7 @@ impl App {
                     self.update_status = Some("Up to date".into());
                 }
                 Err(e) if self.update_status.as_deref() == Some("Checking for updates...") => {
-                    self.update_status = Some(format!("Update check failed: {e}"));
+                    self.update_status = Some(format!("{}: {e}", i18n::text(cfg.language, "Update check failed")));
                 }
                 _ => {}
             }
@@ -473,7 +473,7 @@ impl App {
                 }
                 Err(e) => {
                     engine::log(&self.shared, format!("update failed: {e}"));
-                    self.update_status = Some(format!("Update failed: {e}"));
+                    self.update_status = Some(format!("{}: {e}", i18n::text(cfg.language, "Update failed")));
                 }
             }
         }
@@ -507,7 +507,11 @@ impl eframe::App for App {
                 self.closing_to_tray = true;
                 let _ = sys::trim_working_set();
             }
-            ctx.request_repaint_after(HIDDEN_REPAINT_FALLBACK);
+            let (cfg_h, st_h) = { let g = engine::lock(&self.shared); (g.cfg.clone(), g.status.clone()) };
+            self.poll_updater(&cfg_h, &st_h, tray_ok);
+            let delay = if self.update_rx.is_some() || self.install_rx.is_some() { Duration::from_millis(200) } else { HIDDEN_REPAINT_FALLBACK };
+            ctx.request_repaint_after(delay);
+            std::thread::sleep(Duration::from_millis(50));
             return;
         }
 
@@ -519,7 +523,7 @@ impl eframe::App for App {
                 || (ppp - self.last_ppp).abs() > 0.01
             {
                 self.last_ppp = ppp;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080.0, 820.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(sr.width().max(420.0), sr.height().max(320.0))));
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
