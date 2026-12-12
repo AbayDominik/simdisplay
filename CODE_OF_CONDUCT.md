@@ -83,34 +83,23 @@ It also applies when someone is publicly representing Sim Display or presenting 
 
 This policy is not intended to regulate people's personal lives or unrelated activities outside the project. Its purpose is to establish expectations for interactions connected to Sim Display.
 
+
 ## Reporting a Concern
 
-If you experience or witness behavior that violates this Code of Conduct, please report it rather than feeling that you have to deal with it yourself.
+If you experience or witness behavior that violates this Code of Conduct, please contact the project maintainer.
 
-**Please do not turn a conduct report into a public argument or disclose another person's private information in a public issue or pull request.**
+**Email:** [tuccika05@gmail.com](mailto:tuccika05@gmail.com)
 
-For behavior occurring in a GitHub issue, pull request or comment:
-
-1. Open the relevant issue, pull request or comment.
-2. Select the three-dot menu.
-3. Choose **Report content**.
-4. Where available, select **Report to repository admins** to submit a report privately to the repository maintainers.
-
-If that option is unavailable, GitHub's own abuse-reporting tools can be used for conduct that violates GitHub's Community Guidelines or Terms of Service.
-
-For concerns that cannot be reported through an individual GitHub item, use the private contact method listed on the maintainer's GitHub profile.
-
-A useful report may include:
-
-- A link to the relevant discussion or content.
+When reporting an incident, please include:
 - A description of what happened.
+- Links to the relevant issues, pull requests or discussions.
 - When the incident occurred.
-- Any relevant context or supporting information.
-- Whether the behavior is ongoing.
+- Any additional context that may help review the situation.
 
-You do not need to provide every detail to raise a concern.
+Reports will be handled as privately as reasonably possible. Information will only be shared when necessary to investigate or address the concern.
 
-Please avoid sharing passwords, authentication tokens, private addresses or unrelated personal information when submitting a report.
+Please do not submit security vulnerabilities through this email address. Follow the separate reporting instructions in [SECURITY.md](SECURITY.md).
+
 
 ## Moderation and Enforcement
 
