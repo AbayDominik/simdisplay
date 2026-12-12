@@ -65,6 +65,8 @@ jobs:
           }
           if ($tag -like "*-*") {
             $argsList += "--prerelease"
+          } else {
+            $argsList += "--latest"
           }
           $argsList += @(
             "dist/sim-display-setup.exe",
