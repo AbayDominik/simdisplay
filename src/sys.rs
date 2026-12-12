@@ -117,14 +117,14 @@ pub fn single_instance(wait: bool) -> bool {
     false
 }
 
-struct Find {
+struct Find<'a> {
     pid: u32,
-    title: Vec<u16>,
+    title: &'a [u16],
     found: Option<HWND>,
 }
 
 unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let f = &mut *(lparam.0 as *mut Find);
+    let f = &mut *(lparam.0 as *mut Find<'_>);
     let mut wp = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut wp));
     if wp != f.pid {
@@ -148,13 +148,21 @@ fn find_own_window() -> Option<HWND> {
         }
         MAIN_HWND.store(0, Ordering::Relaxed);
     }
+    let mut title = [0u16; 16];
+    let mut title_len = 0usize;
+    for unit in WINDOW_TITLE.encode_utf16() {
+        if title_len < title.len() {
+            title[title_len] = unit;
+            title_len += 1;
+        }
+    }
     let mut f = Find {
         pid: std::process::id(),
-        title: WINDOW_TITLE.encode_utf16().collect(),
+        title: &title[..title_len],
         found: None,
     };
     unsafe {
-        let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find as isize));
+        let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find<'_> as isize));
     }
     if let Some(hwnd) = f.found {
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);

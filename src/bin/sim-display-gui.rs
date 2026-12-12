@@ -241,6 +241,11 @@ struct App {
     shared: SharedRef,
     tray_ok: Arc<AtomicBool>,
     closing_to_tray: bool,
+    was_hidden: bool,
+    cached_cfg: Config,
+    cached_cfg_rev: u64,
+    cached_status: String,
+    elevated: bool,
     page: Page,
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
@@ -285,7 +290,11 @@ struct App {
 }
 
 impl App {
-    fn new(shared: SharedRef, tray_ok: Arc<AtomicBool>) -> Self {
+    fn new(
+        shared: SharedRef,
+        tray_ok: Arc<AtomicBool>,
+        startup_update: Option<ReleaseInfo>,
+    ) -> Self {
         let monitors = match display::capture() {
             Ok(monitors) => monitors,
             Err(e) => {
@@ -294,11 +303,29 @@ impl App {
             }
         };
         let rect = default_window_rect(&monitors);
-        let hotkey_draft = engine::lock(&shared).cfg.restore_hotkey.clone();
+        let (cached_cfg, cached_cfg_rev, cached_status, elevated) = {
+            let g = engine::lock(&shared);
+            (
+                g.cfg.clone(),
+                g.config_saved_revision,
+                g.status.clone(),
+                g.elevated,
+            )
+        };
+        let hotkey_draft = cached_cfg.restore_hotkey.clone();
+        let update_status = startup_update
+            .as_ref()
+            .map(|rel| format!("v{}", rel.version));
+        let startup_update_checked = startup_update.is_some();
         App {
             shared,
             tray_ok,
             closing_to_tray: false,
+            was_hidden: false,
+            cached_cfg,
+            cached_cfg_rev,
+            cached_status,
+            elevated,
             page: Page::Overview,
             monitors,
             last_monitor_refresh: Instant::now(),
@@ -319,10 +346,10 @@ impl App {
             sim_side_h: 1080,
             update_rx: None,
             install_rx: None,
-            available_update: None,
-            update_status: None,
+            available_update: startup_update,
+            update_status,
             update_in_progress: false,
-            startup_update_checked: false,
+            startup_update_checked,
             rule_exe: String::new(),
             rule_profile: String::new(),
             rule_launch: String::new(),
@@ -398,8 +425,8 @@ impl App {
         self.rect = default_window_rect(&self.monitors);
     }
 
-    fn save_or_confirm_profile(&mut self, sh: &SharedRef, cfg: &Config, profile: Profile) {
-        if cfg.profiles.contains_key(&profile.name) {
+    fn save_or_confirm_profile(&mut self, sh: &SharedRef, profile: Profile) {
+        if self.cached_cfg.profiles.contains_key(&profile.name) {
             self.pending_profile_overwrite = Some(profile);
         } else {
             modify(sh, move |c| {
@@ -507,6 +534,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             if !self.closing_to_tray {
                 self.closing_to_tray = true;
+                self.was_hidden = true;
+                self.cached_logs.clear();
+                self.cached_logs.shrink_to_fit();
+                self.cached_log_count = 0;
+                self.monitors.clear();
+                self.monitors.shrink_to_fit();
                 sys::hide_main_window();
                 if let Err(error) = sys::trim_working_set() {
                     engine::log(
@@ -521,7 +554,13 @@ impl eframe::App for App {
         let visible = sys::main_window_visible();
         if visible {
             self.closing_to_tray = false;
+            if self.was_hidden {
+                self.was_hidden = false;
+                self.refresh_monitors();
+                self.last_monitor_refresh = Instant::now();
+            }
         } else {
+            self.was_hidden = true;
             if !self.closing_to_tray {
                 self.closing_to_tray = true;
                 let _ = sys::trim_working_set();
@@ -572,16 +611,24 @@ impl eframe::App for App {
             self.last_monitor_refresh = Instant::now();
         }
         let sh = self.shared.clone();
-        let (cfg, status, elevated) = {
+        {
             let g = engine::lock(&sh);
+            if g.config_saved_revision != self.cached_cfg_rev {
+                self.cached_cfg = g.cfg.clone();
+                self.cached_cfg_rev = g.config_saved_revision;
+            }
+            if self.cached_status != g.status {
+                self.cached_status.clear();
+                self.cached_status.push_str(&g.status);
+            }
             if self.page == Page::Activity && g.log_count != self.cached_log_count {
                 self.cached_logs.clear();
                 self.cached_logs.extend(g.log.iter().cloned());
                 self.cached_log_count = g.log_count;
             }
-            (g.cfg.clone(), g.status.clone(), g.elevated)
-        };
-        let language = cfg.language;
+        }
+        let elevated = self.elevated;
+        let language = self.cached_cfg.language;
 
         egui::SidePanel::left("sim-display-navigation")
             .resizable(false)
@@ -639,13 +686,13 @@ impl eframe::App for App {
                     ui.label(format!(
                         "{} kijelző / {} profil",
                         self.monitors.len(),
-                        cfg.profiles.len()
+                        self.cached_cfg.profiles.len()
                     ));
                 } else {
                     ui.label(format!(
                         "{} monitors  /  {} profiles",
                         self.monitors.len(),
-                        cfg.profiles.len()
+                        self.cached_cfg.profiles.len()
                     ));
                 }
             });
@@ -692,20 +739,20 @@ impl eframe::App for App {
                     {
                         engine::send(&sh, Cmd::Revert);
                     }
-                    let status_color = if status == "idle" {
+                    let status_color = if self.cached_status == "idle" {
                         egui::Color32::from_rgb(116, 190, 145)
                     } else {
                         egui::Color32::from_rgb(245, 190, 90)
                     };
-                    ui.colored_label(status_color, format!("● {}", i18n::status(language, &status)));
+                    ui.colored_label(status_color, format!("● {}", i18n::status(language, &self.cached_status)));
                 });
             });
             ui.separator();
             self.poll_updater(
-                cfg.check_updates,
-                cfg.auto_update,
+                self.cached_cfg.check_updates,
+                self.cached_cfg.auto_update,
                 language,
-                status == "idle",
+                self.cached_status == "idle",
                 tray_ok,
             );
             if let Some(rel) = self.available_update.clone() {
@@ -722,7 +769,7 @@ impl eframe::App for App {
 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if self.page == Page::Overview {
-                    if cfg.profiles.is_empty() {
+                    if self.cached_cfg.profiles.is_empty() {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.heading(i18n::text(language, "Set up your first display profile"));
                             ui.label(i18n::text(language, "No Rust or command-line setup is needed. Start here:"));
@@ -782,11 +829,11 @@ impl eframe::App for App {
                     ui.columns(4, |columns| {
                         let metrics = [
                             ("CONNECTED DISPLAYS", self.monitors.len().to_string()),
-                            ("SAVED LAYOUTS", cfg.profiles.len().to_string()),
-                            ("GAME RULES", cfg.rules.len().to_string()),
+                            ("SAVED LAYOUTS", self.cached_cfg.profiles.len().to_string()),
+                            ("GAME RULES", self.cached_cfg.rules.len().to_string()),
                             (
                                 "GAME WATCHER",
-                                if cfg.watcher_enabled { "On" } else { "Off" }.to_string(),
+                                if self.cached_cfg.watcher_enabled { "On" } else { "Off" }.to_string(),
                             ),
                         ];
                         for (column, (label, value)) in columns.iter_mut().zip(metrics) {
@@ -877,7 +924,7 @@ impl eframe::App for App {
                     if selected_language != language {
                         modify(&sh, |c| c.language = selected_language);
                     }
-                    let mut watch = cfg.watcher_enabled;
+                    let mut watch = self.cached_cfg.watcher_enabled;
                     if ui
                         .checkbox(&mut watch, i18n::text(language, "Watch for games"))
                         .on_hover_text(i18n::text(
@@ -888,7 +935,7 @@ impl eframe::App for App {
                     {
                         modify(&sh, |c| c.watcher_enabled = watch);
                     }
-                    let mut hidden = cfg.start_hidden;
+                    let mut hidden = self.cached_cfg.start_hidden;
                     if ui
                         .checkbox(&mut hidden, i18n::text(language, "Start hidden in the tray"))
                         .on_hover_text(i18n::text(
@@ -914,9 +961,9 @@ impl eframe::App for App {
                         }
                         self.startup_on = sys::startup_enabled();
                     }
-                    let mut cu = cfg.check_updates;
+                    let mut cu = self.cached_cfg.check_updates;
                     if ui.checkbox(&mut cu, i18n::text(language, "Check for updates on startup")).changed() { modify(&sh, |c| c.check_updates = cu); }
-                    let mut au = cfg.auto_update;
+                    let mut au = self.cached_cfg.auto_update;
                     if ui.checkbox(&mut au, i18n::text(language, "Automatically install updates when idle")).changed() { modify(&sh, |c| c.auto_update = au); }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(self.update_rx.is_none() && !self.update_in_progress, egui::Button::new(i18n::text(language, "Check for updates now"))).clicked() { self.start_update_check(false); }
@@ -947,7 +994,7 @@ impl eframe::App for App {
                         ui.colored_label(egui::Color32::LIGHT_RED, i18n::text(language, err));
                     }
                     ui.horizontal(|ui| {
-                        let mut v = cfg.poll_ms;
+                        let mut v = self.cached_cfg.poll_ms;
                         ui.label(i18n::text(language, "process check every"))
                             .on_hover_text(i18n::text(
                                 language,
@@ -962,7 +1009,7 @@ impl eframe::App for App {
                         {
                             modify(&sh, |c| c.poll_ms = v);
                         }
-                        let mut a = cfg.alt_tab_delay_s;
+                        let mut a = self.cached_cfg.alt_tab_delay_s;
                         ui.label(i18n::text(language, "   alt-tab delay"))
                             .on_hover_text(i18n::text(
                                 language,
@@ -977,7 +1024,7 @@ impl eframe::App for App {
                         {
                             modify(&sh, |c| c.alt_tab_delay_s = a);
                         }
-                        let mut l = cfg.launch_timeout_s;
+                        let mut l = self.cached_cfg.launch_timeout_s;
                         ui.label(i18n::text(language, "   launch timeout"))
                             .on_hover_text(i18n::text(
                                 language,
@@ -995,7 +1042,7 @@ impl eframe::App for App {
                     });
                     ui.add_space(8.0);
                     let poll_info = i18n::text(language, "When no enabled or active automation needs monitoring, process and focus polling is skipped. Active process checks run every {} ms; focus checks run only when needed.");
-                    ui.small(poll_info.replace("{}", &cfg.poll_ms.max(250).to_string()));
+                    ui.small(poll_info.replace("{}", &self.cached_cfg.poll_ms.max(250).to_string()));
                     });
                 }
 
@@ -1004,7 +1051,7 @@ impl eframe::App for App {
                     egui::CollapsingHeader::new(i18n::text(language, "Automatic: fullscreen game -> other monitors off")).default_open(true).show(
                     ui,
                     |ui| {
-                        let fs = cfg.fullscreen.clone();
+                        let fs = self.cached_cfg.fullscreen.clone();
                         let mut en = fs.enabled;
                         if ui.checkbox(&mut en, i18n::text(language, "Switch the other monitors off when a fullscreen game is detected"))
                             .on_hover_text(i18n::text(
@@ -1265,10 +1312,10 @@ impl eframe::App for App {
 
                     // ------------------------------------------------ profiles
                     ui.heading(i18n::text(language, "Profiles"));
-                    if cfg.profiles.is_empty() {
+                    if self.cached_cfg.profiles.is_empty() {
                         ui.label(i18n::text(language, "No saved layouts yet. Capture your current arrangement below."));
                     }
-                    for (name, p) in &cfg.profiles {
+                    for (name, p) in &self.cached_cfg.profiles {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.strong(name);
@@ -1291,7 +1338,7 @@ impl eframe::App for App {
                                 }
                                 if self.pending_profile_delete.as_deref() == Some(name.as_str()) {
                                     if ui.button(i18n::text(language, "Confirm delete")).clicked() {
-                                        if profile_is_in_use(&cfg, name) {
+                                        if profile_is_in_use(&self.cached_cfg, name) {
                                             self.profile_warning = Some(
                                                 "This profile is assigned to a game rule. Change that rule before deleting the profile.",
                                             );
@@ -1315,7 +1362,7 @@ impl eframe::App for App {
                                     }
                                 } else if ui.button(i18n::text(language, "Delete")).clicked() {
                                     let n = name.clone();
-                                    if profile_is_in_use(&cfg, &n) {
+                                    if profile_is_in_use(&self.cached_cfg, &n) {
                                         self.profile_warning = Some(
                                             "This profile is assigned to a game rule. Change that rule before deleting the profile.",
                                         );
@@ -1343,7 +1390,6 @@ impl eframe::App for App {
                                     let n = self.cap_name.trim().to_string();
                                     self.save_or_confirm_profile(
                                         &sh,
-                                        &cfg,
                                         Profile {
                                             name: n,
                                             monitors: m,
@@ -1371,7 +1417,7 @@ impl eframe::App for App {
                         ui.add(egui::DragValue::new(&mut self.sim_hz).suffix(" Hz").range(30..=500));
                         if ui.button(i18n::text(language, "Create triple from current monitors")).clicked() && !self.sim_name.trim().is_empty() {
                             let res = if self.sim_mixed { display::sim_triple_mixed(self.sim_name.trim(), self.sim_w, self.sim_h, self.sim_side_w, self.sim_side_h, self.sim_hz) } else { display::sim_triple(self.sim_name.trim(), self.sim_w, self.sim_h, self.sim_hz) };
-                            match res { Ok(p) => self.save_or_confirm_profile(&sh, &cfg, p), Err(e) => engine::log(&sh, format!("triple failed: {e:#}")) }
+                            match res { Ok(p) => self.save_or_confirm_profile(&sh, p), Err(e) => engine::log(&sh, format!("triple failed: {e:#}")) }
                         }
                     });
                     ui.label(i18n::text(language, "Tip: capture 'desktop' first, while your normal layout is active, then create the triple."));
@@ -1386,14 +1432,16 @@ impl eframe::App for App {
                         "Set a game's window size and position, apply it automatically at game start, or resize a running game with one click.",
                     ));
                     ui.add_space(8.0);
-                    if cfg.rules.is_empty() {
+                    if self.cached_cfg.rules.is_empty() {
                         ui.label(i18n::text(
                             language,
                             "No game rules yet. Add a window sizing profile to get started.",
                         ));
                     }
-                    for (index, rule) in cfg.rules.iter().enumerate() {
+                    let ws_rule_count = self.cached_cfg.rules.len();
+                    for index in 0..ws_rule_count {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
+                            let rule = &self.cached_cfg.rules[index];
                             ui.horizontal(|ui| {
                                 ui.strong(&rule.exe);
                                 ui.label(if rule.enabled {
@@ -1428,12 +1476,13 @@ impl eframe::App for App {
                                         ))
                                         .clicked()
                                     {
-                                        engine::send(&sh, Cmd::ApplyWindow(rule.exe.clone()));
+                                        engine::send(&sh, Cmd::ApplyWindow(self.cached_cfg.rules[index].exe.clone()));
                                     }
                                     if ui.button(i18n::text(language, "Edit window settings"))
                                         .clicked()
                                     {
-                                        self.load_rule_for_edit(index, rule);
+                                        let rule_copy = self.cached_cfg.rules[index].clone();
+                                        self.load_rule_for_edit(index, &rule_copy);
                                         self.page = Page::Games;
                                     }
                                 });
@@ -1442,7 +1491,8 @@ impl eframe::App for App {
                                 if ui.button(i18n::text(language, "Set up window sizing"))
                                     .clicked()
                                 {
-                                    self.load_rule_for_edit(index, rule);
+                                    let rule_copy = self.cached_cfg.rules[index].clone();
+                                    self.load_rule_for_edit(index, &rule_copy);
                                     self.page = Page::Games;
                                 }
                             }
@@ -1465,15 +1515,16 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.heading(i18n::text(language, "Configured games"));
-                    ui.label(format!("{}", cfg.rules.len()));
+                    ui.label(format!("{}", self.cached_cfg.rules.len()));
                 });
-                if cfg.rules.is_empty() {
+                if self.cached_cfg.rules.is_empty() {
                     ui.label(i18n::text(language, "No game rules yet. Add one below to automate a game's display setup."));
                 }
-                let rule_count = cfg.rules.len();
-                for (i, r) in cfg.rules.iter().enumerate() {
+                let rule_count = self.cached_cfg.rules.len();
+                for i in 0..rule_count {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let r = &self.cached_cfg.rules[i];
                         let mut en = r.enabled;
                         if ui.checkbox(&mut en, i18n::text(language, "Enabled"))
                             .on_hover_text(i18n::text(
@@ -1547,7 +1598,8 @@ impl eframe::App for App {
                             ))
                             .clicked()
                         {
-                            self.load_rule_for_edit(i, r);
+                            let rule_copy = self.cached_cfg.rules[i].clone();
+                            self.load_rule_for_edit(i, &rule_copy);
                         }
                         if ui.button(i18n::text(language, "Delete"))
                             .on_hover_text(i18n::text(
@@ -1568,6 +1620,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                    let r = &self.cached_cfg.rules[i];
                     let win = match &r.window {
                         None => i18n::text(language, "no window rule").to_string(),
                         Some(w) => match w.rect {
@@ -1662,7 +1715,7 @@ impl eframe::App for App {
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.rule_profile, String::new(), i18n::text(language, "(no layout change)"));
-                            for n in cfg.profiles.keys() {
+                            for n in self.cached_cfg.profiles.keys() {
                                 ui.selectable_value(&mut self.rule_profile, n.clone(), n);
                             }
                         });
@@ -1864,7 +1917,7 @@ impl eframe::App for App {
                         });
                         return;
                     };
-                    let duplicate = cfg.rules.iter().enumerate().any(|(index, rule)| {
+                    let duplicate = self.cached_cfg.rules.iter().enumerate().any(|(index, rule)| {
                         Some(index) != self.edit_rule_index && rule.exe.eq_ignore_ascii_case(&exe)
                     });
                     if duplicate {
@@ -1949,6 +2002,45 @@ fn park_in_tray(tray_ok: &AtomicBool) {
     }
 }
 
+fn spawn_headless_update_check(
+    shared: SharedRef,
+    tray_ok: Arc<AtomicBool>,
+    startup_update: Arc<std::sync::Mutex<Option<ReleaseInfo>>>,
+) {
+    let (check_updates, auto_update) = {
+        let g = engine::lock(&shared);
+        (g.cfg.check_updates, g.cfg.auto_update)
+    };
+    if !check_updates {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(Some(rel)) = updater::check_latest() else {
+            return;
+        };
+        engine::log(&shared, format!("update available: v{}", rel.version));
+        let should_auto_install = auto_update && engine::lock(&shared).status == "idle";
+        if should_auto_install {
+            engine::log(&shared, format!("downloading Sim Display v{}", rel.version));
+            match updater::download_and_install(&rel) {
+                Ok(()) => {
+                    if tray_ok.load(Ordering::Relaxed) {
+                        tray::request_quit();
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    engine::log(&shared, format!("update failed: {e:#}"));
+                }
+            }
+        }
+        *startup_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(rel);
+    });
+}
+
 fn main() -> Result<(), eframe::Error> {
     sim_display::init_process();
     sim_display::cpu_diag::register_current_thread("gui");
@@ -1967,23 +2059,53 @@ fn main() -> Result<(), eframe::Error> {
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
     let gui_context = Arc::new(std::sync::Mutex::new(None));
-    tray::spawn(shared.clone(), tray_ok.clone(), gui_context.clone());
+    let tray_gate = tray::new_tray_gate();
+    tray::spawn(
+        shared.clone(),
+        tray_ok.clone(),
+        gui_context.clone(),
+        tray_gate.clone(),
+    );
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
+    let startup_update = Arc::new(std::sync::Mutex::new(None));
     if start_hidden {
-        for _ in 0..40 {
-            if tray_ok.load(Ordering::Relaxed) {
+        let (lock, cvar) = &*tray_gate;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.boot == tray::TrayBoot::Pending && !state.gui_open_requested {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_state, timeout) = cvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next_state;
+            if timeout.timed_out() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+        }
+        if state.boot == tray::TrayBoot::Ready && !state.gui_open_requested {
+            drop(state);
+            spawn_headless_update_check(shared.clone(), tray_ok.clone(), startup_update.clone());
+            let _ = sys::trim_working_set();
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            while !state.gui_open_requested {
+                state = cvar.wait(state).unwrap_or_else(|error| error.into_inner());
+            }
         }
     }
+
+    let initial_update = startup_update
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 820.0])
             .with_min_inner_size([640.0, 480.0])
-            .with_visible(!start_hidden)
+            .with_visible(true)
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
@@ -2000,7 +2122,7 @@ fn main() -> Result<(), eframe::Error> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(shared, tray_ok_for_app)))
+            Ok(Box::new(App::new(shared, tray_ok_for_app, initial_update)))
         }),
     );
 

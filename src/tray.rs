@@ -4,7 +4,7 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -49,6 +49,36 @@ const ICON_SIZE: i32 = 32;
 static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrayBoot {
+    Pending,
+    Ready,
+    Failed,
+}
+
+pub struct TrayShared {
+    pub boot: TrayBoot,
+    pub gui_open_requested: bool,
+}
+
+pub type TrayGate = Arc<(Mutex<TrayShared>, Condvar)>;
+
+pub fn new_tray_gate() -> TrayGate {
+    Arc::new((
+        Mutex::new(TrayShared {
+            boot: TrayBoot::Pending,
+            gui_open_requested: false,
+        }),
+        Condvar::new(),
+    ))
+}
+
+fn set_tray_boot(gate: &TrayGate, boot: TrayBoot) {
+    let mut state = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.boot = boot;
+    gate.1.notify_all();
+}
 
 pub fn reload_hotkey() {
     let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
@@ -308,17 +338,23 @@ fn add_icon(data: &mut NOTIFYICONDATAW) -> Result<()> {
 fn refresh_tooltip(
     data: &mut NOTIFYICONDATAW,
     sh: &SharedRef,
-    last_tip: &mut String,
+    last_status: &mut String,
+    last_language: &mut config::Language,
     update_failed: &mut bool,
 ) {
-    let (status, language) = {
+    let tip = {
         let shared = engine::lock(sh);
-        (shared.status.clone(), shared.cfg.language)
+        if shared.status == *last_status && shared.cfg.language == *last_language {
+            return;
+        }
+        last_status.clear();
+        last_status.push_str(&shared.status);
+        *last_language = shared.cfg.language;
+        format!(
+            "Sim Display - {}",
+            i18n::status(*last_language, last_status.as_str())
+        )
     };
-    let tip = format!("Sim Display - {}", i18n::status(language, &status));
-    if tip == *last_tip {
-        return;
-    }
 
     set_tip(data, &tip);
     data.uFlags = NIF_TIP;
@@ -327,8 +363,8 @@ fn refresh_tooltip(
             engine::log(sh, "tray: could not update notification tooltip");
             *update_failed = true;
         }
+        last_status.clear();
     } else {
-        *last_tip = tip;
         *update_failed = false;
     }
 }
@@ -339,6 +375,23 @@ fn append_item(
     label: &str,
     flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
 ) -> Result<()> {
+    let mut stack = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in label.encode_utf16() {
+        if len + 1 < stack.len() {
+            stack[len] = unit;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        stack[len] = 0;
+        return unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(stack.as_ptr())) }
+            .context("could not add tray menu item");
+    }
     let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr())) }
         .context("could not add tray menu item")
@@ -425,7 +478,12 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>, gate: &TrayGate) {
+    {
+        let mut state = gate.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.gui_open_requested = true;
+        gate.1.notify_all();
+    }
     let context = gui_context
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -445,6 +503,7 @@ pub fn spawn(
     sh: SharedRef,
     ok: Arc<AtomicBool>,
     gui_context: Arc<Mutex<Option<eframe::egui::Context>>>,
+    gate: TrayGate,
 ) {
     let _ = ENGINE_SHARED.set(sh.clone());
     thread::spawn(move || {
@@ -460,6 +519,7 @@ pub fn spawn(
             Ok(hwnd) => hwnd,
             Err(error) => {
                 engine::log(&sh, format!("tray: {error:#}"));
+                set_tray_boot(&gate, TrayBoot::Failed);
                 return;
             }
         };
@@ -470,6 +530,7 @@ pub fn spawn(
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
+                set_tray_boot(&gate, TrayBoot::Failed);
                 return;
             }
         };
@@ -486,9 +547,11 @@ pub fn spawn(
                 let _ = DestroyIcon(icon);
                 let _ = DestroyWindow(hwnd);
             }
+            set_tray_boot(&gate, TrayBoot::Failed);
             return;
         }
         ok.store(true, Ordering::Relaxed);
+        set_tray_boot(&gate, TrayBoot::Ready);
 
         let mut hotkey_registered = false;
         apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
@@ -505,8 +568,10 @@ pub fn spawn(
             )
         };
         engine::set_fg_hook_active(!fg_hook.is_invalid());
+        let _ = sys::trim_working_set();
 
-        let mut last_tip = initial_tip;
+        let mut last_status = status;
+        let mut last_language = language;
         let mut tooltip_update_failed = false;
         let mut running = true;
 
@@ -529,11 +594,17 @@ pub fn spawn(
             if msg.message == TRAY_DISPATCH_MESSAGE {
                 match msg.lParam.0 as u32 {
                     WM_MOUSEMOVE => {
-                        refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
+                        refresh_tooltip(
+                            &mut data,
+                            &sh,
+                            &mut last_status,
+                            &mut last_language,
+                            &mut tooltip_update_failed,
+                        );
                     }
-                    WM_LBUTTONDBLCLK => show_main_window(&gui_context),
+                    WM_LBUTTONDBLCLK => show_main_window(&gui_context, &gate),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context),
+                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context, &gate),
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
@@ -541,10 +612,16 @@ pub fn spawn(
                     _ => {}
                 }
             } else if msg.message == TRAY_OPEN_GUI_MESSAGE {
-                show_main_window(&gui_context);
+                show_main_window(&gui_context, &gate);
             } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
                 engine::notify_changed(&sh);
-                refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
+                refresh_tooltip(
+                    &mut data,
+                    &sh,
+                    &mut last_status,
+                    &mut last_language,
+                    &mut tooltip_update_failed,
+                );
             } else if msg.message == TRAY_RELOAD_HOTKEY_MESSAGE {
                 apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
             } else if msg.message == TRAY_QUIT_MESSAGE {
