@@ -182,21 +182,28 @@ where
 fn apply_inner(profile: &Profile) -> Result<()> {
     let (wanted_monitors, primary_idx) = layout::normalize_primary_origin(&profile.monitors)?;
     let mut cur = enumerate()?;
-    // some wanted monitors are switched off (isolated)? turn everything back on first
-    if wanted_monitors
-        .iter()
-        .any(|t| !cur.iter().any(|c| c.device_path == t.device_path))
-    {
+    let resolve = |list: &[Active], t: &MonitorState, used: &mut Vec<usize>| -> Option<usize> {
+        if let Some(i) = list.iter().enumerate().find(|(i, c)| !used.contains(i) && c.device_path == t.device_path).map(|(i, _)| i) {
+            used.push(i);
+            return Some(i);
+        }
+        let matches: Vec<usize> = list.iter().enumerate()
+            .filter(|(i, c)| !used.contains(i) && !t.name.is_empty() && c.friendly.eq_ignore_ascii_case(&t.name))
+            .map(|(i, _)| i).collect();
+        if matches.len() == 1 { used.push(matches[0]); return Some(matches[0]); }
+        None
+    };
+    let mut probe_used = Vec::new();
+    if wanted_monitors.iter().any(|t| resolve(&cur, t, &mut probe_used).is_none()) {
         enable_all()?;
         cur = enumerate()?;
     }
+    let mut used = Vec::new();
     let mut plan = Vec::with_capacity(wanted_monitors.len());
     for (idx, t) in wanted_monitors.iter().enumerate() {
-        let m = cur
-            .iter()
-            .find(|c| c.device_path == t.device_path)
+        let mi = resolve(&cur, t, &mut used)
             .ok_or_else(|| anyhow!("monitor not active: {} ({})", t.name, t.device_path))?;
-        plan.push((m, t, idx == primary_idx));
+        plan.push((&cur[mi], t, idx == primary_idx));
     }
 
     // 0) validate every mode BEFORE touching anything
@@ -293,19 +300,20 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }
     wait_until_displays(Duration::from_millis(4000), |active| {
+        let mut used = Vec::new();
         active.len() == wanted_monitors.len()
             && wanted_monitors
                 .iter()
-                .all(|t| active.iter().any(|a| a.device_path == t.device_path))
+                .all(|t| resolve(active, t, &mut used).is_some())
     });
 
     // 3) scaling, after the new resolutions are live
     let cur = enumerate()?;
+    let mut used = Vec::new();
     for t in &wanted_monitors {
-        let m = cur
-            .iter()
-            .find(|c| c.device_path == t.device_path)
+        let mi = resolve(&cur, t, &mut used)
             .ok_or_else(|| anyhow!("monitor vanished after mode change: {}", t.name))?;
+        let m = &cur[mi];
         dpi::set_scale(m.adapter, m.source_id, t.scale)
             .with_context(|| format!("scaling {}", t.name))?;
     }
