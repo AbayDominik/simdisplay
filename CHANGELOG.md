@@ -1,3 +1,35 @@
+## [0.8.1] - 2026-12-12
+
+### Security & Dependency Updates
+
+- **Ed25519 Dependency Upgrade:** Upgraded `ed25519-dalek` from 2.x to 3.x, updating the underlying Curve25519 dependency from 4.1.3 to 5.1.0 and removing the previously flagged version from the dependency graph.
+- **GUI Framework Upgrade:** Updated `eframe` and its matching `egui` components from 0.29 to 0.38.
+- **Font Dependency Cleanup:** Removed the legacy `ab_glyph` and `ttf-parser` dependency chain in favor of the newer font stack, eliminating the unmaintained-crate warning previously reported by `cargo audit`.
+
+### GUI & Framework Compatibility
+
+- **Updated Application Lifecycle:** Migrated the GUI from the older `App::update` interface to the separate `App::logic` and `App::ui` methods required by the newer eframe API.
+- **Updated Panel Rendering:** Migrated navigation and central-panel rendering to the newer egui panel API, including updated sizing and UI handling.
+- **Updated Drawing API:** Adapted monitor-map rectangle rendering to the newer `StrokeKind` API.
+- **Viewport Handling:** Updated GUI sizing logic to use the newer content-rectangle API.
+
+### Windows Display & Runtime Fixes
+
+- **Exact Refresh Rate Capture:** Improved active-monitor enumeration by retaining the Windows display target identifiers and exact refresh-rate numerator and denominator.
+- **HDR Target Association:** Updated HDR state capture to use the correct display target information instead of relying on unavailable intermediate data.
+- **Windows COM Support:** Added the required Win32 COM API feature for Windows display functionality.
+- **Detached Process Launching:** Added a Windows helper for starting detached child processes.
+- **Profile Capture Metadata:** Updated GUI and CLI profile creation to initialize the profile confirmation state consistently.
+- **Compatibility Updates:** Updated rule, monitor, and application test fixtures to match the current data structures.
+
+### Build & Validation
+
+- **Linux Development Environment Support:** Enabled X11 and Wayland backend features so the GUI dependencies can compile in Linux-hosted development and test environments. Sim Display itself remains a Windows application.
+- **Windows Cross-Compilation:** Verified all targets with the `x86_64-pc-windows-gnu` target.
+- **Code Quality:** Passed formatting checks and Clippy with warnings denied.
+- **Unit Tests:** All 7 library tests passed.
+- **Dependency Audit:** `cargo audit` completed without reported security advisories or unmaintained-crate warnings.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added
