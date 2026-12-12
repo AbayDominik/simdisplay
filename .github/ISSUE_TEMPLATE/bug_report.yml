@@ -1,0 +1,141 @@
+
+name: Bug report
+description: Report a bug or unexpected behavior in Sim Display.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve Sim Display.
+
+        Check existing issues before submitting.
+        For security vulnerabilities, use our private reporting process:
+        https://github.com/AbayDominik/simdisplay/blob/main/SECURITY.md
+
+  - type: input
+    id: version
+    attributes:
+      label: Sim Display version
+      description: Which version are you using?
+      placeholder: "e.g. 0.5.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation method
+      options:
+        - Windows installer
+        - Portable ZIP
+        - GitHub Actions build
+        - Built from source
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "e.g. Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      multiple: true
+      options:
+        - Display profiles and layouts
+        - Triple-monitor support
+        - Monitor isolation
+        - Game detection and automation
+        - Fullscreen detection
+        - Window sizing
+        - Alt-Tab handling
+        - Display restoration and recovery
+        - System tray and GUI
+        - Automatic updater
+        - Installation and uninstallation
+        - Command-line interface
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you observed.
+      placeholder: Explain the unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Explain how to reproduce the problem.
+      placeholder: |
+        1. Open Sim Display.
+        2. Navigate to...
+        3. Select...
+        4. Observe the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time
+        - Frequently
+        - Occasionally
+        - Happened once
+        - Cannot reproduce consistently
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and display configuration
+      description: Particularly useful for monitor-related issues.
+      placeholder: |
+        GPU:
+        Graphics driver:
+        Number of monitors:
+        Monitor models:
+        Resolutions and refresh rates:
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and error messages
+      description: Relevant entries from %APPDATA%\sim-display\log.txt. Remove personal information before sharing.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked existing issues for duplicates.
+          required: true
+        - label: I removed passwords, tokens and sensitive information from attachments.
+          required: true
