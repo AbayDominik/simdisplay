@@ -1,6 +1,6 @@
 [package]
 name = "sim-display"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Save and automatically switch Windows monitor layouts for games"
 license = "GPL-3.0-only"
@@ -32,13 +32,15 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_Security",
     "Win32_UI_Shell",
 ]
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
