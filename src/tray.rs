@@ -5,7 +5,6 @@ use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -26,14 +25,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW, PostMessageW,
-    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-const TRAY_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TRAY_DISPATCH_MESSAGE: u32 = WM_APP + 2;
 const TRAY_RESTORE_MESSAGE: u32 = WM_APP + 3;
@@ -41,7 +39,6 @@ pub const TRAY_OPEN_GUI_MESSAGE: u32 = WM_APP + 4;
 pub const TRAY_SYNC_CONFIG_MESSAGE: u32 = WM_APP + 5;
 const TRAY_RELOAD_HOTKEY_MESSAGE: u32 = WM_APP + 6;
 const TRAY_QUIT_MESSAGE: u32 = WM_APP + 7;
-const TRAY_STATUS_TIMER_ID: usize = 1;
 const ICON_ID: u32 = 1;
 const EMERGENCY_HOTKEY_ID: i32 = 1;
 const OPEN_ITEM: u32 = 1001;
@@ -105,7 +102,10 @@ unsafe extern "system" fn tray_window_proc(
         return LRESULT(0);
     }
     if message == WM_HOTKEY && wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
-        let _ = PostThreadMessageW(thread_id, WM_HOTKEY, wparam, lparam);
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::log(sh, "emergency restore hotkey pressed");
+            engine::send(sh, Cmd::Revert);
+        }
         return LRESULT(0);
     }
     let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
@@ -508,17 +508,6 @@ pub fn spawn(
 
         let mut last_tip = initial_tip;
         let mut tooltip_update_failed = false;
-        if unsafe {
-            SetTimer(
-                hwnd,
-                TRAY_STATUS_TIMER_ID,
-                TRAY_SYNC_INTERVAL.as_millis() as u32,
-                None,
-            )
-        } == 0
-        {
-            engine::log(&sh, "tray: could not schedule status tooltip refresh");
-        }
         let mut running = true;
 
         while running {
@@ -539,6 +528,9 @@ pub fn spawn(
 
             if msg.message == TRAY_DISPATCH_MESSAGE {
                 match msg.lParam.0 as u32 {
+                    WM_MOUSEMOVE => {
+                        refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
+                    }
                     WM_LBUTTONDBLCLK => show_main_window(&gui_context),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
                         Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context),
@@ -552,13 +544,11 @@ pub fn spawn(
                 show_main_window(&gui_context);
             } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
                 engine::notify_changed(&sh);
+                refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
             } else if msg.message == TRAY_RELOAD_HOTKEY_MESSAGE {
                 apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
             } else if msg.message == TRAY_QUIT_MESSAGE {
                 running = false;
-            } else if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == EMERGENCY_HOTKEY_ID {
-                engine::log(&sh, "emergency restore hotkey pressed");
-                engine::send(&sh, Cmd::Revert);
             } else if msg.message == TRAY_RESTORE_MESSAGE {
                 if let Err(error) = add_icon(&mut data) {
                     engine::log(
@@ -566,8 +556,6 @@ pub fn spawn(
                         format!("tray: could not restore icon after Explorer restart: {error:#}"),
                     );
                 }
-            } else if msg.message == WM_TIMER && msg.wParam.0 == TRAY_STATUS_TIMER_ID {
-                refresh_tooltip(&mut data, &sh, &mut last_tip, &mut tooltip_update_failed);
             } else {
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -601,6 +589,7 @@ pub fn spawn(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::Duration;
     use std::time::Instant;
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Threading::{

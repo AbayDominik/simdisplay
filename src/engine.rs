@@ -14,8 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::HRESULT;
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -236,10 +239,10 @@ struct Pending {
     manually_reverted: bool,
 }
 
-fn processes() -> Result<Vec<(u32, String)>> {
+fn processes_into(out: &mut Vec<(u32, String)>) -> Result<()> {
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .context("CreateToolhelp32Snapshot")?;
-    let mut out = Vec::new();
+    out.clear();
     let result = (|| {
         let mut e: PROCESSENTRY32W = unsafe { zeroed() };
         e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -255,8 +258,23 @@ fn processes() -> Result<Vec<(u32, String)>> {
         Ok(())
     })();
     let _ = unsafe { CloseHandle(snap) };
-    result?;
+    result
+}
+
+fn processes() -> Result<Vec<(u32, String)>> {
+    let mut out = Vec::new();
+    processes_into(&mut out)?;
     Ok(out)
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    ok && code == STILL_ACTIVE.0 as u32
 }
 
 /// Capture `[x, y, width, height]` from the first visible window of any running process matching `exe`.
@@ -372,15 +390,21 @@ fn config_file_mtime() -> Option<SystemTime> {
         .and_then(|m| m.modified().ok())
 }
 
+const CFG_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 struct Engine {
     sh: SharedRef,
+    cfg: Arc<Config>,
+    observed_cfg_rev: u64,
     active: Option<Active>,
     auto: Option<AutoIso>,
     cand: Option<Cand>,
     pending: Option<Pending>,
+    procs_buf: Vec<(u32, String)>,
     names: HashMap<u32, String>,
     last_scan: Option<Instant>,
     last_fg: Instant,
+    last_mtime_check: Instant,
     retry_after: Option<Instant>,
     last_cfg_mtime: Option<SystemTime>,
     observed_saved_rev: u64,
@@ -455,35 +479,64 @@ fn next_poll_delay(
 
 impl Engine {
     fn new(sh: SharedRef) -> Self {
-        let saved_rev = lock(&sh).config_saved_revision;
+        let (cfg, saved_rev, wake_rev) = {
+            let g = lock(&sh);
+            (
+                Arc::new(g.cfg.clone()),
+                g.config_saved_revision,
+                g.wake_revision,
+            )
+        };
+        let now = Instant::now();
         Engine {
             sh,
+            cfg,
+            observed_cfg_rev: wake_rev,
             active: None,
             auto: None,
             cand: None,
             pending: None,
-            names: HashMap::new(),
+            procs_buf: Vec::with_capacity(256),
+            names: HashMap::with_capacity(256),
             last_scan: None,
-            last_fg: Instant::now(),
+            last_fg: now,
+            last_mtime_check: now,
             retry_after: None,
             last_cfg_mtime: config_file_mtime(),
             observed_saved_rev: saved_rev,
         }
     }
 
-    /// Reload config.json if modified externally (e.g. via the CLI).
-    fn sync_external_config(&mut self) {
-        let saved_rev = lock(&self.sh).config_saved_revision;
+    fn refresh_cached_cfg(&mut self) {
+        let (wake_rev, saved_rev) = {
+            let g = lock(&self.sh);
+            if g.wake_revision != self.observed_cfg_rev {
+                self.cfg = Arc::new(g.cfg.clone());
+                self.observed_cfg_rev = g.wake_revision;
+            }
+            (g.wake_revision, g.config_saved_revision)
+        };
+        let _ = wake_rev;
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
             self.last_cfg_mtime = config_file_mtime();
+            self.last_mtime_check = Instant::now();
             return;
         }
+        if self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL {
+            return;
+        }
+        self.last_mtime_check = Instant::now();
         let current_mtime = config_file_mtime();
         if current_mtime.is_some() && current_mtime != self.last_cfg_mtime {
             self.last_cfg_mtime = current_mtime;
             if let Ok(reloaded) = config::load() {
-                lock(&self.sh).cfg = reloaded;
+                let arc_reloaded = Arc::new(reloaded.clone());
+                let mut g = lock(&self.sh);
+                g.cfg = reloaded;
+                self.cfg = arc_reloaded;
+                self.observed_cfg_rev = g.wake_revision;
+                drop(g);
                 log(&self.sh, "reloaded config.json after external change");
             }
         }
@@ -582,8 +635,9 @@ impl Engine {
     }
 
     fn handle(&mut self, c: Cmd) {
+        self.refresh_cached_cfg();
         let sh = self.sh.clone();
-        let cfg = lock(&sh).cfg.clone();
+        let cfg = Arc::clone(&self.cfg);
         match c {
             Cmd::Apply(name) => match cfg.profiles.get(&name) {
                 Some(p) => {
@@ -770,15 +824,30 @@ impl Engine {
     /// Once per poll interval: process list -> start/stop detection, window rule.
     fn scan(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
-        let procs = match processes() {
-            Ok(p) => p,
-            Err(e) => return log(&sh, format!("process list failed: {e:#}")),
-        };
-        self.names = procs.iter().cloned().collect();
+
+        // Fast path: when a game is already active and no pending window rule needs scanning,
+        // verify the PID in O(1) instead of enumerating every process on the system.
+        if let Some(ref a) = self.active {
+            let needs_window_scan = a.entered && a.rule.window.is_some() && a.applies < 2;
+            if !needs_window_scan && pid_is_alive(a.pid) {
+                return;
+            }
+        }
+
+        if let Err(e) = processes_into(&mut self.procs_buf) {
+            return log(&sh, format!("process list failed: {e:#}"));
+        }
+        self.names.clear();
+        self.names.extend(
+            self.procs_buf
+                .iter()
+                .map(|(pid, name)| (*pid, name.clone())),
+        );
 
         if let Some(mut a) = self.active.take() {
             if !self.names.contains_key(&a.pid) {
-                if let Some((new_pid, _)) = procs
+                if let Some((new_pid, _)) = self
+                    .procs_buf
                     .iter()
                     .find(|(pid, n)| *pid != a.pid && n.eq_ignore_ascii_case(&a.exe))
                 {
@@ -805,7 +874,7 @@ impl Engine {
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     if a.applies < 2 && ready && again {
                         let mut candidate_pids = vec![a.pid];
-                        for (pid, name) in &procs {
+                        for (pid, name) in &self.procs_buf {
                             if *pid != a.pid && name.eq_ignore_ascii_case(&a.exe) {
                                 candidate_pids.push(*pid);
                             }
@@ -851,7 +920,8 @@ impl Engine {
 
         if let Some(mut au) = self.auto.take() {
             if !self.names.contains_key(&au.pid) {
-                if let Some((new_pid, _)) = procs
+                if let Some((new_pid, _)) = self
+                    .procs_buf
                     .iter()
                     .find(|(pid, n)| *pid != au.pid && n.eq_ignore_ascii_case(&au.exe))
                 {
@@ -878,11 +948,17 @@ impl Engine {
             }
         }
 
-        for r in cfg.rules.iter().filter(|r| r.enabled) {
-            if let Some((pid, _)) = procs.iter().find(|(_, n)| n.eq_ignore_ascii_case(&r.exe)) {
-                self.start(r, *pid, cfg);
-                return;
+        let matched = cfg.rules.iter().find_map(|r| {
+            if !r.enabled {
+                return None;
             }
+            self.procs_buf
+                .iter()
+                .find(|(_, n)| n.eq_ignore_ascii_case(&r.exe))
+                .map(|(pid, _)| (r, *pid))
+        });
+        if let Some((r, pid)) = matched {
+            self.start(r, pid, cfg);
         }
     }
 
@@ -956,11 +1032,17 @@ impl Engine {
         if let Some(mut au) = self.auto.take() {
             if cfg.fullscreen.restore_on_alt_tab {
                 if let Some((_, fpid)) = fg {
-                    let same_exe = fpid == au.pid
-                        || self
-                            .names
-                            .get(&fpid)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe));
+                    let same_exe = if fpid == au.pid {
+                        true
+                    } else if let Some(n) = self.names.get(&fpid) {
+                        n.eq_ignore_ascii_case(&au.exe)
+                    } else if let Some(n) = crate::sys::process_exe_name(fpid) {
+                        let m = n.eq_ignore_ascii_case(&au.exe);
+                        self.names.insert(fpid, n);
+                        m
+                    } else {
+                        false
+                    };
                     if same_exe {
                         au.pid = fpid;
                         au.away_since = None;
@@ -1086,22 +1168,18 @@ impl Engine {
     fn run(mut self) {
         self.recover();
         loop {
-            let observed_revision = lock(&self.sh).wake_revision;
-            self.sync_external_config();
+            self.refresh_cached_cfg();
             self.drain_cmds();
+            let observed_revision = self.observed_cfg_rev;
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
-            let watcher_enabled = lock(&self.sh).cfg.watcher_enabled;
-            if !watcher_enabled && tracked_work {
+            if !self.cfg.watcher_enabled && tracked_work {
                 self.clear_tracked_on_watcher_disabled();
             }
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
-            let cfg = {
-                let shared = lock(&self.sh);
-                should_scan_processes(&shared.cfg, tracked_work).then(|| shared.cfg.clone())
-            };
-            if let Some(cfg) = cfg {
+            let cfg = Arc::clone(&self.cfg);
+            if should_scan_processes(&cfg, tracked_work) {
                 let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
                 let due = self.last_scan.is_none()
                     || scan_elapsed >= Duration::from_millis(cfg.poll_ms.max(250));

@@ -122,17 +122,16 @@ fn sample_loop(sh: SharedRef, path: std::path::PathBuf) -> anyhow::Result<()> {
         };
         let elapsed = now.duration_since(previous_at);
         let elapsed_ticks = elapsed.as_nanos() as f64 / 100.0;
-        let labels = labels()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let mut rows: Vec<_> = current
-            .iter()
-            .filter_map(|(id, ticks)| {
-                let delta = ticks.checked_sub(*previous.get(id)?)?;
-                Some((*id, labels.get(id).copied().unwrap_or("other"), delta))
-            })
-            .collect();
+        let mut rows: Vec<_> = {
+            let labels = labels().lock().unwrap_or_else(|error| error.into_inner());
+            current
+                .iter()
+                .filter_map(|(id, ticks)| {
+                    let delta = ticks.checked_sub(*previous.get(id)?)?;
+                    Some((*id, labels.get(id).copied().unwrap_or("other"), delta))
+                })
+                .collect()
+        };
         rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.2));
         let total_ticks: u64 = rows.iter().map(|row| row.2).sum();
         let total_process_percent = if elapsed_ticks > 0.0 {
