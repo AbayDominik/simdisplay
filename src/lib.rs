@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod layout;
 pub mod sys;
 pub mod tray;
+pub mod updater;
 pub mod window;
 
 /// Call once at startup so all coordinates are physical pixels.

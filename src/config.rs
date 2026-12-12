@@ -16,9 +16,6 @@ fn yes() -> bool {
 fn delay_default() -> u64 {
     3000
 }
-fn default_restore_hotkey() -> String {
-    "Ctrl+Alt+Shift+R".into()
-}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -162,8 +159,12 @@ pub struct Config {
     /// Optional grace period after a focus change before restoring or reapplying a layout.
     pub alt_tab_delay_s: u32,
     /// Global emergency hotkey to restore displays (e.g. "Ctrl+Alt+Shift+R"). Empty = disabled.
-    #[serde(default = "default_restore_hotkey")]
+    #[serde(default)]
     pub restore_hotkey: String,
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub auto_update: bool,
     pub fullscreen: FullscreenCfg,
 }
 
@@ -178,7 +179,9 @@ impl Default for Config {
             start_hidden: false,
             launch_timeout_s: 180,
             alt_tab_delay_s: 1,
-            restore_hotkey: default_restore_hotkey(),
+            restore_hotkey: String::new(),
+            check_updates: true,
+            auto_update: false,
             fullscreen: FullscreenCfg::default(),
         }
     }
@@ -548,6 +551,11 @@ mod tests {
         assert!(rule.wants_revert());
     }
 
+    #[test]
+    fn default_hotkey_is_unbound() {
+        let c = Config::default();
+        assert!(c.restore_hotkey.is_empty() && c.check_updates && !c.auto_update);
+    }
     #[test]
     fn hotkey_parser_validates_modifiers_and_keys() {
         assert_eq!(

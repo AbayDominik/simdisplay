@@ -4,9 +4,11 @@ use sim_display::config::{self, Config, FullscreenRule, Language, Rule, WindowRu
 use sim_display::display::{self, MonitorState, Profile};
 use sim_display::engine::{self, Cmd, SharedRef};
 use sim_display::layout;
+use sim_display::updater::{self, ReleaseInfo};
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -251,6 +253,15 @@ struct App {
     sim_hz: u32,
     sim_w: u32,
     sim_h: u32,
+    sim_mixed: bool,
+    sim_side_w: u32,
+    sim_side_h: u32,
+    update_rx: Option<mpsc::Receiver<Result<Option<ReleaseInfo>, String>>>,
+    install_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    available_update: Option<ReleaseInfo>,
+    update_status: Option<String>,
+    update_in_progress: bool,
+    startup_update_checked: bool,
     rule_exe: String,
     rule_profile: String,
     rule_launch: String,
@@ -297,6 +308,15 @@ impl App {
             sim_hz: 240,
             sim_w: 1920,
             sim_h: 1080,
+            sim_mixed: false,
+            sim_side_w: 1920,
+            sim_side_h: 1080,
+            update_rx: None,
+            install_rx: None,
+            available_update: None,
+            update_status: None,
+            update_in_progress: false,
+            startup_update_checked: false,
             rule_exe: String::new(),
             rule_profile: String::new(),
             rule_launch: String::new(),
@@ -377,6 +397,85 @@ impl App {
             modify(sh, move |c| {
                 c.profiles.insert(profile.name.clone(), profile);
             });
+        }
+    }
+}
+
+impl App {
+    fn start_update_check(&mut self, silent: bool) {
+        if self.update_rx.is_some() || self.update_in_progress {
+            return;
+        }
+        if !silent {
+            self.update_status = Some("Checking for updates...".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_latest().map_err(|e| format!("{e:#}")));
+        });
+    }
+    fn start_update_install(&mut self, rel: ReleaseInfo) {
+        if self.update_in_progress {
+            return;
+        }
+        self.update_in_progress = true;
+        self.update_status = Some("Downloading and verifying update...".into());
+        engine::log(
+            &self.shared,
+            format!("downloading Sim Display v{}", rel.version),
+        );
+        let (tx, rx) = mpsc::channel();
+        self.install_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::download_and_install(&rel).map_err(|e| format!("{e:#}")));
+        });
+    }
+    fn poll_updater(&mut self, cfg: &Config, status: &str, tray_ok: bool) {
+        if !self.startup_update_checked && cfg.check_updates {
+            self.startup_update_checked = true;
+            self.start_update_check(true);
+        }
+        if let Some(res) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.update_rx = None;
+            match res {
+                Ok(Some(r)) => {
+                    engine::log(&self.shared, format!("update available: v{}", r.version));
+                    self.update_status = Some(format!("v{}", r.version));
+                    self.available_update = Some(r);
+                }
+                Ok(None) if self.update_status.as_deref() == Some("Checking for updates...") => {
+                    self.update_status = Some("Up to date".into());
+                }
+                Err(e) if self.update_status.as_deref() == Some("Checking for updates...") => {
+                    self.update_status = Some(format!("Update check failed: {e}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(rel) = self
+            .available_update
+            .clone()
+            .filter(|_| cfg.auto_update && !self.update_in_progress && status == "idle")
+        {
+            self.start_update_install(rel);
+        }
+        if let Some(res) = self.install_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.install_rx = None;
+            self.update_in_progress = false;
+            match res {
+                Ok(()) => {
+                    if tray_ok {
+                        tray::request_quit();
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    engine::log(&self.shared, format!("update failed: {e}"));
+                    self.update_status = Some(format!("Update failed: {e}"));
+                }
+            }
         }
     }
 }
@@ -565,6 +664,18 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
+            self.poll_updater(&cfg, &status, tray_ok);
+            if let Some(rel) = self.available_update.clone() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(116, 190, 145), format!("{}: v{}", i18n::text(language, "Update available"), rel.version));
+                        if self.update_in_progress { ui.label(i18n::text(language, "Downloading and verifying update...")); } else {
+                            if ui.button(i18n::text(language, "Update now")).clicked() { self.start_update_install(rel); }
+                            if ui.button(i18n::text(language, "Dismiss")).clicked() { self.available_update = None; }
+                        }
+                    });
+                });
+            }
 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if self.page == Page::Overview {
@@ -760,6 +871,14 @@ impl eframe::App for App {
                         }
                         self.startup_on = sys::startup_enabled();
                     }
+                    let mut cu = cfg.check_updates;
+                    if ui.checkbox(&mut cu, i18n::text(language, "Check for updates on startup")).changed() { modify(&sh, |c| c.check_updates = cu); }
+                    let mut au = cfg.auto_update;
+                    if ui.checkbox(&mut au, i18n::text(language, "Automatically install updates when idle")).changed() { modify(&sh, |c| c.auto_update = au); }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(self.update_rx.is_none() && !self.update_in_progress, egui::Button::new(i18n::text(language, "Check for updates now"))).clicked() { self.start_update_check(false); }
+                        if let Some(m) = &self.update_status { ui.label(m); } else { ui.small(format!("v{}", updater::CURRENT_VERSION)); }
+                    });
                     ui.horizontal(|ui| {
                         ui.label(i18n::text(language, "Emergency restore hotkey"))
                             .on_hover_text(i18n::text(
@@ -1195,24 +1314,21 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.label(i18n::text(language, "Triple profile"));
                         ui.text_edit_singleline(&mut self.sim_name);
+                        ui.checkbox(&mut self.sim_mixed, i18n::text(language, "Mixed resolution"));
+                        if self.sim_mixed { ui.label(i18n::text(language, "Center")); }
                         ui.add(egui::DragValue::new(&mut self.sim_w).range(640..=7680));
                         ui.label("x");
                         ui.add(egui::DragValue::new(&mut self.sim_h).range(480..=4320));
+                        if self.sim_mixed {
+                            ui.label(i18n::text(language, "Sides"));
+                            ui.add(egui::DragValue::new(&mut self.sim_side_w).range(640..=7680));
+                            ui.label("x");
+                            ui.add(egui::DragValue::new(&mut self.sim_side_h).range(480..=4320));
+                        }
                         ui.add(egui::DragValue::new(&mut self.sim_hz).suffix(" Hz").range(30..=500));
-                        if ui.button(i18n::text(language, "Create triple from current monitors")).clicked()
-                            && !self.sim_name.trim().is_empty()
-                        {
-                            match display::sim_triple(
-                                self.sim_name.trim(),
-                                self.sim_w,
-                                self.sim_h,
-                                self.sim_hz,
-                            ) {
-                                Ok(p) => {
-                                    self.save_or_confirm_profile(&sh, &cfg, p);
-                                }
-                                Err(e) => engine::log(&sh, format!("triple failed: {e:#}")),
-                            }
+                        if ui.button(i18n::text(language, "Create triple from current monitors")).clicked() && !self.sim_name.trim().is_empty() {
+                            let res = if self.sim_mixed { display::sim_triple_mixed(self.sim_name.trim(), self.sim_w, self.sim_h, self.sim_side_w, self.sim_side_h, self.sim_hz) } else { display::sim_triple(self.sim_name.trim(), self.sim_w, self.sim_h, self.sim_hz) };
+                            match res { Ok(p) => self.save_or_confirm_profile(&sh, &cfg, p), Err(e) => engine::log(&sh, format!("triple failed: {e:#}")) }
                         }
                     });
                     ui.label(i18n::text(language, "Tip: capture 'desktop' first, while your normal layout is active, then create the triple."));
