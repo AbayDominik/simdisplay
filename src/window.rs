@@ -141,7 +141,9 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
                 bail!("could not remove the game window frame");
             }
         }
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         if let Err(position_error) = SetWindowPos(
             hwnd,
             HWND::default(),

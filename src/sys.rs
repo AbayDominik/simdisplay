@@ -4,21 +4,28 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::{thread, time::Duration};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE,
-    WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
+    HWND, LPARAM, TRUE, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WINDOW_TITLE: &str = "Sim Display";
 const TASK: &str = "SimDisplay";
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -133,6 +140,14 @@ unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 fn find_own_window() -> Option<HWND> {
+    let cached = MAIN_HWND.load(Ordering::Relaxed);
+    if cached != 0 {
+        let hwnd = HWND(cached as *mut c_void);
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            return Some(hwnd);
+        }
+        MAIN_HWND.store(0, Ordering::Relaxed);
+    }
     let mut f = Find {
         pid: std::process::id(),
         title: WINDOW_TITLE.encode_utf16().collect(),
@@ -140,6 +155,9 @@ fn find_own_window() -> Option<HWND> {
     };
     unsafe {
         let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find as isize));
+    }
+    if let Some(hwnd) = f.found {
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     }
     f.found
 }
@@ -245,37 +263,53 @@ fn ok(cmd: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn run_key_has_task(output: &str) -> bool {
-    output.lines().any(|line| {
-        line.split_whitespace()
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(TASK))
-    })
+fn has_run_entry() -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_QUERY_VALUE, &mut key).is_err() {
+            return false;
+        }
+        let mut size = 0u32;
+        let exists =
+            RegQueryValueExW(key, RUN_VALUE_NAME, None, None, None, Some(&mut size)).is_ok();
+        let _ = RegCloseKey(key);
+        exists
+    }
+}
+
+fn set_run_entry(cmdline: &str) -> Result<()> {
+    let wide_val = wide(cmdline);
+    let bytes =
+        unsafe { std::slice::from_raw_parts(wide_val.as_ptr().cast::<u8>(), wide_val.len() * 2) };
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key)
+            .ok()
+            .map_err(|e| anyhow!("reg open failed: {e}"))?;
+        let res = RegSetValueExW(key, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).ok();
+        let _ = RegCloseKey(key);
+        res.map_err(|e| anyhow!("reg write failed: {e}"))
+    }
 }
 
 fn remove_run_entry() -> Result<()> {
-    let query = run_quiet("reg", &["query", RUN_KEY])?;
-    if !query.status.success() {
-        bail!(
-            "reg query failed: {}",
-            String::from_utf8_lossy(&query.stderr).trim()
-        );
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key).is_err() {
+            return Ok(());
+        }
+        let status = RegDeleteValueW(key, RUN_VALUE_NAME);
+        let _ = RegCloseKey(key);
+        if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            status.ok().map_err(|e| anyhow!("reg delete failed: {e}"))
+        }
     }
-    if !run_key_has_task(&String::from_utf8_lossy(&query.stdout)) {
-        return Ok(());
-    }
-    let output = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"])?;
-    if !output.status.success() {
-        bail!(
-            "reg delete failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 pub fn startup_enabled() -> bool {
-    ok("schtasks", &["/Query", "/TN", TASK]) || ok("reg", &["query", RUN_KEY, "/v", TASK])
+    has_run_entry() || ok("schtasks", &["/Query", "/TN", TASK])
 }
 
 /// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
@@ -301,18 +335,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
             remove_run_entry()?;
             Ok("will start with Windows as administrator (no UAC prompt)".into())
         } else {
-            let o = run_quiet(
-                "reg",
-                &[
-                    "add", RUN_KEY, "/v", TASK, "/t", "REG_SZ", "/d", &cmdline, "/f",
-                ],
-            )?;
-            if !o.status.success() {
-                bail!(
-                    "reg add failed: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                );
-            }
+            set_run_entry(&cmdline)?;
             Ok("will start with Windows (normal user; restart as admin and re-tick for admin start)".into())
         }
     } else {
@@ -353,25 +376,15 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
         if len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        std::path::Path::new(&full)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_key_parser_matches_only_the_exact_value_name() {
-        assert!(run_key_has_task(
-            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplay    REG_SZ    \"C:\\\\Sim Display.exe\" --tray\n"
-        ));
-        assert!(!run_key_has_task(
-            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplayBackup    REG_SZ    \"C:\\\\backup.exe\"\n"
-        ));
+        let slice = &buf[..len as usize];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+            .map_or(0, |idx| idx + 1);
+        let file_slice = &slice[start..];
+        if file_slice.is_empty() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(file_slice).to_ascii_lowercase())
     }
 }

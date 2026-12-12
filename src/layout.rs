@@ -125,6 +125,7 @@ pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
 /// (refresh may differ by 1 Hz because Windows rounds 239.76 etc.).
 pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
     !wanted.is_empty()
+        && current.len() == wanted.len()
         && wanted.iter().all(|w| {
             current.iter().any(|c| {
                 c.device_path == w.device_path
