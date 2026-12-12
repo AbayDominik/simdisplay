@@ -1,9 +1,13 @@
-use anyhow::{anyhow, bail, Context, Result};
+#[cfg(windows)]
+use anyhow::anyhow;
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/AbayDominik/simdisplay/releases/latest";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -12,6 +16,7 @@ pub struct ReleaseInfo {
     pub portable_url: Option<String>,
     pub checksums_url: Option<String>,
 }
+
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let core = v
         .trim()
@@ -26,9 +31,38 @@ pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     );
     p.next().is_none().then_some(out)
 }
+
 pub fn is_newer_version(cur: &str, cand: &str) -> bool {
     matches!((parse_semver(cur), parse_semver(cand)), (Some(a), Some(b)) if b > a)
 }
+
+fn marker_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sim-display")
+}
+
+fn write_post_update_marker_in(dir: &Path, version: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let clean = version.trim().trim_start_matches(['v', 'V']);
+    std::fs::write(dir.join("updated_version.txt"), clean)?;
+    Ok(())
+}
+
+fn take_post_update_banner_in(dir: &Path, current_version: &str) -> Option<String> {
+    let path = dir.join("updated_version.txt");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let recorded = raw.trim().trim_start_matches(['v', 'V']);
+    let current = current_version.trim().trim_start_matches(['v', 'V']);
+    (!recorded.is_empty() && recorded == current).then(|| recorded.to_string())
+}
+
+pub fn take_post_update_banner() -> Option<String> {
+    take_post_update_banner_in(&marker_dir(), CURRENT_VERSION)
+}
+
 pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
     let root: Value = serde_json::from_str(json_str).context("invalid GitHub release JSON")?;
     let tag = root
@@ -63,6 +97,7 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
         checksums_url,
     })
 }
+
 pub fn parse_sha256_for_asset(text: &str, filename: &str) -> Option<String> {
     for line in text.trim_start_matches('\u{feff}').lines() {
         let mut p = line.split_whitespace();
@@ -82,15 +117,19 @@ pub fn parse_sha256_for_asset(text: &str, filename: &str) -> Option<String> {
     }
     None
 }
+
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
     const NO_WIN: u32 = 0x0800_0000;
+
     fn esc(s: &str) -> String {
         s.replace('\'', "''")
     }
+
     fn ps(script: &str) -> Result<String> {
         let o = Command::new("powershell.exe")
             .args([
@@ -109,35 +148,105 @@ mod win {
         }
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     }
+
     pub fn fetch(url: &str) -> Result<String> {
-        ps(&format!("$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='sim-display/{CURRENT_VERSION}';'Accept'='application/vnd.github+json'}} -Uri '{}';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$s=if($r.Content -is [byte[]]){{[System.Text.Encoding]::UTF8.GetString($r.Content)}}else{{$r.Content}};Write-Output $s", esc(url)))
+        ps(&format!(
+            "$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='sim-display/{CURRENT_VERSION}';'Accept'='application/vnd.github+json'}} -Uri '{}';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$s=if($r.Content -is [byte[]]){{[System.Text.Encoding]::UTF8.GetString($r.Content)}}else{{$r.Content}};Write-Output $s",
+            esc(url)
+        ))
     }
+
     pub fn dl(url: &str, dest: &Path, sha: Option<&str>) -> Result<()> {
-        let chk = sha.map(|h| format!("$a=(Get-FileHash -Algorithm SHA256 -Path '{}').Hash.ToLowerInvariant();if($a -ne '{}'){{throw 'SHA-256 mismatch'}};", esc(&dest.to_string_lossy()), esc(h))).unwrap_or_default();
-        ps(&format!("$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}';{chk}", esc(url), esc(&dest.to_string_lossy())))?;
+        let chk = sha
+            .map(|h| {
+                format!(
+                    "$a=(Get-FileHash -Algorithm SHA256 -Path '{}').Hash.ToLowerInvariant();if($a -ne '{}'){{throw 'SHA-256 mismatch'}};",
+                    esc(&dest.to_string_lossy()),
+                    esc(h)
+                )
+            })
+            .unwrap_or_default();
+        ps(&format!(
+            "$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}';{chk}",
+            esc(url),
+            esc(&dest.to_string_lossy())
+        ))?;
         Ok(())
     }
-    pub fn run_setup(p: &Path) -> Result<()> {
-        Command::new(p)
-            .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
-            .spawn()
-            .context("launch installer")?;
-        Ok(())
-    }
-    pub fn run_zip(zip: &Path, stage: &Path) -> Result<()> {
-        let ext = stage.join("ext");
-        ps(&format!("$ProgressPreference='SilentlyContinue';Expand-Archive -Force -Path '{}' -DestinationPath '{}'", esc(&zip.to_string_lossy()), esc(&ext.to_string_lossy())))?;
+
+    pub fn run_setup(setup: &Path, stage: &Path, reopen_gui: bool) -> Result<()> {
         let exe = std::env::current_exe()?;
-        let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
-        let cmd = stage.join("upd.cmd");
-        std::fs::write(&cmd, format!("@echo off\r\nset /a tries=0\r\n:waitloop\r\ntasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\nif not errorlevel 1 (set /a tries+=1 & if %tries% GEQ 30 exit /b 1 & ping -n 2 127.0.0.1 >NUL & goto waitloop) > nul\r\nxcopy /E /Y /I \"{src}\\*\" \"{dst}\" > nul\r\nstart \"\" \"{exe}\"\r\nrmdir /S /Q \"{stage}\" > nul 2>&1\r\n", src=ext.display(), dst=dir.display(), exe=exe.display(), stage=stage.display()))?;
+        let flag = if reopen_gui { "--reopen" } else { "--tray" };
+        let cmd = stage.join("upd-setup.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             set /a tries=0\r\n\
+             :waitloop\r\n\
+             tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
+             if errorlevel 1 goto install\r\n\
+             set /a tries+=1\r\n\
+             if %tries% GEQ 40 exit /b 1\r\n\
+             ping -n 2 127.0.0.1 >NUL\r\n\
+             goto waitloop\r\n\
+             :install\r\n\
+             \"{setup}\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
+             if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
+             rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
+            setup = setup.display(),
+            exe = exe.display(),
+            flag = flag,
+            stage = stage.display(),
+        );
+        std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
             .creation_flags(NO_WIN)
-            .spawn()?;
+            .spawn()
+            .context("launch update helper")?;
+        Ok(())
+    }
+
+    pub fn run_zip(zip: &Path, stage: &Path, reopen_gui: bool) -> Result<()> {
+        let ext = stage.join("ext");
+        ps(&format!(
+            "$ProgressPreference='SilentlyContinue';Expand-Archive -Force -Path '{}' -DestinationPath '{}'",
+            esc(&zip.to_string_lossy()),
+            esc(&ext.to_string_lossy())
+        ))?;
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
+        let flag = if reopen_gui { "--reopen" } else { "--tray" };
+        let cmd = stage.join("upd.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             set /a tries=0\r\n\
+             :waitloop\r\n\
+             tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
+             if errorlevel 1 goto copyfiles\r\n\
+             set /a tries+=1\r\n\
+             if %tries% GEQ 40 exit /b 1\r\n\
+             ping -n 2 127.0.0.1 >NUL\r\n\
+             goto waitloop\r\n\
+             :copyfiles\r\n\
+             xcopy /E /Y /I \"{src}\\*\" \"{dst}\" >NUL\r\n\
+             if exist \"{exe}\" start \"\" \"{exe}\" {flag}\r\n\
+             rmdir /S /Q \"{stage}\" >NUL 2>&1\r\n",
+            src = ext.display(),
+            dst = dir.display(),
+            exe = exe.display(),
+            flag = flag,
+            stage = stage.display(),
+        );
+        std::fs::write(&cmd, script)?;
+        Command::new("cmd.exe")
+            .args(["/C", &cmd.to_string_lossy()])
+            .creation_flags(NO_WIN)
+            .spawn()
+            .context("launch portable update helper")?;
         Ok(())
     }
 }
+
 pub fn check_latest() -> Result<Option<ReleaseInfo>> {
     #[cfg(windows)]
     {
@@ -149,7 +258,8 @@ pub fn check_latest() -> Result<Option<ReleaseInfo>> {
         Ok(None)
     }
 }
-pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
+
+pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
     #[cfg(windows)]
     {
         let stage = std::env::temp_dir().join(format!("sim-display-update-{}", rel.version));
@@ -182,7 +292,8 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
                         .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?,
                 ),
             )?;
-            return win::run_setup(&d);
+            let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
+            return win::run_setup(&d, &stage, reopen_gui);
         }
         if let Some(u) = rel.portable_url.as_deref() {
             let d = stage.join("sim-display-portable-windows-x64.zip");
@@ -194,27 +305,47 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
                         .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?,
                 ),
             )?;
-            return win::run_zip(&d, &stage);
+            let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
+            return win::run_zip(&d, &stage, reopen_gui);
         }
         bail!("release {} has no Windows assets", rel.tag)
     }
     #[cfg(not(windows))]
     {
-        let _ = rel;
+        let _ = (rel, reopen_gui);
         bail!("Windows only")
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn updater_parses_semver_and_sha() {
         assert!(is_newer_version("0.4.0", "v0.5.0") && !is_newer_version("0.5.0", "v0.5.0"));
-        let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/sim-display-setup.exe
-";
+        let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/sim-display-setup.exe\n";
         assert_eq!(
             parse_sha256_for_asset(sum, "sim-display-setup.exe").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn post_update_banner_marker_consumes_once_on_matching_version() {
+        let dir =
+            std::env::temp_dir().join(format!("sim-display-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_post_update_marker_in(&dir, "v0.6.3").unwrap();
+        assert_eq!(take_post_update_banner_in(&dir, "0.6.2"), None);
+        assert_eq!(take_post_update_banner_in(&dir, "0.6.3"), None);
+
+        write_post_update_marker_in(&dir, "0.6.3").unwrap();
+        assert_eq!(
+            take_post_update_banner_in(&dir, "0.6.3").as_deref(),
+            Some("0.6.3")
+        );
+        assert_eq!(take_post_update_banner_in(&dir, "0.6.3"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,21 +8,186 @@ use sim_display::updater::{self, ReleaseInfo};
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const HIDDEN_REPAINT_FALLBACK: Duration = Duration::from_secs(24 * 60 * 60);
+const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-fn idle_repaint_interval(visible: bool, focused: bool) -> Duration {
+fn idle_repaint_interval(visible: bool, focused: bool) -> Option<Duration> {
     if !visible {
-        HIDDEN_REPAINT_FALLBACK
+        None
     } else if focused {
-        Duration::from_secs(5)
+        Some(Duration::from_secs(5))
     } else {
-        Duration::from_secs(10)
+        Some(Duration::from_secs(10))
     }
+}
+
+struct UpdateShared {
+    check_now: bool,
+    install_req: Option<(ReleaseInfo, bool)>,
+    checking: bool,
+    installing: bool,
+    available: Option<ReleaseInfo>,
+    status: Option<String>,
+    startup_checked: bool,
+}
+
+type UpdateHandle = Arc<(Mutex<UpdateShared>, Condvar)>;
+
+fn new_update_handle() -> UpdateHandle {
+    Arc::new((
+        Mutex::new(UpdateShared {
+            check_now: false,
+            install_req: None,
+            checking: false,
+            installing: false,
+            available: None,
+            status: None,
+            startup_checked: false,
+        }),
+        Condvar::new(),
+    ))
+}
+
+fn spawn_update_worker(
+    shared: SharedRef,
+    tray_ok: Arc<AtomicBool>,
+    gui_context: Arc<Mutex<Option<egui::Context>>>,
+    updates: UpdateHandle,
+) {
+    std::thread::spawn(move || {
+        sim_display::cpu_diag::register_current_thread("updater");
+        let (lock, cvar) = &*updates;
+        {
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cvar.wait_timeout(st, Duration::from_secs(3));
+        }
+        loop {
+            let (check_updates, auto_update, language, is_idle) = {
+                let g = engine::lock(&shared);
+                (
+                    g.cfg.check_updates,
+                    g.cfg.auto_update,
+                    g.cfg.language,
+                    g.status == "idle",
+                )
+            };
+
+            let (do_install, do_check, silent) = {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(req) = st.install_req.take() {
+                    st.installing = true;
+                    st.status = Some("Downloading and verifying update...".into());
+                    (Some(req), false, false)
+                } else if st.check_now {
+                    st.check_now = false;
+                    st.checking = true;
+                    st.status = Some("Checking for updates...".into());
+                    (None, true, false)
+                } else if !st.startup_checked && check_updates {
+                    st.startup_checked = true;
+                    st.checking = true;
+                    (None, true, true)
+                } else if let Some(rel) = st.available.clone().filter(|_| auto_update && is_idle) {
+                    st.installing = true;
+                    st.status = Some("Downloading and verifying update...".into());
+                    (Some((rel, sys::main_window_visible())), false, false)
+                } else {
+                    (None, false, false)
+                }
+            };
+
+            if let Some((rel, reopen_gui)) = do_install {
+                engine::log(&shared, format!("downloading Sim Display v{}", rel.version));
+                match updater::download_and_install(&rel, reopen_gui) {
+                    Ok(()) => {
+                        if tray_ok.load(Ordering::Relaxed) {
+                            tray::request_quit();
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        engine::log(&shared, format!("update failed: {e:#}"));
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.installing = false;
+                        st.status =
+                            Some(format!("{}: {e:#}", i18n::text(language, "Update failed")));
+                    }
+                }
+                if sys::main_window_visible() {
+                    if let Some(ctx) = gui_context
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+                continue;
+            }
+
+            if do_check {
+                let res = updater::check_latest().map_err(|e| format!("{e:#}"));
+                let mut auto_rel = None;
+                {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.checking = false;
+                    match res {
+                        Ok(Some(rel)) => {
+                            engine::log(&shared, format!("update available: v{}", rel.version));
+                            st.status = Some(format!("v{}", rel.version));
+                            st.available = Some(rel.clone());
+                            if auto_update && engine::lock(&shared).status == "idle" {
+                                auto_rel = Some(rel);
+                            }
+                        }
+                        Ok(None) => {
+                            if !silent {
+                                st.status = Some("Up to date".into());
+                            }
+                        }
+                        Err(e) => {
+                            if !silent {
+                                st.status = Some(format!(
+                                    "{}: {e}",
+                                    i18n::text(language, "Update check failed")
+                                ));
+                            }
+                        }
+                    }
+                }
+                if sys::main_window_visible() {
+                    if let Some(ctx) = gui_context
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+                if let Some(rel) = auto_rel {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.install_req = Some((rel, sys::main_window_visible()));
+                    continue;
+                }
+            }
+
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.install_req.is_some() || st.check_now {
+                continue;
+            }
+            let (next_st, timeout) = cvar
+                .wait_timeout(st, PERIODIC_UPDATE_CHECK_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if timeout.timed_out() && check_updates {
+                st.startup_checked = false;
+            }
+        }
+    });
 }
 
 fn pick_executable(language: Language) -> Option<std::path::PathBuf> {
@@ -265,12 +430,8 @@ struct App {
     sim_mixed: bool,
     sim_side_w: u32,
     sim_side_h: u32,
-    update_rx: Option<mpsc::Receiver<Result<Option<ReleaseInfo>, String>>>,
-    install_rx: Option<mpsc::Receiver<Result<(), String>>>,
-    available_update: Option<ReleaseInfo>,
-    update_status: Option<String>,
-    update_in_progress: bool,
-    startup_update_checked: bool,
+    updates: UpdateHandle,
+    just_updated_version: Option<String>,
     rule_exe: String,
     rule_profile: String,
     rule_launch: String,
@@ -293,7 +454,8 @@ impl App {
     fn new(
         shared: SharedRef,
         tray_ok: Arc<AtomicBool>,
-        startup_update: Option<ReleaseInfo>,
+        updates: UpdateHandle,
+        just_updated_version: Option<String>,
     ) -> Self {
         let monitors = match display::capture() {
             Ok(monitors) => monitors,
@@ -313,10 +475,6 @@ impl App {
             )
         };
         let hotkey_draft = cached_cfg.restore_hotkey.clone();
-        let update_status = startup_update
-            .as_ref()
-            .map(|rel| format!("v{}", rel.version));
-        let startup_update_checked = startup_update.is_some();
         App {
             shared,
             tray_ok,
@@ -344,12 +502,8 @@ impl App {
             sim_mixed: false,
             sim_side_w: 1920,
             sim_side_h: 1080,
-            update_rx: None,
-            install_rx: None,
-            available_update: startup_update,
-            update_status,
-            update_in_progress: false,
-            startup_update_checked,
+            updates,
+            just_updated_version,
             rule_exe: String::new(),
             rule_profile: String::new(),
             rule_launch: String::new(),
@@ -437,92 +591,24 @@ impl App {
 }
 
 impl App {
-    fn start_update_check(&mut self, silent: bool) {
-        if self.update_rx.is_some() || self.update_in_progress {
+    fn request_update_check(&self) {
+        let (lock, cvar) = &*self.updates;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.checking || st.installing {
             return;
         }
-        if !silent {
-            self.update_status = Some("Checking for updates...".into());
-        }
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(updater::check_latest().map_err(|e| format!("{e:#}")));
-        });
+        st.check_now = true;
+        cvar.notify_all();
     }
-    fn start_update_install(&mut self, rel: ReleaseInfo) {
-        if self.update_in_progress {
+
+    fn request_update_install(&self, rel: ReleaseInfo) {
+        let (lock, cvar) = &*self.updates;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.installing {
             return;
         }
-        self.update_in_progress = true;
-        self.update_status = Some("Downloading and verifying update...".into());
-        engine::log(
-            &self.shared,
-            format!("downloading Sim Display v{}", rel.version),
-        );
-        let (tx, rx) = mpsc::channel();
-        self.install_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(updater::download_and_install(&rel).map_err(|e| format!("{e:#}")));
-        });
-    }
-    fn poll_updater(
-        &mut self,
-        check_updates: bool,
-        auto_update: bool,
-        language: Language,
-        is_idle: bool,
-        tray_ok: bool,
-    ) {
-        if !self.startup_update_checked && check_updates {
-            self.startup_update_checked = true;
-            self.start_update_check(true);
-        }
-        if let Some(res) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.update_rx = None;
-            match res {
-                Ok(Some(r)) => {
-                    engine::log(&self.shared, format!("update available: v{}", r.version));
-                    self.update_status = Some(format!("v{}", r.version));
-                    self.available_update = Some(r);
-                }
-                Ok(None) if self.update_status.as_deref() == Some("Checking for updates...") => {
-                    self.update_status = Some("Up to date".into());
-                }
-                Err(e) if self.update_status.as_deref() == Some("Checking for updates...") => {
-                    self.update_status = Some(format!(
-                        "{}: {e}",
-                        i18n::text(language, "Update check failed")
-                    ));
-                }
-                _ => {}
-            }
-        }
-        if let Some(rel) = self
-            .available_update
-            .clone()
-            .filter(|_| auto_update && !self.update_in_progress && is_idle)
-        {
-            self.start_update_install(rel);
-        }
-        if let Some(res) = self.install_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.install_rx = None;
-            self.update_in_progress = false;
-            match res {
-                Ok(()) => {
-                    if tray_ok {
-                        tray::request_quit();
-                        std::thread::sleep(Duration::from_millis(120));
-                    }
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    engine::log(&self.shared, format!("update failed: {e}"));
-                    self.update_status =
-                        Some(format!("{}: {e}", i18n::text(language, "Update failed")));
-                }
-            }
-        }
+        st.install_req = Some((rel, true));
+        cvar.notify_all();
     }
 }
 
@@ -565,22 +651,6 @@ impl eframe::App for App {
                 self.closing_to_tray = true;
                 let _ = sys::trim_working_set();
             }
-            let (check_updates, auto_update, language, is_idle) = {
-                let g = engine::lock(&self.shared);
-                (
-                    g.cfg.check_updates,
-                    g.cfg.auto_update,
-                    g.cfg.language,
-                    g.status == "idle",
-                )
-            };
-            self.poll_updater(check_updates, auto_update, language, is_idle, tray_ok);
-            let delay = if self.update_rx.is_some() || self.install_rx.is_some() {
-                Duration::from_millis(200)
-            } else {
-                HIDDEN_REPAINT_FALLBACK
-            };
-            ctx.request_repaint_after(delay);
             return;
         }
 
@@ -601,7 +671,9 @@ impl eframe::App for App {
         }
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        ctx.request_repaint_after(idle_repaint_interval(visible, focused));
+        if let Some(interval) = idle_repaint_interval(visible, focused) {
+            ctx.request_repaint_after(interval);
+        }
 
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
@@ -748,20 +820,53 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
-            self.poll_updater(
-                self.cached_cfg.check_updates,
-                self.cached_cfg.auto_update,
-                language,
-                self.cached_status == "idle",
-                tray_ok,
-            );
-            if let Some(rel) = self.available_update.clone() {
+            if let Some(ver) = self.just_updated_version.clone() {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(24, 52, 42))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 176, 132)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let msg = i18n::text(language, "Updated to v{}").replace("{}", &ver);
+                            ui.colored_label(
+                                egui::Color32::from_rgb(132, 224, 174),
+                                format!("✓ {msg}"),
+                            );
+                            if ui.button(i18n::text(language, "Dismiss")).clicked() {
+                                self.just_updated_version = None;
+                            }
+                        });
+                    });
+            }
+            let (available_update, update_checking, update_installing, update_status) = {
+                let st = self.updates.0.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.available.clone(),
+                    st.checking,
+                    st.installing,
+                    st.status.clone(),
+                )
+            };
+            if let Some(rel) = available_update {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(116, 190, 145), format!("{}: v{}", i18n::text(language, "Update available"), rel.version));
-                        if self.update_in_progress { ui.label(i18n::text(language, "Downloading and verifying update...")); } else {
-                            if ui.button(i18n::text(language, "Update now")).clicked() { self.start_update_install(rel); }
-                            if ui.button(i18n::text(language, "Dismiss")).clicked() { self.available_update = None; }
+                        ui.colored_label(
+                            egui::Color32::from_rgb(116, 190, 145),
+                            format!(
+                                "{}: v{}",
+                                i18n::text(language, "Update available"),
+                                rel.version
+                            ),
+                        );
+                        if update_installing {
+                            ui.label(i18n::text(language, "Downloading and verifying update..."));
+                        } else {
+                            if ui.button(i18n::text(language, "Update now")).clicked() {
+                                self.request_update_install(rel);
+                            }
+                            if ui.button(i18n::text(language, "Dismiss")).clicked() {
+                                let mut st = self.updates.0.lock().unwrap_or_else(|e| e.into_inner());
+                                st.available = None;
+                            }
                         }
                     });
                 });
@@ -962,12 +1067,50 @@ impl eframe::App for App {
                         self.startup_on = sys::startup_enabled();
                     }
                     let mut cu = self.cached_cfg.check_updates;
-                    if ui.checkbox(&mut cu, i18n::text(language, "Check for updates on startup")).changed() { modify(&sh, |c| c.check_updates = cu); }
+                    if ui.checkbox(&mut cu, i18n::text(language, "Check for updates on startup")).changed() {
+                        modify(&sh, |c| c.check_updates = cu);
+                        if cu {
+                            let (lock, cvar) = &*self.updates;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.startup_checked = false;
+                            cvar.notify_all();
+                        }
+                    }
                     let mut au = self.cached_cfg.auto_update;
-                    if ui.checkbox(&mut au, i18n::text(language, "Automatically install updates when idle")).changed() { modify(&sh, |c| c.auto_update = au); }
+                    if ui.checkbox(&mut au, i18n::text(language, "Automatically install updates when idle")).changed() {
+                        modify(&sh, |c| c.auto_update = au);
+                        if au {
+                            self.updates.1.notify_all();
+                        }
+                    }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(self.update_rx.is_none() && !self.update_in_progress, egui::Button::new(i18n::text(language, "Check for updates now"))).clicked() { self.start_update_check(false); }
-                        if let Some(m) = &self.update_status { ui.label(m); } else { ui.small(format!("v{}", updater::CURRENT_VERSION)); }
+                        if ui
+                            .add_enabled(
+                                !update_checking && !update_installing,
+                                egui::Button::new(i18n::text(language, "Check for updates now")),
+                            )
+                            .clicked()
+                        {
+                            self.request_update_check();
+                        }
+                        if let Some(m) = &update_status {
+                            ui.label(i18n::text(language, match m.as_str() {
+                                "Checking for updates..." => "Checking for updates...",
+                                "Downloading and verifying update..." => "Downloading and verifying update...",
+                                "Up to date" => "Up to date",
+                                _ => "",
+                            }));
+                            if !matches!(
+                                m.as_str(),
+                                "Checking for updates..."
+                                    | "Downloading and verifying update..."
+                                    | "Up to date"
+                            ) {
+                                ui.label(m);
+                            }
+                        } else {
+                            ui.small(format!("v{}", updater::CURRENT_VERSION));
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label(i18n::text(language, "Emergency restore hotkey"))
@@ -2002,43 +2145,12 @@ fn park_in_tray(tray_ok: &AtomicBool) {
     }
 }
 
-fn spawn_headless_update_check(
-    shared: SharedRef,
-    tray_ok: Arc<AtomicBool>,
-    startup_update: Arc<std::sync::Mutex<Option<ReleaseInfo>>>,
-) {
-    let (check_updates, auto_update) = {
-        let g = engine::lock(&shared);
-        (g.cfg.check_updates, g.cfg.auto_update)
-    };
-    if !check_updates {
-        return;
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(),
+        width: 64,
+        height: 64,
     }
-    std::thread::spawn(move || {
-        let Ok(Some(rel)) = updater::check_latest() else {
-            return;
-        };
-        engine::log(&shared, format!("update available: v{}", rel.version));
-        let should_auto_install = auto_update && engine::lock(&shared).status == "idle";
-        if should_auto_install {
-            engine::log(&shared, format!("downloading Sim Display v{}", rel.version));
-            match updater::download_and_install(&rel) {
-                Ok(()) => {
-                    if tray_ok.load(Ordering::Relaxed) {
-                        tray::request_quit();
-                        std::thread::sleep(Duration::from_millis(120));
-                    }
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    engine::log(&shared, format!("update failed: {e:#}"));
-                }
-            }
-        }
-        *startup_update
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(rel);
-    });
 }
 
 fn main() -> Result<(), eframe::Error> {
@@ -2055,6 +2167,10 @@ fn main() -> Result<(), eframe::Error> {
     }
 
     let shared = engine::new_shared();
+    let just_updated_version = updater::take_post_update_banner();
+    if let Some(ver) = &just_updated_version {
+        engine::log(&shared, format!("updated to v{ver}"));
+    }
     let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     engine::spawn(shared.clone());
     let tray_ok = Arc::new(AtomicBool::new(false));
@@ -2066,9 +2182,15 @@ fn main() -> Result<(), eframe::Error> {
         gui_context.clone(),
         tray_gate.clone(),
     );
+    let updates = new_update_handle();
+    spawn_update_worker(
+        shared.clone(),
+        tray_ok.clone(),
+        gui_context.clone(),
+        updates.clone(),
+    );
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
-    let startup_update = Arc::new(std::sync::Mutex::new(None));
     if start_hidden {
         let (lock, cvar) = &*tray_gate;
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -2087,7 +2209,6 @@ fn main() -> Result<(), eframe::Error> {
         }
         if state.boot == tray::TrayBoot::Ready && !state.gui_open_requested {
             drop(state);
-            spawn_headless_update_check(shared.clone(), tray_ok.clone(), startup_update.clone());
             let _ = sys::trim_working_set();
             let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
             while !state.gui_open_requested {
@@ -2096,16 +2217,12 @@ fn main() -> Result<(), eframe::Error> {
         }
     }
 
-    let initial_update = startup_update
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 820.0])
             .with_min_inner_size([640.0, 480.0])
             .with_visible(true)
+            .with_icon(app_icon())
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
@@ -2122,7 +2239,12 @@ fn main() -> Result<(), eframe::Error> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(shared, tray_ok_for_app, initial_update)))
+            Ok(Box::new(App::new(
+                shared,
+                tray_ok_for_app,
+                updates,
+                just_updated_version,
+            )))
         }),
     );
 
@@ -2134,18 +2256,24 @@ fn main() -> Result<(), eframe::Error> {
 mod tests {
     use super::{
         default_window_rect, idle_repaint_interval, process_name, profile_is_in_use,
-        valid_window_rect, yes_no, HIDDEN_REPAINT_FALLBACK,
+        valid_window_rect, yes_no,
     };
     use sim_display::config::{Config, Language, Rule};
     use sim_display::display::MonitorState;
     use std::time::Duration;
 
     #[test]
-    fn idle_repaints_slow_down_when_unfocused_or_hidden() {
-        assert_eq!(idle_repaint_interval(true, true), Duration::from_secs(5));
-        assert_eq!(idle_repaint_interval(true, false), Duration::from_secs(10));
-        assert_eq!(idle_repaint_interval(false, false), HIDDEN_REPAINT_FALLBACK);
-        assert_eq!(idle_repaint_interval(false, true), HIDDEN_REPAINT_FALLBACK);
+    fn idle_repaints_stop_when_hidden_and_slow_down_when_unfocused() {
+        assert_eq!(
+            idle_repaint_interval(true, true),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            idle_repaint_interval(true, false),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(idle_repaint_interval(false, false), None);
+        assert_eq!(idle_repaint_interval(false, true), None);
     }
 
     #[test]
