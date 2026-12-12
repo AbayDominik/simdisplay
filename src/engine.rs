@@ -1315,12 +1315,19 @@ mod tests {
 
     fn rule(enabled: bool, restore_on_alt_tab: bool) -> Rule {
         Rule {
+            id: String::new(),
             exe: "game.exe".into(),
+            exe_path: None,
+            window_title: None,
             profile: String::new(),
             revert_on_exit: true,
             enabled,
             window: None,
             launch: None,
+            launch_args: None,
+            pre_launch: None,
+            post_exit: None,
+            hdr: None,
             isolate: false,
             keep_monitor: None,
             restore_on_alt_tab,
@@ -1416,6 +1423,7 @@ mod tests {
         cfg.rules = vec![FullscreenRule {
             exe: "GAME.EXE".into(),
             enabled: true,
+            ..FullscreenRule::default()
         }];
         assert!(fullscreen_process_allowed(&cfg, "game.exe"));
         assert!(!fullscreen_process_allowed(&cfg, "other.exe"));
