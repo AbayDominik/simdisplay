@@ -206,3 +206,8 @@ impl SecurityDescriptor {
         })
     }
 }
+
+unsafe impl Send for OwnedAcl {}
+unsafe impl Sync for OwnedAcl {}
+unsafe impl Send for SecurityDescriptor {}
+unsafe impl Sync for SecurityDescriptor {}
