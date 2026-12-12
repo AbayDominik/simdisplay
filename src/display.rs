@@ -183,18 +183,34 @@ fn apply_inner(profile: &Profile) -> Result<()> {
     let (wanted_monitors, primary_idx) = layout::normalize_primary_origin(&profile.monitors)?;
     let mut cur = enumerate()?;
     let resolve = |list: &[Active], t: &MonitorState, used: &mut Vec<usize>| -> Option<usize> {
-        if let Some(i) = list.iter().enumerate().find(|(i, c)| !used.contains(i) && c.device_path == t.device_path).map(|(i, _)| i) {
+        if let Some(i) = list
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !used.contains(i) && c.device_path == t.device_path)
+            .map(|(i, _)| i)
+        {
             used.push(i);
             return Some(i);
         }
-        let matches: Vec<usize> = list.iter().enumerate()
-            .filter(|(i, c)| !used.contains(i) && !t.name.is_empty() && c.friendly.eq_ignore_ascii_case(&t.name))
-            .map(|(i, _)| i).collect();
-        if matches.len() == 1 { used.push(matches[0]); return Some(matches[0]); }
+        let matches: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                !used.contains(i) && !t.name.is_empty() && c.friendly.eq_ignore_ascii_case(&t.name)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matches.len() == 1 {
+            used.push(matches[0]);
+            return Some(matches[0]);
+        }
         None
     };
     let mut probe_used = Vec::new();
-    if wanted_monitors.iter().any(|t| resolve(&cur, t, &mut probe_used).is_none()) {
+    if wanted_monitors
+        .iter()
+        .any(|t| resolve(&cur, t, &mut probe_used).is_none())
+    {
         enable_all()?;
         cur = enumerate()?;
     }

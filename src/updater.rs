@@ -155,7 +155,10 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
         let stage = std::env::temp_dir().join(format!("sim-display-update-{}", rel.version));
         let _ = std::fs::remove_dir_all(&stage);
         std::fs::create_dir_all(&stage)?;
-        let sums_url = rel.checksums_url.as_deref().ok_or_else(|| anyhow!("release {} missing checksums", rel.tag))?;
+        let sums_url = rel
+            .checksums_url
+            .as_deref()
+            .ok_or_else(|| anyhow!("release {} missing checksums", rel.tag))?;
         let sums = win::fetch(sums_url)?;
         let is_inst = std::env::current_exe()
             .ok()
@@ -174,7 +177,10 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
             win::dl(
                 u,
                 &d,
-                Some(&parse_sha256_for_asset(&sums, "sim-display-setup.exe").ok_or_else(|| anyhow!("missing SHA-256 for setup"))?),
+                Some(
+                    &parse_sha256_for_asset(&sums, "sim-display-setup.exe")
+                        .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?,
+                ),
             )?;
             return win::run_setup(&d);
         }
@@ -183,7 +189,10 @@ pub fn download_and_install(rel: &ReleaseInfo) -> Result<()> {
             win::dl(
                 u,
                 &d,
-                Some(&parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip").ok_or_else(|| anyhow!("missing SHA-256 for zip"))?),
+                Some(
+                    &parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
+                        .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?,
+                ),
             )?;
             return win::run_zip(&d, &stage);
         }

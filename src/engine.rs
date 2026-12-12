@@ -494,7 +494,9 @@ impl Engine {
     fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
         let sh = &self.sh;
         if rule.wants_revert() {
-            if !save_revert(sh) { return false; }
+            if !save_revert(sh) {
+                return false;
+            }
         } else {
             let _ = save_revert(sh);
         }

@@ -350,16 +350,28 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    if pid == 0 { return None; }
+    if pid == 0 {
+        return None;
+    }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
-        let res = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len);
+        let res = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
         let _ = CloseHandle(h);
         res.ok()?;
-        if len == 0 { return None; }
+        if len == 0 {
+            return None;
+        }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        std::path::Path::new(&full).file_name().and_then(|n| n.to_str()).map(|n| n.to_ascii_lowercase())
+        std::path::Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
     }
 }
