@@ -7,16 +7,23 @@ command-line tool.
 ## Features
 
 - Capture and apply monitor profiles, including resolution, refresh rate,
-  position, and scaling.
-- Create a three-monitor side-by-side profile for a sim-racing setup.
-- Confirm before replacing or deleting a saved display profile.
-- Prevent deleting a profile while a game rule still uses it.
+  position, and DPI scaling.
+- Create a three-monitor side-by-side profile for a sim-racing setup, or test
+  single-monitor isolation before saving a rule.
+- Confirm before replacing or deleting a saved display profile, and prevent
+  deleting a profile while a game rule still uses it.
 - Optionally turn off other monitors for a configured game or detected
-  fullscreen app.
-- Resize a game window to span the display layout or a custom rectangle.
-- Automatically apply or manually trigger a saved window-resize rule for a game.
-- Restore the previous display configuration when a game exits, with an
-  optional restore while it is in the background.
+  fullscreen app, with customizable executable allowlists and exceptions.
+- Resize a game window to span the display layout or a custom rectangle, or
+  capture coordinates directly from a running game window.
+- Automatically apply or manually trigger a saved window-resize rule for a game
+  with **Resize window now**.
+- Restore the previous display configuration when a game exits, optionally
+  restore on Alt-Tab, or trigger an optional global emergency restore hotkey.
+- Automatic background engine crash recovery and support for UWP/Xbox games,
+  launcher stubs, and multi-instance executables.
+- Full English and Hungarian (`Magyar`) interface, status, and activity log
+  localization.
 
 Display-mode changes can cause the screens to blink briefly. Keep the recovery
 option in the tray menu available while testing a new profile.
@@ -40,32 +47,36 @@ for 64-bit Windows.
 
 ## First run
 
-1. Start **Sim Display** from the Start menu. The Overview page shows your
+1. Start **Sim Display** from the Start menu. The **Overview** page shows your
    current monitor arrangement; hover over a display for its full details.
 2. Open **Display layouts** and capture your normal layout as `desktop`.
-3. If you have three monitors, create a triple profile such as `sim`. Choose a
-   resolution and refresh rate supported by all three, then check its preview.
+3. If you have three monitors, create a triple profile such as `sim` (or use
+   **Test: keep only this one** to verify individual monitor isolation). Choose
+   a resolution and refresh rate supported by all three, then check its
+   preview.
 4. Open **Game rules**, browse to the game's `.exe`, select a layout, and
    configure monitor isolation if needed. Open the dedicated **Window sizing**
-   page to manage resize profiles; choose a borderless span across displays or
-   enter a custom desktop position and size. New rules resize immediately after
+   page to manage resize profiles; choose a borderless span across displays,
+   enter a custom desktop position and size, or click **Capture from running
+   window** while the game is open. New rules resize immediately after
    detection; increase the optional delay only if a game creates its window
    later. Use **Resize window now** to apply the saved rule to a running game.
    A separate optional launch target lets the app start the game or a Steam URL.
-5. Test the rule before relying on it. Use **Restore displays** in the header or
-   the tray menu to recover the saved layout.
+5. Test the rule before relying on it. Use **Restore displays** in the header,
+   the tray menu, or an optional **Emergency restore hotkey** (unbound by
+   default under **Settings**) to recover the saved layout.
 
 Open **Fullscreen automation** in the Workspace navigation. Choose to detect
 every fullscreen app or only enabled game rules you add; each game can be
 enabled or disabled without deleting its rule, and exceptions are always
 ignored. You can also choose whether Alt-Tab restores displays immediately or
 keeps them off until the fullscreen game exits. These settings are saved to
-the per-user configuration. Choose **Magyar**
-under **Settings > Language** to switch the interface to Hungarian; this
-preference is saved as well.
+the per-user configuration. Choose **Magyar** under **Settings > Language** to
+switch the interface to Hungarian; this preference is saved as well.
 
 If a game runs as administrator, Sim Display may also need to be restarted as
-administrator to control its window.
+administrator to control its window (or configured to start elevated with
+Windows without a UAC prompt).
 
 ## Command line
 
@@ -80,7 +91,8 @@ sim-display.exe enable-all
 sim-display.exe run
 ```
 
-For example, `sim-display.exe apply sim` applies the saved `sim` profile.
+For example, `sim-display.exe apply sim` applies the saved `sim` profile, and
+`sim-display.exe enable-all` re-enables all connected monitors.
 
 ## Files and recovery
 
@@ -101,26 +113,24 @@ fullscreen detection or alt-tab handling. Fullscreen automation can apply to
 all fullscreen apps (with exclusions) or only selected executables. Its
 alt-tab setting can restore the displays while the game is in the background
 or keep them off until the game exits; exit always restores the saved layout.
-The GUI schedules idle redraws once
-every five seconds while focused, every ten seconds while unfocused, and every
-24 hours while hidden; native window events still trigger immediate updates.
-Live monitor details refresh at most every 60 seconds while the window is
-focused on the Overview or Display layouts page; the Refresh button updates them
-immediately. When the main window is hidden, the working set is trimmed
-immediately; pages needed by background automation may be brought back into
-memory, and pages used by the interface are needed again when it is shown. This
-reduces resident memory but does not reduce committed virtual memory or
-guarantee a particular RAM figure. It draws its own window, not game frames.
-Like any running app, it still uses some CPU and
-memory, but it does not add work to a game's rendering loop. Alt-tab restore
-waits one second by default and checks foreground focus every 100 ms while that
-behavior is active; increase the optional delay to ignore brief focus changes.
-The tray icon uses the native Windows notification area and waits for messages;
-it does not poll cursor position while the pointer is over the icon. Its status
-refreshes at most every ten seconds.
-For opt-in per-thread CPU sampling, set `SIM_DISPLAY_CPU_DIAGNOSTICS=1` before
-launching the GUI; samples are written to
-`%TEMP%\sim-display-cpu-diagnostic.log`.
+The GUI schedules idle redraws once every five seconds while focused, every ten
+seconds while unfocused, and every 24 hours while hidden; native window events
+still trigger immediate updates. Live monitor details refresh at most every 60
+seconds while the window is focused on the Overview or Display layouts page;
+the Refresh button updates them immediately. When the main window is hidden, the
+working set is trimmed immediately; pages needed by background automation may be
+brought back into memory, and pages used by the interface are needed again when
+it is shown. This reduces resident memory but does not reduce committed virtual
+memory or guarantee a particular RAM figure. It draws its own window, not game
+frames. Like any running app, it still uses some CPU and memory, but it does not
+add work to a game's rendering loop. Alt-tab restore waits one second by default
+and checks foreground focus every 100 ms while that behavior is active;
+increase the optional delay to ignore brief focus changes. The tray icon uses
+the native Windows notification area and waits for messages; it does not poll
+cursor position while the pointer is over the icon. Its status refreshes at most
+every ten seconds. For opt-in per-thread CPU sampling, set
+`SIM_DISPLAY_CPU_DIAGNOSTICS=1` before launching the GUI; samples are written
+to `%TEMP%\sim-display-cpu-diagnostic.log`.
 
 Uninstall from **Windows Settings > Apps**. The uninstaller removes Sim
 Display's Windows startup entries but keeps your profiles and logs in
