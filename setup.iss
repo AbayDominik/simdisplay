@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "0.5.1"
+#define AppVersion "0.8.0"
 #endif
 
 #define AppName "Sim Display"
@@ -16,9 +16,13 @@ AppMutex=Local\SimDisplayGui
 DefaultDirName={localappdata}\Programs\Sim Display
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+LicenseFile=LICENSE
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+CloseApplicationsFilter=sim-display-gui.exe,sim-display.exe
+RestartApplications=yes
 OutputDir=dist
 OutputBaseFilename=sim-display-setup
 Compression=lzma2
@@ -31,6 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "autostart"; Description: "Start Sim Display automatically when signing in"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
 Source: "target\release\sim-display-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -42,9 +47,30 @@ Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Sim Display"; Filename: "{app}\sim-display-gui.exe"
 Name: "{autodesktop}\Sim Display"; Filename: "{app}\sim-display-gui.exe"; Tasks: desktopicon
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SimDisplay"; ValueData: """{app}\sim-display-gui.exe"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
+
 [Run]
 Filename: "{app}\sim-display-gui.exe"; Description: "Launch Sim Display"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v SimDisplay /f"; Flags: runhidden; RunOnceId: "RemoveRunKey"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN SimDisplay /F"; Flags: runhidden; RunOnceId: "RemoveScheduledTask"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{userappdata}\sim-display');
+    if DirExists(DataDir) then
+    begin
+      if MsgBox('Do you also want to delete your Sim Display profiles, rules, and logs in ' + DataDir + '?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        DelTree(DataDir, True, True, True);
+      end;
+    end;
+  end;
+end;

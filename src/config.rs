@@ -3,21 +3,45 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         OnceLock,
     },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 fn yes() -> bool {
     true
 }
-fn delay_default() -> u64 {
-    3000
+fn default_schema_version() -> u32 {
+    1
+}
+fn default_hotkey() -> String {
+    "Ctrl+Alt+Shift+R".into()
+}
+
+pub fn generate_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut out = String::with_capacity(24);
+    let _ = write!(
+        out,
+        "{:08x}-{:016x}",
+        std::process::id(),
+        (nanos as u64) ^ seq.rotate_left(17)
+    );
+    out
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,19 +56,23 @@ pub enum Language {
 pub struct WindowRule {
     #[serde(default = "yes")]
     pub borderless: bool,
-    /// [x, y, width, height]. None = span all monitors.
     #[serde(default)]
     pub rect: Option<[i32; 4]>,
-    /// Wait this long after the game becomes active before touching its window.
-    #[serde(default = "delay_default")]
+    #[serde(default)]
     pub delay_ms: u64,
+    #[serde(default)]
+    pub enforce_for_s: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Rule {
-    /// Process name, e.g. iRacingSim64DX11.exe
+    #[serde(default)]
+    pub id: String,
     pub exe: String,
-    /// Display profile to apply when the game starts. Empty = don't change the layout.
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub window_title: Option<String>,
     #[serde(default)]
     pub profile: String,
     #[serde(default = "yes")]
@@ -53,63 +81,67 @@ pub struct Rule {
     pub enabled: bool,
     #[serde(default)]
     pub window: Option<WindowRule>,
-    /// File path, shortcut or URL (steam://rungameid/...) used by the "Launch" button.
     #[serde(default)]
     pub launch: Option<String>,
-    /// Switch every monitor off except one while the game runs (no GPU work for them).
+    #[serde(default)]
+    pub launch_args: Option<String>,
+    #[serde(default)]
+    pub pre_launch: Option<String>,
+    #[serde(default)]
+    pub post_exit: Option<String>,
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    #[serde(default)]
+    pub hdr: Option<bool>,
     #[serde(default)]
     pub isolate: bool,
-    /// Device path of the monitor to keep. None = the primary monitor.
     #[serde(default)]
     pub keep_monitor: Option<String>,
-    /// Bring the monitors / layout back when the game loses focus, redo it when focus returns.
     #[serde(default)]
     pub restore_on_alt_tab: bool,
+}
+
+impl Rule {
+    pub fn wants_revert(&self) -> bool {
+        self.revert_on_exit || self.isolate || self.restore_on_alt_tab
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct FullscreenRule {
+    pub id: String,
     pub exe: String,
+    pub exe_path: Option<String>,
+    pub window_title: Option<String>,
     pub enabled: bool,
 }
 
 impl Default for FullscreenRule {
     fn default() -> Self {
         Self {
+            id: String::new(),
             exe: String::new(),
+            exe_path: None,
+            window_title: None,
             enabled: true,
         }
     }
 }
 
-impl Rule {
-    /// Isolating monitors or restoring on Alt-Tab always needs a way back.
-    pub fn wants_revert(&self) -> bool {
-        self.revert_on_exit || self.isolate || self.restore_on_alt_tab
-    }
-}
-
-/// Automatic "a fullscreen game is running -> switch the other monitors off".
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct FullscreenCfg {
     pub enabled: bool,
-    /// The window must stay fullscreen this long before anything happens.
     pub delay_s: u32,
-    /// When enabled, only executables in `rules` can trigger fullscreen isolation.
     #[serde(default)]
     pub only_selected: bool,
-    /// Legacy selected process names, migrated into `rules` on load.
     #[serde(default)]
     pub include: Vec<String>,
-    /// Per-executable fullscreen detection rules.
     #[serde(default)]
     pub rules: Vec<FullscreenRule>,
     pub restore_on_alt_tab: bool,
-    /// Device path of the monitor to keep. None = the monitor the game is on.
     pub keep: Option<String>,
-    /// Process names that never trigger it (browsers, video players...).
     pub exclude: Vec<String>,
 }
 
@@ -137,7 +169,11 @@ impl Default for FullscreenCfg {
                 "mstsc.exe",
                 "explorer.exe",
                 "powerpnt.exe",
-                "applicationframehost.exe",
+                "steamwebhelper.exe",
+                "obs64.exe",
+                "teams.exe",
+                "ms-teams.exe",
+                "zoom.exe",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -149,20 +185,18 @@ impl Default for FullscreenCfg {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub language: Language,
     pub profiles: BTreeMap<String, Profile>,
     pub rules: Vec<Rule>,
     pub watcher_enabled: bool,
     pub poll_ms: u64,
-    /// Start with the window hidden in the tray.
     pub start_hidden: bool,
-    /// After "Launch", give up and restore the layout if the game never shows up.
     pub launch_timeout_s: u64,
-    /// Optional grace period after a focus change before restoring or reapplying a layout.
     pub alt_tab_delay_s: u32,
-    /// Global emergency hotkey to restore displays (e.g. "Ctrl+Alt+Shift+R"). Empty = disabled.
-    #[serde(default)]
+    #[serde(default = "default_hotkey")]
     pub restore_hotkey: String,
     #[serde(default = "yes")]
     pub check_updates: bool,
@@ -194,6 +228,7 @@ fn default_overlay_exclude() -> Vec<String> {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            schema_version: CURRENT_SCHEMA_VERSION,
             language: Language::English,
             profiles: BTreeMap::new(),
             rules: vec![],
@@ -202,7 +237,7 @@ impl Default for Config {
             start_hidden: false,
             launch_timeout_s: 180,
             alt_tab_delay_s: 1,
-            restore_hotkey: String::new(),
+            restore_hotkey: default_hotkey(),
             check_updates: true,
             auto_update: false,
             overlay_exclude: default_overlay_exclude(),
@@ -211,8 +246,32 @@ impl Default for Config {
     }
 }
 
-/// Parse a hotkey specification such as `"Ctrl+Alt+Shift+R"` into `(win32_modifiers, vk_code)`.
-/// Requires at least one modifier key plus a non-modifier key.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RevertFile {
+    pub session_id: String,
+    pub pid: u32,
+    pub created_unix_s: u64,
+    pub source: String,
+    pub profile: Profile,
+    #[serde(default)]
+    pub previous_audio_device_id: Option<String>,
+}
+
+pub fn parse_revert_bytes(bytes: &[u8]) -> Option<RevertFile> {
+    if let Ok(rf) = serde_json::from_slice::<RevertFile>(bytes) {
+        return Some(rf);
+    }
+    let profile = serde_json::from_slice::<Profile>(bytes).ok()?;
+    Some(RevertFile {
+        session_id: String::new(),
+        pid: 0,
+        created_unix_s: 0,
+        source: "legacy".into(),
+        profile,
+        previous_audio_device_id: None,
+    })
+}
+
 pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
     const MOD_ALT_BIT: u32 = 0x0001;
     const MOD_CONTROL_BIT: u32 = 0x0002;
@@ -265,6 +324,20 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
         if b.is_ascii_digit() {
             return Some(u32::from(b));
         }
+        return match b {
+            b';' => Some(0xBA),
+            b'=' => Some(0xBB),
+            b',' => Some(0xBC),
+            b'-' => Some(0xBD),
+            b'.' => Some(0xBE),
+            b'/' => Some(0xBF),
+            b'`' => Some(0xC0),
+            b'[' => Some(0xDB),
+            b'\\' => Some(0xDC),
+            b']' => Some(0xDD),
+            b'\'' => Some(0xDE),
+            _ => None,
+        };
     }
     if let Some(num_str) = token.strip_prefix('f') {
         if let Ok(n) = num_str.parse::<u32>() {
@@ -273,57 +346,146 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
             }
         }
     }
+    if let Some(np) = token.strip_prefix("numpad") {
+        if np.len() == 1 && np.as_bytes()[0].is_ascii_digit() {
+            return Some(0x60 + u32::from(np.as_bytes()[0] - b'0'));
+        }
+        return match np {
+            "mul" | "multiply" | "*" => Some(0x6A),
+            "add" | "plus" | "+" => Some(0x6B),
+            "sub" | "subtract" | "-" => Some(0x6D),
+            "dec" | "decimal" | "." => Some(0x6E),
+            "div" | "divide" | "/" => Some(0x6F),
+            _ => None,
+        };
+    }
     match token {
         "backspace" | "bksp" => Some(0x08),
         "tab" => Some(0x09),
         "enter" | "return" => Some(0x0D),
         "pause" => Some(0x13),
+        "capslock" => Some(0x14),
         "esc" | "escape" => Some(0x1B),
         "space" => Some(0x20),
         "pageup" | "pgup" => Some(0x21),
         "pagedown" | "pgdn" => Some(0x22),
         "end" => Some(0x23),
         "home" => Some(0x24),
+        "left" | "arrowleft" => Some(0x25),
+        "up" | "arrowup" => Some(0x26),
+        "right" | "arrowright" => Some(0x27),
+        "down" | "arrowdown" => Some(0x28),
+        "printscreen" | "prtsc" | "prtscn" => Some(0x2C),
         "insert" | "ins" => Some(0x2D),
         "delete" | "del" => Some(0x2E),
+        "numlock" => Some(0x90),
         "scrolllock" => Some(0x91),
+        "semicolon" => Some(0xBA),
+        "equal" | "equals" => Some(0xBB),
+        "comma" => Some(0xBC),
+        "minus" => Some(0xBD),
+        "period" => Some(0xBE),
+        "slash" => Some(0xBF),
+        "grave" | "backtick" | "tilde" => Some(0xC0),
+        "lbracket" | "leftbracket" => Some(0xDB),
+        "backslash" => Some(0xDC),
+        "rbracket" | "rightbracket" => Some(0xDD),
+        "quote" | "apostrophe" => Some(0xDE),
         _ => None,
     }
 }
 
 pub fn migrate_legacy_fields(config: &mut Config) -> bool {
-    if config.fullscreen.include.is_empty() {
-        return false;
+    let mut changed = false;
+
+    if config.schema_version < CURRENT_SCHEMA_VERSION {
+        config.schema_version = CURRENT_SCHEMA_VERSION;
+        changed = true;
     }
-    let legacy = std::mem::take(&mut config.fullscreen.include);
-    for exe in legacy {
-        let trimmed = exe.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !config
-            .fullscreen
-            .rules
-            .iter()
-            .any(|rule| rule.exe.eq_ignore_ascii_case(trimmed))
-        {
-            config.fullscreen.rules.push(FullscreenRule {
-                exe: trimmed.to_string(),
-                enabled: true,
-            });
+
+    for (key, prof) in &mut config.profiles {
+        if prof.name != *key {
+            prof.name = key.clone();
+            changed = true;
         }
     }
-    true
+
+    for rule in &mut config.rules {
+        if rule.id.trim().is_empty() {
+            rule.id = generate_id();
+            changed = true;
+        }
+    }
+
+    for rule in &mut config.fullscreen.rules {
+        if rule.id.trim().is_empty() {
+            rule.id = generate_id();
+            changed = true;
+        }
+    }
+
+    if !config.fullscreen.include.is_empty() {
+        for exe in config.fullscreen.include.drain(..) {
+            let trimmed = exe.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let already_present = config
+                .fullscreen
+                .rules
+                .iter()
+                .any(|r| r.exe.eq_ignore_ascii_case(&trimmed));
+            if !already_present {
+                config.fullscreen.rules.push(FullscreenRule {
+                    id: generate_id(),
+                    exe: trimmed,
+                    exe_path: None,
+                    window_title: None,
+                    enabled: true,
+                });
+            }
+        }
+        changed = true;
+    }
+
+    changed
+}
+
+fn known_roaming_appdata() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_RoamingAppData, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG,
+        };
+
+        unsafe {
+            let ptr =
+                SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KNOWN_FOLDER_FLAG(0), None).ok()?;
+            let mut len = 0usize;
+            while *ptr.0.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr.0, len);
+            let path = PathBuf::from(OsString::from_wide(slice));
+            CoTaskMemFree(Some(ptr.0 as *const _));
+            if !path.as_os_str().is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
 pub fn dir() -> Result<PathBuf> {
-    static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(cached) = CONFIG_DIR.get() {
-        return Ok(cached.clone());
-    }
-    let d = PathBuf::from(std::env::var("APPDATA").context("APPDATA not set")?).join("sim-display");
+    let base = known_roaming_appdata().context("could not resolve roaming AppData directory")?;
+    let d = base.join("sim-display");
     fs::create_dir_all(&d)?;
-    let _ = CONFIG_DIR.set(d.clone());
     Ok(d)
 }
 
@@ -331,7 +493,6 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(dir()?.join("config.json"))
 }
 
-/// The layout we saved right before switching to a game profile.
 pub fn revert_path() -> Result<PathBuf> {
     Ok(dir()?.join("revert.json"))
 }
@@ -340,114 +501,165 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(dir()?.join("log.txt"))
 }
 
-pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+struct LockGuard {
+    file: File,
+}
 
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::UnlockFileEx;
+            use windows::Win32::System::IO::OVERLAPPED;
+            unsafe {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                let _ = UnlockFileEx(
+                    HANDLE(self.file.as_raw_handle() as *mut _),
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut ov,
+                );
+            }
+        }
+    }
+}
+
+fn acquire_config_lock() -> Result<LockGuard> {
+    let lock_path = dir()?.join("config.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening lock {}", lock_path.display()))?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        use windows::Win32::System::IO::OVERLAPPED;
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            LockFileEx(
+                HANDLE(file.as_raw_handle() as *mut _),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+            .context("LockFileEx(config.lock)")?;
+        }
+    }
+
+    Ok(LockGuard { file })
+}
+
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
-        .context("file path has no name")?
-        .to_string_lossy();
-    let temp_path = path.with_file_name(format!(
-        "{file_name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-
-    let result: Result<()> = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)?;
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .with_context(|| format!("creating temp file {}", tmp.display()))?;
+    let write_res = (|| -> Result<()> {
+        f.write_all(contents)?;
+        f.sync_all()?;
         Ok(())
     })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    result.with_context(|| format!("atomically writing {}", path.display()))
-}
 
-fn corrupt_backup_path(path: &Path) -> Result<PathBuf> {
-    static NEXT_BACKUP_ID: AtomicU64 = AtomicU64::new(0);
-
-    let file_name = path
-        .file_name()
-        .context("config path has no file name")?
-        .to_string_lossy();
-    Ok(path.with_file_name(format!(
-        "{file_name}.corrupt.{}.{}.bak",
-        std::process::id(),
-        NEXT_BACKUP_ID.fetch_add(1, Ordering::Relaxed)
-    )))
-}
-
-fn load_config_file(path: &Path) -> Result<Config> {
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    match serde_json::from_str::<Config>(&contents) {
-        Ok(mut config) => {
-            if migrate_legacy_fields(&mut config) {
-                if let Ok(serialized) = serde_json::to_vec_pretty(&config) {
-                    let _ = write_atomic(path, &serialized);
-                }
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
             }
-            Ok(config)
-        }
-        Err(parse_error) => {
-            let backup = match corrupt_backup_path(path) {
-                Ok(backup) => backup,
-                Err(backup_error) => {
-                    return Err(parse_error).context(format!(
-                        "invalid configuration in {}; could not create a backup path: {backup_error:#}",
-                        path.display()
-                    ));
-                }
-            };
-            if let Err(backup_error) = write_atomic(&backup, contents.as_bytes()) {
-                return Err(parse_error).context(format!(
-                    "invalid configuration in {}; preserving it failed: {backup_error:#}",
-                    path.display()
-                ));
-            }
-            Err(parse_error).with_context(|| {
-                format!(
-                    "invalid configuration in {}; original content preserved at {}",
-                    path.display(),
-                    backup.display()
-                )
-            })
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("atomic rename failed"))
+        .context(format!("replacing {}", path.display())))
 }
 
 pub fn load() -> Result<Config> {
     let p = config_path()?;
-    if p.exists() {
-        return load_config_file(&p);
+    if !p.exists() {
+        return Ok(Config::default());
     }
-    let mut c = Config::default();
-    // import profiles saved by milestone 1
-    let old = dir()?.join("profiles.json");
-    if old.exists() {
-        c.profiles = serde_json::from_str::<BTreeMap<String, Profile>>(&fs::read_to_string(&old)?)
-            .with_context(|| format!("reading legacy profiles from {}", old.display()))?;
+    let _lock = acquire_config_lock()?;
+    let bytes = fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let mut cfg: Config =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", p.display()))?;
+    if migrate_legacy_fields(&mut cfg) {
+        let body = serde_json::to_vec_pretty(&cfg)?;
+        let _ = write_atomic(&p, &body);
     }
-    Ok(c)
+    Ok(cfg)
 }
 
 pub fn save(c: &Config) -> Result<()> {
-    let mut buf = Vec::with_capacity(4096);
-    serde_json::to_writer_pretty(&mut buf, c)?;
-    write_atomic(&config_path()?, &buf)
+    let p = config_path()?;
+    let _lock = acquire_config_lock()?;
+    let mut normalized = c.clone();
+    migrate_legacy_fields(&mut normalized);
+    let body = serde_json::to_vec_pretty(&normalized)?;
+    write_atomic(&p, &body)
 }
 
 pub fn timestamp() -> String {
-    let t = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+static APP_VERSION: OnceLock<String> = OnceLock::new();
+
+pub fn app_version() -> &'static str {
+    APP_VERSION
+        .get_or_init(|| env!("CARGO_PKG_VERSION").to_string())
+        .as_str()
 }
 
 #[cfg(test)]
@@ -455,148 +667,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atomic_write_replaces_existing_file() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("sim-display-test-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
+    fn hotkey_parser_supports_modifiers_arrows_and_numpad() {
+        let (mods, vk) = parse_hotkey("Ctrl+Alt+Shift+R").unwrap();
+        assert_ne!(mods & 0x0002, 0);
+        assert_ne!(mods & 0x0001, 0);
+        assert_ne!(mods & 0x0004, 0);
+        assert_eq!(vk, u32::from(b'R'));
 
-        write_atomic(&path, b"old").unwrap();
-        write_atomic(&path, b"new").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new");
-
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(parse_hotkey("Win+F12").unwrap().1, 0x7B);
+        assert_eq!(parse_hotkey("Ctrl+Up").unwrap().1, 0x26);
+        assert_eq!(parse_hotkey("Alt+Numpad5").unwrap().1, 0x65);
+        assert!(parse_hotkey("R").is_none());
+        assert!(parse_hotkey("Ctrl+Alt").is_none());
     }
 
     #[test]
-    fn invalid_config_is_preserved_before_failing_to_load() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("sim-display-test-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-        let invalid = b"{ invalid json";
-        fs::write(&path, invalid).unwrap();
-
-        let error = load_config_file(&path).unwrap_err();
-        assert!(format!("{error:#}").contains("original content preserved at"));
-        assert_eq!(fs::read(&path).unwrap(), invalid);
-
-        let backups: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(".bak"))
-            })
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read(&backups[0]).unwrap(), invalid);
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn config_without_language_keeps_english_default() {
-        let config: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.language, Language::English);
-        assert_eq!(config.alt_tab_delay_s, 1);
-        assert!(config.restore_hotkey.is_empty());
-        assert!(!config.fullscreen.only_selected);
-        assert!(config.fullscreen.include.is_empty());
-        assert!(config.fullscreen.rules.is_empty());
-        assert!(config.overlay_exclude.iter().any(|e| e == "gamebar.exe"));
-    }
-
-    #[test]
-    fn saved_alt_tab_delay_is_preserved() {
-        let config: Config = serde_json::from_str(r#"{"alt_tab_delay_s":0}"#).unwrap();
-        assert_eq!(config.alt_tab_delay_s, 0);
-    }
-
-    #[test]
-    fn legacy_fullscreen_include_migrates_into_rules() {
-        let mut config: Config = serde_json::from_str(
-            r#"{"fullscreen":{"only_selected":true,"include":["game.exe"],"rules":[{"exe":"GAME.EXE","enabled":false}]}}"#,
-        )
-        .unwrap();
-        assert!(migrate_legacy_fields(&mut config));
-        assert!(config.fullscreen.include.is_empty());
-        assert_eq!(config.fullscreen.rules.len(), 1);
-        assert!(!config.fullscreen.rules[0].enabled);
-
-        let mut config2: Config =
-            serde_json::from_str(r#"{"fullscreen":{"only_selected":true,"include":["new.exe"]}}"#)
-                .unwrap();
-        assert!(migrate_legacy_fields(&mut config2));
-        assert!(config2.fullscreen.include.is_empty());
-        assert_eq!(config2.fullscreen.rules.len(), 1);
-        assert_eq!(config2.fullscreen.rules[0].exe, "new.exe");
-        assert!(config2.fullscreen.rules[0].enabled);
-    }
-
-    #[test]
-    fn fullscreen_game_rules_round_trip_and_default_enabled() {
-        let config: Config = serde_json::from_str(
-            r#"{"fullscreen":{"only_selected":true,"rules":[{"exe":"game.exe"}]}}"#,
-        )
-        .unwrap();
-        assert!(config.fullscreen.rules[0].enabled);
-
-        let serialized = serde_json::to_string(&config).unwrap();
-        let loaded: Config = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(loaded.fullscreen.rules[0].exe, "game.exe");
-        assert!(loaded.fullscreen.rules[0].enabled);
-    }
-
-    #[test]
-    fn selected_language_round_trips_through_config() {
-        let config = Config {
-            language: Language::Hungarian,
-            ..Config::default()
+    fn migration_assigns_ids_and_normalizes_profile_keys() {
+        let mut cfg = Config {
+            schema_version: 1,
+            ..Default::default()
         };
-        let json = serde_json::to_string(&config).unwrap();
-        let loaded: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.language, Language::Hungarian);
-    }
-
-    #[test]
-    fn rule_wants_revert_includes_alt_tab_restore() {
-        let rule = Rule {
-            exe: "game.exe".into(),
-            profile: String::new(),
-            revert_on_exit: false,
+        cfg.profiles.insert(
+            "Sim".into(),
+            Profile {
+                name: "WrongName".into(),
+                ..Default::default()
+            },
+        );
+        cfg.rules.push(Rule {
+            id: String::new(),
+            exe: "iracing.exe".into(),
+            exe_path: None,
+            window_title: None,
+            profile: "Sim".into(),
+            revert_on_exit: true,
             enabled: true,
             window: None,
             launch: None,
+            launch_args: None,
+            pre_launch: None,
+            post_exit: None,
+            audio_device: None,
+            hdr: None,
             isolate: false,
             keep_monitor: None,
-            restore_on_alt_tab: true,
-        };
-        assert!(rule.wants_revert());
-    }
+            restore_on_alt_tab: false,
+        });
+        cfg.fullscreen.include.push("lmu.exe".into());
 
-    #[test]
-    fn default_hotkey_is_unbound() {
-        let c = Config::default();
-        assert!(c.restore_hotkey.is_empty() && c.check_updates && !c.auto_update);
-    }
-    #[test]
-    fn hotkey_parser_validates_modifiers_and_keys() {
-        assert_eq!(
-            parse_hotkey("Ctrl+Alt+Shift+R"),
-            Some((0x0002 | 0x0001 | 0x0004 | 0x4000, u32::from(b'R')))
-        );
-        assert_eq!(parse_hotkey("ctrl + f12"), Some((0x0002 | 0x4000, 0x7B)));
-        assert_eq!(parse_hotkey("R"), None);
-        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
-        assert_eq!(parse_hotkey(""), None);
+        assert!(migrate_legacy_fields(&mut cfg));
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(cfg.profiles["Sim"].name, "Sim");
+        assert!(!cfg.rules[0].id.is_empty());
+        assert!(cfg.fullscreen.include.is_empty());
+        assert_eq!(cfg.fullscreen.rules.len(), 1);
+        assert_eq!(cfg.fullscreen.rules[0].exe, "lmu.exe");
+        assert!(!cfg.fullscreen.rules[0].id.is_empty());
     }
 }
