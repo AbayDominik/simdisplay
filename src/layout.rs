@@ -53,39 +53,50 @@ pub fn rel_for_percent(percent: u32, min_rel: i32, max_rel: i32) -> Result<i32> 
 }
 
 /// Three monitors side by side at w x h, middle one at 0,0 (primary), 100% scale.
+pub fn sim_triple_mixed_layout(
+    current: &[MonitorState],
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    hz: u32,
+) -> Result<Vec<MonitorState>> {
+    if current.len() != 3 {
+        bail!("need exactly 3 active monitors, found {}", current.len());
+    }
+    if cw == 0 || ch == 0 || sw == 0 || sh == 0 {
+        bail!("monitor dimensions must be greater than zero");
+    }
+    let cw_i = i32::try_from(cw).map_err(|_| anyhow!("center width overflow"))?;
+    let ch_i = i32::try_from(ch).map_err(|_| anyhow!("center height overflow"))?;
+    let sw_i = i32::try_from(sw).map_err(|_| anyhow!("side width overflow"))?;
+    let sh_i = i32::try_from(sh).map_err(|_| anyhow!("side height overflow"))?;
+    if cw_i > i32::MAX / 2 || sw_i > i32::MAX / 2 {
+        bail!("monitor width is too large for a three-display layout");
+    }
+    let sy = (ch_i - sh_i) / 2;
+    let mut v = current.to_vec();
+    v.sort_by_key(|m| m.x);
+    Ok(v.into_iter()
+        .zip([(-sw_i, sy, sw, sh), (0, 0, cw, ch), (cw_i, sy, sw, sh)])
+        .map(|(m, (x, y, width, height))| MonitorState {
+            x,
+            y,
+            width,
+            height,
+            refresh: hz,
+            scale: 100,
+            ..m
+        })
+        .collect())
+}
 pub fn sim_triple_layout(
     current: &[MonitorState],
     w: u32,
     h: u32,
     hz: u32,
 ) -> Result<Vec<MonitorState>> {
-    if current.len() != 3 {
-        bail!("need exactly 3 active monitors, found {}", current.len());
-    }
-    if w == 0 || h == 0 {
-        bail!("monitor dimensions must be greater than zero");
-    }
-    let w_i32 =
-        i32::try_from(w).map_err(|_| anyhow!("monitor width exceeds the coordinate range"))?;
-    i32::try_from(h).map_err(|_| anyhow!("monitor height exceeds the coordinate range"))?;
-    if w_i32 > i32::MAX / 2 {
-        bail!("monitor width is too large for a three-display layout");
-    }
-    let mut v = current.to_vec();
-    v.sort_by_key(|m| m.x);
-    let xs = [-w_i32, 0, w_i32];
-    Ok(v.into_iter()
-        .zip(xs)
-        .map(|(m, x)| MonitorState {
-            x,
-            y: 0,
-            width: w,
-            height: h,
-            refresh: hz,
-            scale: 100,
-            ..m
-        })
-        .collect())
+    sim_triple_mixed_layout(current, w, h, w, h, hz)
 }
 
 /// Bounding box (x, y, w, h) of a set of monitors.
@@ -194,6 +205,14 @@ mod tests {
         assert_eq!(bounding_box(&t), Some((-1920, 0, 5760, 1080)));
     }
 
+    #[test]
+    fn mixed_triple_aligns_sides() {
+        let t = sim_triple_mixed_layout(&desktop(), 2560, 1440, 1920, 1080, 240).unwrap();
+        assert_eq!(
+            t.iter().map(|m| (m.x, m.y)).collect::<Vec<_>>(),
+            [(-1920, 180), (0, 0), (2560, 180)]
+        );
+    }
     #[test]
     fn triple_needs_three() {
         assert!(sim_triple_layout(&desktop()[..2], 1920, 1080, 240).is_err());

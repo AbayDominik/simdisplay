@@ -57,10 +57,11 @@ fn main() -> Result<()> {
             sys::notify_tray_sync();
             println!("saved '{name}'");
         }
-        ["sim-triple", name, rest @ ..] if rest.len() <= 2 => {
+        ["sim-triple", name, rest @ ..] if rest.len() <= 3 => {
             let hz: u32 = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(240);
-            let (w, h) = rest.get(1).map(|s| parse_res(s)).transpose()?.unwrap_or((1920, 1080));
-            let p = display::sim_triple(name, w, h, hz)?;
+            let (cw, ch) = rest.get(1).map(|s| parse_res(s)).transpose()?.unwrap_or((1920, 1080));
+            let (sw, sh) = rest.get(2).map(|s| parse_res(s)).transpose()?.unwrap_or((cw, ch));
+            let p = display::sim_triple_mixed(name, cw, ch, sw, sh, hz)?;
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
             config::save(&cfg)?;
@@ -92,6 +93,7 @@ fn main() -> Result<()> {
             println!("kept {}", m.friendly);
         }
         // like Win+P "Extend": switch everything back on
+        ["restore"] => { let path = config::revert_path()?; if path.exists() { let prev: Profile = serde_json::from_str(&std::fs::read_to_string(&path)?)?; let _ = display::apply(&prev)?; let _ = std::fs::remove_file(&path); println!("restored previous layout"); } else { display::enable_all()?; println!("no saved revert layout; enabled all monitors"); } }
         ["enable-all"] => {
             display::enable_all()?;
             if let Ok(path) = config::revert_path() {
@@ -114,7 +116,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: sim-display current | list | capture <name> | sim-triple <name> [hz] [WxH] | apply <name> | isolate [monitor] | enable-all | run"
+            "usage: sim-display current | list | capture <name> | sim-triple <name> [hz] [WxH] [sideWxH] | apply <name> | restore | isolate [monitor] | enable-all | run"
         ),
     }
     Ok(())

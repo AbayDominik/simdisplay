@@ -342,6 +342,20 @@ pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
         monitors: layout::sim_triple_layout(&cur, w, h, refresh)?,
     })
 }
+pub fn sim_triple_mixed(
+    name: &str,
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    refresh: u32,
+) -> Result<Profile> {
+    let cur = capture()?;
+    Ok(Profile {
+        name: name.to_string(),
+        monitors: layout::sim_triple_mixed_layout(&cur, cw, ch, sw, sh, refresh)?,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Turning monitors off / on (like Win+P "PC screen only" / "Extend")

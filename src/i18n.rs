@@ -24,6 +24,17 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Globális gyorsbillentyű a kijelzők azonnali visszaállításához (pl. Ctrl+Alt+Shift+R). Üresen hagyva letiltva."
         }
         "Apply hotkey" => "Gyorsbillentyű mentése",
+        "Mixed resolution" => "Vegyes felbontás",
+        "Center" => "Középső",
+        "Sides" => "Oldalsók",
+        "Check for updates on startup" => "Frissítések keresése indításkor",
+        "Automatically install updates when idle" => "Frissítések automatikus telepítése tétlen állapotban",
+        "Check for updates now" => "Frissítések keresése most",
+        "Checking for updates..." => "Frissítések keresése...",
+        "Downloading and verifying update..." => "Frissítés letöltése és ellenőrzése...",
+        "Up to date" => "Naprakész",
+        "Update available" => "Frissítés érhető el",
+        "Update now" => "Frissítés most",
         "Invalid hotkey format. Use modifiers like Ctrl+Alt+Shift+R." => {
             "Érvénytelen gyorsbillentyű-formátum. Használj módosítókat, például: Ctrl+Alt+Shift+R."
         }
