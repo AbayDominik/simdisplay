@@ -96,7 +96,7 @@ pub fn restart_as_admin() -> Result<()> {
         .map_err(|e| anyhow!("{e} (UAC cancelled?)"))
 }
 
-/// Returns true if we are the only instance. With `wait`, retry for a few seconds
+/// Returns true if we are the only resident daemon instance. With `wait`, retry for a few seconds
 /// (used when an old instance is just shutting down for an elevated restart).
 pub fn single_instance(wait: bool) -> bool {
     let tries = if wait { 24 } else { 1 };
@@ -117,8 +117,23 @@ pub fn single_instance(wait: bool) -> bool {
     false
 }
 
+/// Returns true if no `--ui` window process is currently open.
+pub fn ui_single_instance() -> bool {
+    let h = unsafe { CreateMutexW(None, false, w!("Local\\SimDisplayUiWindow")) };
+    if h.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return true;
+    }
+    if let Ok(h) = h {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    false
+}
+
 struct Find<'a> {
     pid: u32,
+    exclude_self: bool,
     title: &'a [u16],
     found: Option<HWND>,
 }
@@ -127,16 +142,40 @@ unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let f = &mut *(lparam.0 as *mut Find<'_>);
     let mut wp = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut wp));
-    if wp != f.pid {
+    if f.exclude_self {
+        if wp == 0 || wp == f.pid {
+            return TRUE;
+        }
+    } else if wp != f.pid {
         return TRUE;
     }
     let mut buf = [0u16; 64];
     let n = GetWindowTextW(hwnd, &mut buf);
     if n > 0 && buf[..n as usize] == f.title[..] {
+        if f.exclude_self {
+            let is_gui = process_exe_name(wp)
+                .as_deref()
+                .is_some_and(|name| name == "sim-display-gui.exe");
+            if !is_gui {
+                return TRUE;
+            }
+        }
         f.found = Some(hwnd);
         return FALSE;
     }
     TRUE
+}
+
+fn title_units() -> ([u16; 16], usize) {
+    let mut title = [0u16; 16];
+    let mut title_len = 0usize;
+    for unit in WINDOW_TITLE.encode_utf16() {
+        if title_len < title.len() {
+            title[title_len] = unit;
+            title_len += 1;
+        }
+    }
+    (title, title_len)
 }
 
 fn find_own_window() -> Option<HWND> {
@@ -148,16 +187,10 @@ fn find_own_window() -> Option<HWND> {
         }
         MAIN_HWND.store(0, Ordering::Relaxed);
     }
-    let mut title = [0u16; 16];
-    let mut title_len = 0usize;
-    for unit in WINDOW_TITLE.encode_utf16() {
-        if title_len < title.len() {
-            title[title_len] = unit;
-            title_len += 1;
-        }
-    }
+    let (title, title_len) = title_units();
     let mut f = Find {
         pid: std::process::id(),
+        exclude_self: false,
         title: &title[..title_len],
         found: None,
     };
@@ -170,14 +203,66 @@ fn find_own_window() -> Option<HWND> {
     f.found
 }
 
+fn find_ui_window() -> Option<HWND> {
+    let (title, title_len) = title_units();
+    let mut f = Find {
+        pid: std::process::id(),
+        exclude_self: true,
+        title: &title[..title_len],
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(find_cb), LPARAM(&mut f as *mut Find<'_> as isize));
+    }
+    f.found
+}
+
 pub fn has_main_window() -> bool {
     find_own_window().is_some()
+}
+
+pub fn has_ui_window() -> bool {
+    find_ui_window().is_some()
 }
 
 pub fn main_window_visible() -> bool {
     find_own_window().is_some_and(|window| unsafe {
         IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
     })
+}
+
+pub fn focus_existing_ui_window() {
+    if let Some(h) = find_ui_window() {
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+pub fn open_ui_window(ui_port: u16, updated_version: Option<&str>) {
+    if find_ui_window().is_some() {
+        focus_existing_ui_window();
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["--ui", "--port", &ui_port.to_string()]);
+    if let Some(version) = updated_version {
+        cmd.args(["--updated-version", version]);
+    }
+    let _ = cmd.spawn();
+}
+
+pub fn close_ui_window() {
+    if let Some(h) = find_ui_window() {
+        unsafe {
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn trim_working_set() -> Result<()> {
@@ -238,12 +323,6 @@ pub fn hide_main_window() {
 }
 
 pub fn idle_message_loop() -> ! {
-    if let Some(h) = find_own_window() {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-            let _ = DestroyWindow(h);
-        }
-    }
     let _ = trim_working_set();
     let mut msg = MSG::default();
     loop {
@@ -359,7 +438,6 @@ pub fn set_startup(enable: bool) -> Result<String> {
     }
 }
 
-#[cfg(windows)]
 pub fn process_exe_name(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::System::Threading::{
