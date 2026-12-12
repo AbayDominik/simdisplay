@@ -402,6 +402,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Scale" => "Méretezés",
         "Primary display" => "Elsődleges kijelző",
         "(monitor not connected)" => "(a kijelző nincs csatlakoztatva)",
+        "Update check failed" => "A frissítés ellenőrzése sikertelen",        "Update failed" => "A frissítés sikertelen",
         _ => english,
     }
 }
