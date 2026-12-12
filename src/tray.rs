@@ -4,7 +4,7 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -49,36 +49,6 @@ const ICON_SIZE: i32 = 32;
 static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TrayBoot {
-    Pending,
-    Ready,
-    Failed,
-}
-
-pub struct TrayShared {
-    pub boot: TrayBoot,
-    pub gui_open_requested: bool,
-}
-
-pub type TrayGate = Arc<(Mutex<TrayShared>, Condvar)>;
-
-pub fn new_tray_gate() -> TrayGate {
-    Arc::new((
-        Mutex::new(TrayShared {
-            boot: TrayBoot::Pending,
-            gui_open_requested: false,
-        }),
-        Condvar::new(),
-    ))
-}
-
-fn set_tray_boot(gate: &TrayGate, boot: TrayBoot) {
-    let mut state = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-    state.boot = boot;
-    gate.1.notify_all();
-}
 
 pub fn reload_hotkey() {
     let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
@@ -478,33 +448,7 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-fn show_main_window(gui_context: &Arc<Mutex<Option<eframe::egui::Context>>>, gate: &TrayGate) {
-    {
-        let mut state = gate.0.lock().unwrap_or_else(|error| error.into_inner());
-        state.gui_open_requested = true;
-        gate.1.notify_all();
-    }
-    let context = gui_context
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    if let Some(context) = context {
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
-        context.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-        context.request_repaint();
-    }
-    if sys::has_main_window() {
-        sys::show_main_window(true);
-    }
-}
-
-pub fn spawn(
-    sh: SharedRef,
-    ok: Arc<AtomicBool>,
-    gui_context: Arc<Mutex<Option<eframe::egui::Context>>>,
-    gate: TrayGate,
-) {
+pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_port: u16) {
     let _ = ENGINE_SHARED.set(sh.clone());
     thread::spawn(move || {
         crate::cpu_diag::register_current_thread("tray");
@@ -519,7 +463,6 @@ pub fn spawn(
             Ok(hwnd) => hwnd,
             Err(error) => {
                 engine::log(&sh, format!("tray: {error:#}"));
-                set_tray_boot(&gate, TrayBoot::Failed);
                 return;
             }
         };
@@ -530,7 +473,6 @@ pub fn spawn(
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
-                set_tray_boot(&gate, TrayBoot::Failed);
                 return;
             }
         };
@@ -547,11 +489,9 @@ pub fn spawn(
                 let _ = DestroyIcon(icon);
                 let _ = DestroyWindow(hwnd);
             }
-            set_tray_boot(&gate, TrayBoot::Failed);
             return;
         }
         ok.store(true, Ordering::Relaxed);
-        set_tray_boot(&gate, TrayBoot::Ready);
 
         let mut hotkey_registered = false;
         apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
@@ -602,9 +542,9 @@ pub fn spawn(
                             &mut tooltip_update_failed,
                         );
                     }
-                    WM_LBUTTONDBLCLK => show_main_window(&gui_context, &gate),
+                    WM_LBUTTONDBLCLK => sys::open_ui_window(ui_port, None),
                     WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                        Ok(Some(OPEN_ITEM)) => show_main_window(&gui_context, &gate),
+                        Ok(Some(OPEN_ITEM)) => sys::open_ui_window(ui_port, None),
                         Ok(Some(command)) => running = !handle_menu_command(command, &sh),
                         Ok(None) => {}
                         Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
@@ -612,7 +552,7 @@ pub fn spawn(
                     _ => {}
                 }
             } else if msg.message == TRAY_OPEN_GUI_MESSAGE {
-                show_main_window(&gui_context, &gate);
+                sys::open_ui_window(ui_port, None);
             } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
                 engine::notify_changed(&sh);
                 refresh_tooltip(
@@ -641,6 +581,7 @@ pub fn spawn(
             }
         }
 
+        sys::close_ui_window();
         if !fg_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(fg_hook);
