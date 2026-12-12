@@ -259,10 +259,11 @@ fn apply_inner(profile: &Profile) -> Result<()> {
     }
 
     // Detach any currently active monitors that are not part of a subset profile
-    for extra in cur
-        .iter()
-        .filter(|c| !wanted_monitors.iter().any(|t| t.device_path == c.device_path))
-    {
+    for extra in cur.iter().filter(|c| {
+        !wanted_monitors
+            .iter()
+            .any(|t| t.device_path == c.device_path)
+    }) {
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;

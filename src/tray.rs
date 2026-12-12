@@ -130,15 +130,9 @@ fn apply_emergency_hotkey(hwnd: HWND, sh: &SharedRef, registered: &mut bool) {
     }
     match config::parse_hotkey(trimmed) {
         Some((mods, vk)) => {
-            let ok = unsafe {
-                RegisterHotKey(
-                    hwnd,
-                    EMERGENCY_HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(mods),
-                    vk,
-                )
-            }
-            .is_ok();
+            let ok =
+                unsafe { RegisterHotKey(hwnd, EMERGENCY_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk) }
+                    .is_ok();
             if ok {
                 *registered = true;
             } else {

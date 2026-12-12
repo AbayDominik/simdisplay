@@ -554,10 +554,7 @@ mod tests {
             parse_hotkey("Ctrl+Alt+Shift+R"),
             Some((0x0002 | 0x0001 | 0x0004 | 0x4000, u32::from(b'R')))
         );
-        assert_eq!(
-            parse_hotkey("ctrl + f12"),
-            Some((0x0002 | 0x4000, 0x7B))
-        );
+        assert_eq!(parse_hotkey("ctrl + f12"), Some((0x0002 | 0x4000, 0x7B)));
         assert_eq!(parse_hotkey("R"), None);
         assert_eq!(parse_hotkey("Ctrl+Alt"), None);
         assert_eq!(parse_hotkey(""), None);
