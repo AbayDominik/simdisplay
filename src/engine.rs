@@ -493,8 +493,10 @@ impl Engine {
     /// Returns `true` only if all requested display changes succeeded.
     fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
         let sh = &self.sh;
-        if rule.wants_revert() && !save_revert(sh) {
-            return false;
+        if rule.wants_revert() {
+            if !save_revert(sh) { return false; }
+        } else {
+            let _ = save_revert(sh);
         }
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
@@ -891,11 +893,17 @@ impl Engine {
         // ---- a rule game is running ----
         if let Some(mut a) = self.active.take() {
             if let Some((_, fpid)) = fg {
-                let same_exe = fpid == a.pid
-                    || self
-                        .names
-                        .get(&fpid)
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&a.exe));
+                let same_exe = if fpid == a.pid {
+                    true
+                } else if let Some(n) = self.names.get(&fpid) {
+                    n.eq_ignore_ascii_case(&a.exe)
+                } else if let Some(n) = crate::sys::process_exe_name(fpid) {
+                    let m = n.eq_ignore_ascii_case(&a.exe);
+                    self.names.insert(fpid, n);
+                    m
+                } else {
+                    false
+                };
                 if same_exe {
                     a.pid = fpid;
                     a.seen_focus = true;
