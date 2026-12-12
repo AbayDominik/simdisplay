@@ -534,10 +534,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|a| a.entered && a.rule.wants_revert())
             || self.auto.is_some()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.rule.wants_revert());
+            || self.pending.as_ref().is_some_and(|p| p.rule.wants_revert());
         self.active = None;
         self.auto = None;
         self.cand = None;
@@ -664,7 +661,10 @@ impl Engine {
                 }
                 log(&sh, format!("launching {exe}: switching displays first"));
                 if !self.enter(&rule, &cfg.profiles) {
-                    return log(&sh, format!("launch aborted for {exe}: display switch failed"));
+                    return log(
+                        &sh,
+                        format!("launch aborted for {exe}: display switch failed"),
+                    );
                 }
                 match sys::shell_open(&target) {
                     Ok(()) => {
@@ -1109,8 +1109,7 @@ impl Engine {
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                if focus_interval
-                    .is_some_and(|interval| self.last_fg.elapsed() >= interval || due)
+                if focus_interval.is_some_and(|interval| self.last_fg.elapsed() >= interval || due)
                 {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();

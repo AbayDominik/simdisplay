@@ -140,14 +140,12 @@ pub fn normalize_primary_origin(monitors: &[MonitorState]) -> Result<(Vec<Monito
     let oy = monitors[primary_idx].y;
     let mut normalized = Vec::with_capacity(monitors.len());
     for m in monitors {
-        let x = m
-            .x
-            .checked_sub(ox)
-            .ok_or_else(|| anyhow!("monitor X coordinate overflows when normalizing primary origin"))?;
-        let y = m
-            .y
-            .checked_sub(oy)
-            .ok_or_else(|| anyhow!("monitor Y coordinate overflows when normalizing primary origin"))?;
+        let x = m.x.checked_sub(ox).ok_or_else(|| {
+            anyhow!("monitor X coordinate overflows when normalizing primary origin")
+        })?;
+        let y = m.y.checked_sub(oy).ok_or_else(|| {
+            anyhow!("monitor Y coordinate overflows when normalizing primary origin")
+        })?;
         normalized.push(MonitorState { x, y, ..m.clone() });
     }
     Ok((normalized, primary_idx))
