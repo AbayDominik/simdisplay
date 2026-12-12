@@ -3,34 +3,47 @@ on:
   push:
     tags:
       - "v*"
+
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+
 jobs:
-  release:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      upload_artifacts: true
+
+  publish:
+    needs: build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Verify release tag
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sim-display-downloads
+          path: dist
+      - name: Verify release tag & extract notes
+        id: meta
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match Cargo.toml version v$version" }
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo build --release --locked
-      - name: Install Inno Setup & Minisign
-        shell: pwsh
-        run: choco install innosetup minisign --yes --no-progress
-      - name: Package release downloads
-        shell: pwsh
-        run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          .\scripts\package-windows.ps1 -Version $version
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $extracted = ""
+          if (Test-Path "CHANGELOG.md") {
+            $raw = Get-Content "CHANGELOG.md" -Raw
+            $pattern = "(?ms)^##\s+\[?v?$([regex]::Escape($version))\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+            if ($raw -match $pattern) {
+              $extracted = $Matches[1].Trim()
+            }
+          }
+          [System.IO.File]::WriteAllText($notesFile, $extracted)
+          "notes_file=$notesFile" >> $env:GITHUB_OUTPUT
+          "has_notes=$([bool]$extracted)" >> $env:GITHUB_OUTPUT
       - name: Sign release checksums with Minisign
         shell: pwsh
         env:
@@ -38,6 +51,7 @@ jobs:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           if (-not $env:MINISIGN_SECRET_KEY) { throw "MINISIGN_SECRET_KEY secret is not configured" }
+          choco install minisign --yes --no-progress
           $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
           try {
             [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
@@ -46,28 +60,26 @@ jobs:
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
           }
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/sim-display-setup.exe
+            dist/sim-display-portable-windows-x64.zip
+            dist/sim-display-checksums.sha256
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $argsList = @(
-            "release", "create", $tag,
-            "--title", "Sim Display $tag",
-            "--generate-notes"
-          )
-          if (Test-Path ".github/RELEASE_NOTES.md") {
-            $body = (Get-Content ".github/RELEASE_NOTES.md" -Raw).Trim()
-            if ($body) {
-              $argsList += @("--notes", $body)
-            }
-          }
-          if ($tag -like "*-*") {
-            $argsList += "--prerelease"
+          $argsList = @("release", "create", $tag, "--title", "Sim Display $tag")
+          if ("${{ steps.meta.outputs.has_notes }}" -eq "True") {
+            $argsList += @("--notes-file", "${{ steps.meta.outputs.notes_file }}")
           } else {
-            $argsList += "--latest"
+            $argsList += "--generate-notes"
           }
+          if ($tag -like "*-*") { $argsList += "--prerelease" } else { $argsList += "--latest" }
           $argsList += @(
             "dist/sim-display-setup.exe",
             "dist/sim-display-portable-windows-x64.zip",

@@ -1,30 +1,70 @@
 name: build
 on:
   push:
+    branches: ["main"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      upload_artifacts:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  build:
+  check-portable:
+    name: Pure crate tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run platform-independent unit tests
+        run: |
+          cargo test --lib config::tests
+          cargo test --lib layout::tests
+          cargo test --lib i18n::tests
+
+  build-windows:
+    name: Build & Package (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo build --release --locked
-      - name: Install Inno Setup
+      - name: Security & license audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-deny & Inno Setup
         shell: pwsh
-        run: choco install innosetup --yes --no-progress
+        run: |
+          cargo install --locked cargo-deny
+          choco install innosetup --version=6.4.3 --yes --no-progress
+      - run: cargo deny check
+      - run: cargo fmt --all -- --check
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo build --release
       - name: Package Windows downloads
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           .\scripts\package-windows.ps1 -Version $version
-      - uses: actions/upload-artifact@v7
+      - if: ${{ inputs.upload_artifacts }}
+        uses: actions/upload-artifact@v4
         with:
           name: sim-display-downloads
           if-no-files-found: error

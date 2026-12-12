@@ -98,6 +98,60 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
     }
 }
 
+fn get_hdr_state(adapter_id: windows::Win32::Foundation::LUID, source_id: u32) -> Option<bool> {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    };
+    unsafe {
+        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            ..std::mem::zeroed()
+        };
+        if DisplayConfigGetDeviceInfo(&mut info.header) == 0 {
+            let enabled = (info.Anonymous.value & 0x2) != 0;
+            Some(enabled)
+        } else {
+            None
+        }
+    }
+}
+
+fn set_hdr_state(adapter_id: windows::Win32::Foundation::LUID, source_id: u32, enable: bool) {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigSetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
+    };
+    unsafe {
+        let mut req = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                size: std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            ..std::mem::zeroed()
+        };
+        if enable {
+            req.Anonymous.value |= 0x1;
+        }
+        let _ = DisplayConfigSetDeviceInfo(&req.header);
+    }
+}
+
+pub fn set_hdr_for_all(enable: bool) -> Result<()> {
+    let (paths, _) = query_paths()?;
+    for p in &paths {
+        set_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable);
+    }
+    Ok(())
+}
+
 pub fn enumerate() -> Result<Vec<Active>> {
     let (paths, modes) = query_paths()?;
     let mut out = Vec::new();
@@ -150,6 +204,12 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             height: dm.dmPelsHeight,
             refresh: dm.dmDisplayFrequency,
             scale: dpi::get_scale_or_default(m.adapter, m.source_id),
+            refresh_exact: Some((
+                a.path.targetInfo.refreshRate.Numerator,
+                a.path.targetInfo.refreshRate.Denominator,
+            )),
+            orientation: unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 },
+            hdr: get_hdr_state(a.path.targetInfo.adapterId, a.path.targetInfo.id),
         });
     }
     if v.is_empty() {
@@ -447,6 +507,9 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
                 &Profile {
                     name: "rollback".into(),
                     monitors: before,
+                    hotkey: None,
+                    audio_device: None,
+                    confirmed: true,
                 },
                 true,
             ) {
@@ -481,6 +544,9 @@ pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
     Ok(Profile {
         name: name.to_string(),
         monitors: layout::sim_triple_layout(&cur, w, h, refresh)?,
+        hotkey: None,
+        audio_device: None,
+        confirmed: true,
     })
 }
 pub fn sim_triple_mixed(
@@ -495,6 +561,9 @@ pub fn sim_triple_mixed(
     Ok(Profile {
         name: name.to_string(),
         monitors: layout::sim_triple_mixed_layout(&cur, cw, ch, sw, sh, refresh)?,
+        hotkey: None,
+        audio_device: None,
+        confirmed: true,
     })
 }
 

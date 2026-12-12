@@ -312,6 +312,11 @@ fn revert_exists() -> bool {
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
+pub fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
+    revert(sh);
+    run_hook_command(sh, "post-exit", post_exit);
+}
+
 pub fn revert(sh: &SharedRef) {
     let Ok(path) = config::revert_path() else {
         return;
@@ -334,6 +339,14 @@ pub fn revert(sh: &SharedRef) {
         }
         None => log(sh, "revert.json unreadable"),
     }
+}
+
+fn run_hook_command(sh: &SharedRef, label: &str, raw: Option<&str>) {
+    let Some(cmd_line) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    log(sh, format!("Running {label} hook: {cmd_line}"));
+    let _ = crate::sys::spawn_detached("cmd.exe", &["/C", cmd_line]);
 }
 
 fn save_revert(sh: &SharedRef) -> bool {
@@ -359,6 +372,9 @@ fn save_revert(sh: &SharedRef) -> bool {
             let prev = Profile {
                 name: "previous".into(),
                 monitors: m,
+                hotkey: None,
+                audio_device: None,
+                confirmed: true,
             };
             match serde_json::to_vec_pretty(&prev)
                 .map_err(anyhow::Error::from)
