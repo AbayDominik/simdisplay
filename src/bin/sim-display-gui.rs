@@ -389,8 +389,9 @@ fn start_ipc_server(
             let tray_ok = tray_ok.clone();
             let updates = updates.clone();
             let expected_token = server_token.clone();
+            let pipe_raw = pipe.0 as usize;
             std::thread::spawn(move || {
-                let file = unsafe { File::from_raw_handle(pipe.0 as RawHandle) };
+                let file = unsafe { File::from_raw_handle(pipe_raw as RawHandle) };
                 let mut reader = BufReader::new(file);
                 let mut line = String::new();
                 loop {
