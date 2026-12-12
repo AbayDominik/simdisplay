@@ -328,21 +328,6 @@ pub fn set_startup(enable: bool) -> Result<String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_key_parser_matches_only_the_exact_value_name() {
-        assert!(run_key_has_task(
-            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplay    REG_SZ    \"C:\\\\Sim Display.exe\" --tray\n"
-        ));
-        assert!(!run_key_has_task(
-            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplayBackup    REG_SZ    \"C:\\\\backup.exe\"\n"
-        ));
-    }
-}
-
 #[cfg(windows)]
 pub fn process_exe_name(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
@@ -373,5 +358,20 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
             .file_name()
             .and_then(|n| n.to_str())
             .map(|n| n.to_ascii_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_key_parser_matches_only_the_exact_value_name() {
+        assert!(run_key_has_task(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplay    REG_SZ    \"C:\\\\Sim Display.exe\" --tray\n"
+        ));
+        assert!(!run_key_has_task(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n    SimDisplayBackup    REG_SZ    \"C:\\\\backup.exe\"\n"
+        ));
     }
 }
