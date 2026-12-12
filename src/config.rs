@@ -477,7 +477,7 @@ mod tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.language, Language::English);
         assert_eq!(config.alt_tab_delay_s, 1);
-        assert_eq!(config.restore_hotkey, "Ctrl+Alt+Shift+R");
+        assert!(config.restore_hotkey.is_empty());
         assert!(!config.fullscreen.only_selected);
         assert!(config.fullscreen.include.is_empty());
         assert!(config.fullscreen.rules.is_empty());
