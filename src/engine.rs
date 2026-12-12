@@ -310,7 +310,7 @@ pub fn revert(sh: &SharedRef) {
     match read_revert() {
         Some(p) => {
             log(sh, "restoring previous layout...");
-            match display::apply(&p) {
+            match display::apply_best_effort(&p) {
                 Ok(_) => {
                     log(sh, "previous layout restored");
                     if let Err(e) = std::fs::remove_file(&path) {

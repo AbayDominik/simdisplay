@@ -5,6 +5,20 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const SHADOW_TOLERANCE: i32 = 16;
+
+fn rect_covers_single_monitor(win: RECT, mon: RECT) -> bool {
+    if win.left > mon.left || win.top > mon.top || win.right < mon.right || win.bottom < mon.bottom
+    {
+        return false;
+    }
+    let win_w = win.right.saturating_sub(win.left);
+    let win_h = win.bottom.saturating_sub(win.top);
+    let mon_w = mon.right.saturating_sub(mon.left);
+    let mon_h = mon.bottom.saturating_sub(mon.top);
+    win_w <= mon_w + SHADOW_TOLERANCE && win_h <= mon_h + SHADOW_TOLERANCE
+}
+
 /// (window, process id) of the foreground window; None while Windows is switching (alt-tab, UAC...).
 pub fn foreground() -> Option<(HWND, u32)> {
     unsafe {
@@ -22,8 +36,9 @@ pub fn foreground() -> Option<(HWND, u32)> {
     }
 }
 
-/// If the window has no title bar and covers a whole monitor (borderless or exclusive
-/// fullscreen), returns that monitor's GDI name (\\.\DISPLAYn).
+/// If the window has no title bar and covers a single whole monitor (borderless or exclusive
+/// fullscreen), returns that monitor's GDI name (\\.\DISPLAYn). Windows spanning multiple
+/// monitors return None so triple-screen games are not isolated to a single monitor.
 pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
     unsafe {
         if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
@@ -57,11 +72,39 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
         if !GetMonitorInfoW(hm, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
             return None;
         }
-        let m = mi.monitorInfo.rcMonitor;
-        if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom {
+        if rect_covers_single_monitor(r, mi.monitorInfo.rcMonitor) {
             Some(from_wide(&mi.szDevice))
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rect_covers_single_monitor;
+    use windows::Win32::Foundation::RECT;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn single_monitor_borderless_with_dwm_shadow_matches() {
+        let mon = rect(0, 0, 2560, 1440);
+        let win = rect(-7, 0, 2567, 1447);
+        assert!(rect_covers_single_monitor(win, mon));
+    }
+
+    #[test]
+    fn triple_screen_spanned_window_is_ignored() {
+        let center = rect(0, 0, 1920, 1080);
+        let spanned = rect(-1920, 0, 3840, 1080);
+        assert!(!rect_covers_single_monitor(spanned, center));
     }
 }

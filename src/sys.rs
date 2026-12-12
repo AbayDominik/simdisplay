@@ -5,6 +5,7 @@ use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 use std::{thread, time::Duration};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -26,6 +27,11 @@ const TASK: &str = "SimDisplay";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static IPC_TOKEN: OnceLock<String> = OnceLock::new();
+
+pub fn set_ipc_token(token: String) {
+    let _ = IPC_TOKEN.set(token);
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -251,6 +257,9 @@ pub fn open_ui_window(ui_port: u16, updated_version: Option<&str>) {
     };
     let mut cmd = Command::new(exe);
     cmd.args(["--ui", "--port", &ui_port.to_string()]);
+    if let Some(token) = IPC_TOKEN.get() {
+        cmd.args(["--token", token]);
+    }
     if let Some(version) = updated_version {
         cmd.args(["--updated-version", version]);
     }
