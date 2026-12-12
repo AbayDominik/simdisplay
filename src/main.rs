@@ -34,10 +34,10 @@ fn save_revert_if_missing() -> Result<()> {
 fn main() -> Result<()> {
     sim_display::init_process();
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let mut cfg = config::load()?;
     match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["current"] => print_layout(&display::capture()?),
         ["list"] => {
+            let cfg = config::load()?;
             for (n, p) in &cfg.profiles {
                 println!("[{n}]");
                 print_layout(&p.monitors);
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
             }
         }
         ["capture", name] => {
+            let mut cfg = config::load()?;
             let p = Profile { name: name.to_string(), monitors: display::capture()? };
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
@@ -58,6 +59,7 @@ fn main() -> Result<()> {
             println!("saved '{name}'");
         }
         ["sim-triple", name, rest @ ..] if rest.len() <= 3 => {
+            let mut cfg = config::load()?;
             let hz: u32 = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(240);
             let (cw, ch) = rest.get(1).map(|s| parse_res(s)).transpose()?.unwrap_or((1920, 1080));
             let (sw, sh) = rest.get(2).map(|s| parse_res(s)).transpose()?.unwrap_or((cw, ch));
@@ -69,6 +71,7 @@ fn main() -> Result<()> {
             println!("saved '{name}'");
         }
         ["apply", name] => {
+            let cfg = config::load()?;
             let p = cfg.profiles.get(*name).with_context(|| format!("no profile '{name}'"))?;
             save_revert_if_missing()?;
             if display::apply(p)? {

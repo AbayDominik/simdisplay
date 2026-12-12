@@ -209,27 +209,31 @@ fn monitor_map(
             ui.make_persistent_id(("monitor-map", id_salt, index)),
             egui::Sense::hover(),
         );
-        hit.on_hover_text(format!(
-            "{}\n{} x {} @ {} Hz\n{}: {}, {}\n{}: {}%{}",
-            monitor.name,
+        let name = monitor.name.clone();
+        let (w, h, hz, mx, my, scale) = (
             monitor.width,
             monitor.height,
             monitor.refresh,
-            i18n::text(language, "Position"),
             monitor.x,
             monitor.y,
-            i18n::text(language, "Scale"),
             monitor.scale,
-            if primary {
-                if language == Language::Hungarian {
-                    "\nElsődleges kijelző"
+        );
+        hit.on_hover_ui(move |ui| {
+            ui.label(format!(
+                "{name}\n{w} x {h} @ {hz} Hz\n{}: {mx}, {my}\n{}: {scale}%{}",
+                i18n::text(language, "Position"),
+                i18n::text(language, "Scale"),
+                if primary {
+                    if language == Language::Hungarian {
+                        "\nElsődleges kijelző"
+                    } else {
+                        "\nPrimary display"
+                    }
                 } else {
-                    "\nPrimary display"
+                    ""
                 }
-            } else {
-                ""
-            }
-        ));
+            ));
+        });
     }
 }
 
@@ -276,6 +280,8 @@ struct App {
     borderless: bool,
     delay_ms: u64,
     rect: [i32; 4],
+    cached_logs: Vec<String>,
+    cached_log_count: u64,
 }
 
 impl App {
@@ -331,6 +337,8 @@ impl App {
             borderless: true,
             delay_ms: 0,
             rect,
+            cached_logs: Vec::new(),
+            cached_log_count: 0,
         }
     }
 
@@ -431,8 +439,15 @@ impl App {
             let _ = tx.send(updater::download_and_install(&rel).map_err(|e| format!("{e:#}")));
         });
     }
-    fn poll_updater(&mut self, cfg: &Config, status: &str, tray_ok: bool) {
-        if !self.startup_update_checked && cfg.check_updates {
+    fn poll_updater(
+        &mut self,
+        check_updates: bool,
+        auto_update: bool,
+        language: Language,
+        is_idle: bool,
+        tray_ok: bool,
+    ) {
+        if !self.startup_update_checked && check_updates {
             self.startup_update_checked = true;
             self.start_update_check(true);
         }
@@ -450,7 +465,7 @@ impl App {
                 Err(e) if self.update_status.as_deref() == Some("Checking for updates...") => {
                     self.update_status = Some(format!(
                         "{}: {e}",
-                        i18n::text(cfg.language, "Update check failed")
+                        i18n::text(language, "Update check failed")
                     ));
                 }
                 _ => {}
@@ -459,7 +474,7 @@ impl App {
         if let Some(rel) = self
             .available_update
             .clone()
-            .filter(|_| cfg.auto_update && !self.update_in_progress && status == "idle")
+            .filter(|_| auto_update && !self.update_in_progress && is_idle)
         {
             self.start_update_install(rel);
         }
@@ -476,10 +491,8 @@ impl App {
                 }
                 Err(e) => {
                     engine::log(&self.shared, format!("update failed: {e}"));
-                    self.update_status = Some(format!(
-                        "{}: {e}",
-                        i18n::text(cfg.language, "Update failed")
-                    ));
+                    self.update_status =
+                        Some(format!("{}: {e}", i18n::text(language, "Update failed")));
                 }
             }
         }
@@ -513,18 +526,22 @@ impl eframe::App for App {
                 self.closing_to_tray = true;
                 let _ = sys::trim_working_set();
             }
-            let (cfg_h, st_h) = {
+            let (check_updates, auto_update, language, is_idle) = {
                 let g = engine::lock(&self.shared);
-                (g.cfg.clone(), g.status.clone())
+                (
+                    g.cfg.check_updates,
+                    g.cfg.auto_update,
+                    g.cfg.language,
+                    g.status == "idle",
+                )
             };
-            self.poll_updater(&cfg_h, &st_h, tray_ok);
+            self.poll_updater(check_updates, auto_update, language, is_idle, tray_ok);
             let delay = if self.update_rx.is_some() || self.install_rx.is_some() {
                 Duration::from_millis(200)
             } else {
                 HIDDEN_REPAINT_FALLBACK
             };
             ctx.request_repaint_after(delay);
-            std::thread::sleep(Duration::from_millis(50));
             return;
         }
 
@@ -555,14 +572,14 @@ impl eframe::App for App {
             self.last_monitor_refresh = Instant::now();
         }
         let sh = self.shared.clone();
-        let (cfg, status, logs, elevated) = {
+        let (cfg, status, elevated) = {
             let g = engine::lock(&sh);
-            let logs = if self.page == Page::Activity {
-                g.log.iter().cloned().collect()
-            } else {
-                Vec::new()
-            };
-            (g.cfg.clone(), g.status.clone(), logs, g.elevated)
+            if self.page == Page::Activity && g.log_count != self.cached_log_count {
+                self.cached_logs.clear();
+                self.cached_logs.extend(g.log.iter().cloned());
+                self.cached_log_count = g.log_count;
+            }
+            (g.cfg.clone(), g.status.clone(), g.elevated)
         };
         let language = cfg.language;
 
@@ -684,7 +701,13 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
-            self.poll_updater(&cfg, &status, tray_ok);
+            self.poll_updater(
+                cfg.check_updates,
+                cfg.auto_update,
+                language,
+                status == "idle",
+                tray_ok,
+            );
             if let Some(rel) = self.available_update.clone() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1225,7 +1248,7 @@ impl eframe::App for App {
                         if ui.button(i18n::text(language, "Refresh")).clicked() {
                             self.refresh_monitors();
                         }
-                        for m in self.monitors.clone() {
+                        for m in &self.monitors {
                             ui.horizontal(|ui| {
                                 ui.monospace(format!(
                                     "{:<20} {}x{} @{}Hz ({},{}) {}%",
@@ -1904,11 +1927,11 @@ impl eframe::App for App {
                 // ------------------------------------------------ log
                 if self.page == Page::Activity {
                 ui.heading(i18n::text(language, "Log"));
-                if logs.is_empty() {
+                if self.cached_logs.is_empty() {
                     ui.label(i18n::text(language, "No events have been recorded yet."));
                 }
                 egui::ScrollArea::vertical().id_salt("log").max_height(600.0).stick_to_bottom(true).show(ui, |ui| {
-                    for l in &logs {
+                    for l in &self.cached_logs {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.monospace(i18n::log_line(language, l).as_ref());
                         });

@@ -26,8 +26,19 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn with_wide<T>(s: &str, f: impl FnOnce(PCWSTR) -> T) -> T {
+    let mut stack = [0u16; 40];
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len + 1 >= stack.len() {
+            let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+            return f(PCWSTR(wide.as_ptr()));
+        }
+        stack[len] = unit;
+        len += 1;
+    }
+    stack[len] = 0;
+    f(PCWSTR(stack.as_ptr()))
 }
 
 fn query_paths() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
@@ -106,11 +117,11 @@ pub fn enumerate() -> Result<Vec<Active>> {
 pub fn capture() -> Result<Vec<MonitorState>> {
     let mut v = Vec::new();
     for m in enumerate()? {
-        let name = to_wide(&m.gdi);
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
-        let ok =
-            unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) };
+        let ok = with_wide(&m.gdi, |name| unsafe {
+            EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut dm)
+        });
         if !ok.as_bool() {
             bail!("EnumDisplaySettings failed for {}", m.gdi);
         }
@@ -135,29 +146,25 @@ pub fn capture() -> Result<Vec<MonitorState>> {
 
 /// Refresh rates the monitor offers at exactly w x h.
 pub fn supported_refresh(gdi: &str, w: u32, h: u32) -> Vec<u32> {
-    let name = to_wide(gdi);
-    let mut out: Vec<u32> = Vec::new();
-    let mut i = 0u32;
-    loop {
-        let mut dm: DEVMODEW = unsafe { zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
-        let ok = unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR(name.as_ptr()),
-                ENUM_DISPLAY_SETTINGS_MODE(i),
-                &mut dm,
-            )
-        };
-        if !ok.as_bool() {
-            break;
+    with_wide(gdi, |name| {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0u32;
+        loop {
+            let mut dm: DEVMODEW = unsafe { zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            let ok = unsafe { EnumDisplaySettingsW(name, ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) };
+            if !ok.as_bool() {
+                break;
+            }
+            if dm.dmPelsWidth == w && dm.dmPelsHeight == h && !out.contains(&dm.dmDisplayFrequency)
+            {
+                out.push(dm.dmDisplayFrequency);
+            }
+            i += 1;
         }
-        if dm.dmPelsWidth == w && dm.dmPelsHeight == h && !out.contains(&dm.dmDisplayFrequency) {
-            out.push(dm.dmDisplayFrequency);
-        }
-        i += 1;
-    }
-    out.sort_unstable();
-    out
+        out.sort_unstable();
+        out
+    })
 }
 
 fn wait_until_displays<F>(timeout: Duration, mut predicate: F)
@@ -222,8 +229,29 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         plan.push((&cur[mi], t, idx == primary_idx));
     }
 
-    // 0) validate every mode BEFORE touching anything
-    for (m, t, _) in &plan {
+    // 0) validate every mode BEFORE touching anything (skip full mode scan if already active)
+    let mut needs_mode_commit = cur.len() != wanted_monitors.len();
+    for (m, t, is_primary) in &plan {
+        let mut cur_dm: DEVMODEW = unsafe { zeroed() };
+        cur_dm.dmSize = size_of::<DEVMODEW>() as u16;
+        let has_cur = with_wide(&m.gdi, |name| unsafe {
+            EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut cur_dm).as_bool()
+        });
+        let cur_pos = unsafe { cur_dm.Anonymous1.Anonymous2.dmPosition };
+        let already_at_mode = has_cur
+            && cur_dm.dmPelsWidth == t.width
+            && cur_dm.dmPelsHeight == t.height
+            && cur_dm.dmDisplayFrequency.abs_diff(t.refresh) <= 1;
+        let already_at_pos = has_cur
+            && cur_pos.x == t.x
+            && cur_pos.y == t.y
+            && (!*is_primary || (cur_pos.x == 0 && cur_pos.y == 0));
+        if !already_at_mode || !already_at_pos {
+            needs_mode_commit = true;
+        }
+        if already_at_mode {
+            continue;
+        }
         let rates = supported_refresh(&m.gdi, t.width, t.height);
         if rates.is_empty() {
             bail!(
@@ -245,83 +273,83 @@ fn apply_inner(profile: &Profile) -> Result<()> {
         }
     }
 
-    // 1) queue mode + position changes (primary first, then remaining profile monitors)
-    plan.sort_by_key(|(_, _, is_primary)| !*is_primary);
-    for (m, t, is_primary) in &plan {
-        let mut dm: DEVMODEW = unsafe { zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
-        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        dm.dmPelsWidth = t.width;
-        dm.dmPelsHeight = t.height;
-        dm.dmDisplayFrequency = t.refresh;
-        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: t.x, y: t.y };
-        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if *is_primary {
-            flags |= CDS_SET_PRIMARY;
+    if needs_mode_commit {
+        // 1) queue mode + position changes (primary first, then remaining profile monitors)
+        plan.sort_by_key(|(_, _, is_primary)| !*is_primary);
+        for (m, t, is_primary) in &plan {
+            let mut dm: DEVMODEW = unsafe { zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            dm.dmPelsWidth = t.width;
+            dm.dmPelsHeight = t.height;
+            dm.dmDisplayFrequency = t.refresh;
+            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: t.x, y: t.y };
+            let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+            if *is_primary {
+                flags |= CDS_SET_PRIMARY;
+            }
+            let r = with_wide(&m.gdi, |name| unsafe {
+                ChangeDisplaySettingsExW(
+                    name,
+                    Some(&dm as *const DEVMODEW),
+                    HWND::default(),
+                    flags,
+                    None,
+                )
+            });
+            if r != DISP_CHANGE_SUCCESSFUL {
+                bail!(
+                    "{}: {}x{}@{} rejected (DISP_CHANGE {})",
+                    t.name,
+                    t.width,
+                    t.height,
+                    t.refresh,
+                    r.0
+                );
+            }
         }
-        let name = to_wide(&m.gdi);
-        let r = unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(name.as_ptr()),
-                Some(&dm as *const DEVMODEW),
-                HWND::default(),
-                flags,
-                None,
-            )
-        };
-        if r != DISP_CHANGE_SUCCESSFUL {
-            bail!(
-                "{}: {}x{}@{} rejected (DISP_CHANGE {})",
-                t.name,
-                t.width,
-                t.height,
-                t.refresh,
-                r.0
-            );
-        }
-    }
 
-    // Detach any currently active monitors that are not part of a subset profile
-    for extra in cur.iter().filter(|c| {
-        !wanted_monitors
-            .iter()
-            .any(|t| t.device_path == c.device_path)
-    }) {
-        let mut dm: DEVMODEW = unsafe { zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
-        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-        dm.dmPelsWidth = 0;
-        dm.dmPelsHeight = 0;
-        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
-        let name = to_wide(&extra.gdi);
-        let r = unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(name.as_ptr()),
-                Some(&dm as *const DEVMODEW),
-                HWND::default(),
-                CDS_UPDATEREGISTRY | CDS_NORESET,
-                None,
-            )
-        };
-        if r != DISP_CHANGE_SUCCESSFUL {
-            bail!("detach {} rejected (DISP_CHANGE {})", extra.friendly, r.0);
-        }
-    }
-
-    // 2) commit all of them at once
-    let r = unsafe {
-        ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
-    };
-    if r != DISP_CHANGE_SUCCESSFUL {
-        bail!("commit failed (DISP_CHANGE {})", r.0);
-    }
-    wait_until_displays(Duration::from_millis(4000), |active| {
-        let mut used = Vec::new();
-        active.len() == wanted_monitors.len()
-            && wanted_monitors
+        // Detach any currently active monitors that are not part of a subset profile
+        for extra in cur.iter().filter(|c| {
+            !wanted_monitors
                 .iter()
-                .all(|t| resolve(active, t, &mut used).is_some())
-    });
+                .any(|t| t.device_path == c.device_path)
+        }) {
+            let mut dm: DEVMODEW = unsafe { zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            dm.dmPelsWidth = 0;
+            dm.dmPelsHeight = 0;
+            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+            let r = with_wide(&extra.gdi, |name| unsafe {
+                ChangeDisplaySettingsExW(
+                    name,
+                    Some(&dm as *const DEVMODEW),
+                    HWND::default(),
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    None,
+                )
+            });
+            if r != DISP_CHANGE_SUCCESSFUL {
+                bail!("detach {} rejected (DISP_CHANGE {})", extra.friendly, r.0);
+            }
+        }
+
+        // 2) commit all of them at once
+        let r = unsafe {
+            ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+        };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            bail!("commit failed (DISP_CHANGE {})", r.0);
+        }
+        wait_until_displays(Duration::from_millis(4000), |active| {
+            let mut used = Vec::new();
+            active.len() == wanted_monitors.len()
+                && wanted_monitors
+                    .iter()
+                    .all(|t| resolve(active, t, &mut used).is_some())
+        });
+    }
 
     // 3) scaling, after the new resolutions are live
     let cur = enumerate()?;
@@ -387,20 +415,38 @@ pub fn sim_triple_mixed(
 
 /// Device path of the primary monitor (the one at 0,0).
 pub fn primary_device_path() -> Result<String> {
-    let cur = capture()?;
-    cur.iter()
-        .find(|m| m.x == 0 && m.y == 0)
-        .or_else(|| cur.first())
-        .map(|m| m.device_path.clone())
-        .ok_or_else(|| anyhow!("no active monitors"))
+    let (paths, modes) = query_paths()?;
+    let mut fallback: Option<String> = None;
+    for (index, p) in paths.iter().enumerate() {
+        let (_, device_path, _) =
+            names_for(p).with_context(|| format!("reading active display path {index}"))?;
+        let mi = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if let Some(m) = modes.get(mi) {
+            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let pos = unsafe { m.Anonymous.sourceMode.position };
+                if pos.x == 0 && pos.y == 0 {
+                    return Ok(device_path);
+                }
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(device_path);
+        }
+    }
+    fallback.ok_or_else(|| anyhow!("no active monitors"))
 }
 
 /// Map a GDI name (\\.\DISPLAY2) to the stable monitor device path.
 pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
-    Ok(enumerate()?
-        .into_iter()
-        .find(|a| a.gdi.eq_ignore_ascii_case(gdi))
-        .map(|a| a.device_path))
+    let (paths, _) = query_paths()?;
+    for (index, p) in paths.iter().enumerate() {
+        let (path_gdi, device_path, _) =
+            names_for(p).with_context(|| format!("reading active display path {index}"))?;
+        if path_gdi.eq_ignore_ascii_case(gdi) {
+            return Ok(Some(device_path));
+        }
+    }
+    Ok(None)
 }
 
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
@@ -464,16 +510,15 @@ fn legacy_detach(keep: &str) -> Result<()> {
             dm.dmFields = DM_POSITION;
             flags |= CDS_SET_PRIMARY;
         }
-        let name = to_wide(&m.gdi);
-        let r = unsafe {
+        let r = with_wide(&m.gdi, |name| unsafe {
             ChangeDisplaySettingsExW(
-                PCWSTR(name.as_ptr()),
+                name,
                 Some(&dm as *const DEVMODEW),
                 HWND::default(),
                 flags,
                 None,
             )
-        };
+        });
         if r != DISP_CHANGE_SUCCESSFUL {
             bail!("detach {} rejected (DISP_CHANGE {})", m.friendly, r.0);
         }

@@ -6,7 +6,10 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -293,8 +296,13 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
 }
 
 pub fn dir() -> Result<PathBuf> {
+    static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(cached) = CONFIG_DIR.get() {
+        return Ok(cached.clone());
+    }
     let d = PathBuf::from(std::env::var("APPDATA").context("APPDATA not set")?).join("sim-display");
     fs::create_dir_all(&d)?;
+    let _ = CONFIG_DIR.set(d.clone());
     Ok(d)
 }
 
@@ -411,7 +419,9 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn save(c: &Config) -> Result<()> {
-    write_atomic(&config_path()?, &serde_json::to_vec_pretty(c)?)
+    let mut buf = Vec::with_capacity(4096);
+    serde_json::to_writer_pretty(&mut buf, c)?;
+    write_atomic(&config_path()?, &buf)
 }
 
 pub fn timestamp() -> String {
