@@ -6,7 +6,7 @@
 #define AppPublisher "AbayDominik"
 
 [Setup]
-SetupIconFile=..\assets\icon.ico
+SetupIconFile=assets\icon.ico
 AppId={{F30E6179-5A4D-44B7-ACDF-4F180E8C33CB}
 AppName={#AppName}
 AppVersion={#AppVersion}
