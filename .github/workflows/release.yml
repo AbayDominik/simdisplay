@@ -43,7 +43,10 @@ jobs:
             "--generate-notes"
           )
           if (Test-Path ".github/RELEASE_NOTES.md") {
-            $argsList += @("--notes-file", ".github/RELEASE_NOTES.md")
+            $body = (Get-Content ".github/RELEASE_NOTES.md" -Raw).Trim()
+            if ($body) {
+              $argsList += @("--notes", $body)
+            }
           }
           if ($tag -like "*-*") {
             $argsList += "--prerelease"
