@@ -130,7 +130,7 @@ mod win {
         let exe = std::env::current_exe()?;
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let cmd = stage.join("upd.cmd");
-        std::fs::write(&cmd, format!("@echo off\r\nset /a tries=0\r\n:waitloop\r\ntasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\nif not errorlevel 1 (set /a tries+=1 & if %tries% GEQ 30 exit /b 1 & timeout /t 1 /nobreak >NUL & goto waitloop) > nul\r\nxcopy /E /Y /I \"{src}\\*\" \"{dst}\" > nul\r\nstart \"\" \"{exe}\"\r\nrmdir /S /Q \"{stage}\" > nul 2>&1\r\n", src=ext.display(), dst=dir.display(), exe=exe.display(), stage=stage.display()))?;
+        std::fs::write(&cmd, format!("@echo off\r\nset /a tries=0\r\n:waitloop\r\ntasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\nif not errorlevel 1 (set /a tries+=1 & if %tries% GEQ 30 exit /b 1 & ping -n 2 127.0.0.1 >NUL & goto waitloop) > nul\r\nxcopy /E /Y /I \"{src}\\*\" \"{dst}\" > nul\r\nstart \"\" \"{exe}\"\r\nrmdir /S /Q \"{stage}\" > nul 2>&1\r\n", src=ext.display(), dst=dir.display(), exe=exe.display(), stage=stage.display()))?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
             .creation_flags(NO_WIN)
