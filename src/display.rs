@@ -19,6 +19,8 @@ pub struct Active {
     pub gdi: String,
     pub device_path: String,
     pub friendly: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 pub fn from_wide(buf: &[u16]) -> String {
@@ -97,17 +99,30 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
 }
 
 pub fn enumerate() -> Result<Vec<Active>> {
-    let (paths, _) = query_paths()?;
+    let (paths, modes) = query_paths()?;
     let mut out = Vec::new();
     for (index, p) in paths.iter().enumerate() {
         let (gdi, device_path, friendly) =
             names_for(p).with_context(|| format!("reading active display path {index}"))?;
+        let mi = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let (x, y) = if let Some(m) = modes.get(mi) {
+            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let pos = unsafe { m.Anonymous.sourceMode.position };
+                (pos.x, pos.y)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
         out.push(Active {
             adapter: p.sourceInfo.adapterId,
             source_id: p.sourceInfo.id,
             gdi,
             device_path,
             friendly,
+            x,
+            y,
         });
     }
     Ok(out)
@@ -134,7 +149,7 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
             refresh: dm.dmDisplayFrequency,
-            scale: dpi::get_scale(m.adapter, m.source_id)?,
+            scale: dpi::get_scale_or_default(m.adapter, m.source_id),
         });
     }
     if v.is_empty() {
@@ -186,46 +201,102 @@ where
     }
 }
 
-fn apply_inner(profile: &Profile) -> Result<()> {
-    let (wanted_monitors, primary_idx) = layout::normalize_primary_origin(&profile.monitors)?;
-    let mut cur = enumerate()?;
-    let resolve = |list: &[Active], t: &MonitorState, used: &mut Vec<usize>| -> Option<usize> {
-        if let Some(i) = list
-            .iter()
-            .enumerate()
-            .find(|(i, c)| !used.contains(i) && c.device_path == t.device_path)
-            .map(|(i, _)| i)
-        {
-            used.push(i);
-            return Some(i);
+fn resolve_monitors(list: &[Active], wanted: &[MonitorState]) -> Vec<Option<usize>> {
+    let mut used = vec![false; list.len()];
+    let mut resolved = vec![None; wanted.len()];
+
+    // 1) Exact stable device_path match
+    for (wi, t) in wanted.iter().enumerate() {
+        if let Some((ai, _)) = list.iter().enumerate().find(|(ai, c)| {
+            !used[*ai] && !t.device_path.is_empty() && c.device_path == t.device_path
+        }) {
+            used[ai] = true;
+            resolved[wi] = Some(ai);
+        }
+    }
+
+    // 2) Unique friendly-name match among remaining monitors
+    for (wi, t) in wanted.iter().enumerate() {
+        if resolved[wi].is_some() || t.name.is_empty() {
+            continue;
         }
         let matches: Vec<usize> = list
             .iter()
             .enumerate()
-            .filter(|(i, c)| {
-                !used.contains(i) && !t.name.is_empty() && c.friendly.eq_ignore_ascii_case(&t.name)
-            })
-            .map(|(i, _)| i)
+            .filter(|(ai, c)| !used[*ai] && c.friendly.eq_ignore_ascii_case(&t.name))
+            .map(|(ai, _)| ai)
             .collect();
         if matches.len() == 1 {
-            used.push(matches[0]);
-            return Some(matches[0]);
+            used[matches[0]] = true;
+            resolved[wi] = Some(matches[0]);
         }
-        None
-    };
-    let mut probe_used = Vec::new();
-    if wanted_monitors
+    }
+
+    // 3) Left-to-right (x, y) position fallback for identical monitors (e.g., re-cabled ports)
+    let mut remaining_targets: Vec<usize> = (0..wanted.len())
+        .filter(|&wi| resolved[wi].is_none())
+        .collect();
+    remaining_targets.sort_by_key(|&wi| (wanted[wi].x, wanted[wi].y, wi));
+    for wi in remaining_targets {
+        let t = &wanted[wi];
+        let same_name = list
+            .iter()
+            .enumerate()
+            .filter(|(ai, c)| {
+                !used[*ai] && !t.name.is_empty() && c.friendly.eq_ignore_ascii_case(&t.name)
+            })
+            .min_by_key(|(_, c)| (c.x, c.y))
+            .map(|(ai, _)| ai);
+        let chosen = same_name.or_else(|| {
+            if t.name.is_empty() {
+                list.iter()
+                    .enumerate()
+                    .filter(|(ai, _)| !used[*ai])
+                    .min_by_key(|(_, c)| (c.x, c.y))
+                    .map(|(ai, _)| ai)
+            } else {
+                None
+            }
+        });
+        if let Some(ai) = chosen {
+            used[ai] = true;
+            resolved[wi] = Some(ai);
+        }
+    }
+
+    resolved
+}
+
+fn apply_inner(profile: &Profile, ignore_missing: bool) -> Result<()> {
+    let (mut wanted_monitors, mut primary_idx) =
+        layout::normalize_primary_origin(&profile.monitors)?;
+    let mut cur = enumerate()?;
+    if resolve_monitors(&cur, &wanted_monitors)
         .iter()
-        .any(|t| resolve(&cur, t, &mut probe_used).is_none())
+        .any(Option::is_none)
     {
         enable_all()?;
         cur = enumerate()?;
     }
-    let mut used = Vec::new();
+    let mut resolved = resolve_monitors(&cur, &wanted_monitors);
+    if ignore_missing && resolved.iter().any(Option::is_none) {
+        let present: Vec<MonitorState> = wanted_monitors
+            .iter()
+            .zip(resolved.iter())
+            .filter_map(|(t, slot)| slot.map(|_| t.clone()))
+            .collect();
+        if present.is_empty() {
+            return Ok(());
+        }
+        let (norm, norm_primary) = layout::normalize_primary_origin(&present)?;
+        wanted_monitors = norm;
+        primary_idx = norm_primary;
+        resolved = resolve_monitors(&cur, &wanted_monitors);
+    }
     let mut plan = Vec::with_capacity(wanted_monitors.len());
-    for (idx, t) in wanted_monitors.iter().enumerate() {
-        let mi = resolve(&cur, t, &mut used)
-            .ok_or_else(|| anyhow!("monitor not active: {} ({})", t.name, t.device_path))?;
+    for (idx, (t, slot)) in wanted_monitors.iter().zip(resolved.iter()).enumerate() {
+        let mi =
+            (*slot).ok_or_else(|| anyhow!("monitor not active: {} ({})", t.name, t.device_path))?;
         plan.push((&cur[mi], t, idx == primary_idx));
     }
 
@@ -343,45 +414,63 @@ fn apply_inner(profile: &Profile) -> Result<()> {
             bail!("commit failed (DISP_CHANGE {})", r.0);
         }
         wait_until_displays(Duration::from_millis(4000), |active| {
-            let mut used = Vec::new();
             active.len() == wanted_monitors.len()
-                && wanted_monitors
+                && resolve_monitors(active, &wanted_monitors)
                     .iter()
-                    .all(|t| resolve(active, t, &mut used).is_some())
+                    .all(Option::is_some)
         });
     }
 
-    // 3) scaling, after the new resolutions are live
-    let cur = enumerate()?;
-    let mut used = Vec::new();
-    for t in &wanted_monitors {
-        let mi = resolve(&cur, t, &mut used)
-            .ok_or_else(|| anyhow!("monitor vanished after mode change: {}", t.name))?;
-        let m = &cur[mi];
-        dpi::set_scale(m.adapter, m.source_id, t.scale)
-            .with_context(|| format!("scaling {}", t.name))?;
+    // 3) best-effort DPI scaling after the new resolutions are live (never roll back resolution on DPI quirk)
+    if let Ok(cur) = enumerate() {
+        let resolved_after = resolve_monitors(&cur, &wanted_monitors);
+        for (t, slot) in wanted_monitors.iter().zip(resolved_after.iter()) {
+            if let Some(mi) = *slot {
+                let m = &cur[mi];
+                let _ = dpi::set_scale(m.adapter, m.source_id, t.scale);
+            }
+        }
     }
     Ok(())
 }
 
-/// Apply a profile. Returns Ok(false) if that layout was already active.
-/// If anything fails halfway, the previous layout is restored.
-pub fn apply(profile: &Profile) -> Result<bool> {
+fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
     let before = capture()?;
     let (normalized, _) = layout::normalize_primary_origin(&profile.monitors)?;
     if layout::same_layout(&before, &normalized) {
         return Ok(false);
     }
-    match apply_inner(profile) {
+    match apply_inner(profile, ignore_missing) {
         Ok(()) => Ok(true),
         Err(e) => {
-            if let Err(rollback) = apply_inner(&Profile {
-                name: "rollback".into(),
-                monitors: before,
-            }) {
+            if let Err(rollback) = apply_inner(
+                &Profile {
+                    name: "rollback".into(),
+                    monitors: before,
+                },
+                true,
+            ) {
+                let _ = enable_all();
                 return Err(e.context(format!("rollback also failed: {rollback:#}")));
             }
             Err(e)
+        }
+    }
+}
+
+/// Apply a profile. Returns Ok(false) if that layout was already active.
+/// If anything fails halfway, the previous layout is restored.
+pub fn apply(profile: &Profile) -> Result<bool> {
+    apply_with_mode(profile, false)
+}
+
+/// Apply a profile while ignoring any disconnected monitors, falling back to Extend on failure.
+pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
+    match apply_with_mode(profile, true) {
+        Ok(changed) => Ok(changed),
+        Err(e) => {
+            enable_all().map_err(|ext| e.context(format!("extend fallback failed: {ext:#}")))?;
+            Ok(true)
         }
     }
 }
