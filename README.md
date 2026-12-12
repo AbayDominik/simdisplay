@@ -4,7 +4,7 @@
 
 Sim Display is a Windows utility for managing display configurations. Save your desktop setup, create gaming profiles, and let the application switch between them automatically when your games run.
 
-[**Download latest release**](https://github.com/AbayDominik/simdisplay/releases) · [Report a bug](https://github.com/AbayDominik/simdisplay/issues) · [View source](https://github.com/AbayDominik/simdisplay)
+[**Download latest release**](https://github.com/AbayDominik/simdisplay/releases) · [Report a bug](https://github.com/AbayDominik/simdisplay/issues) · [Browse source code](https://github.com/AbayDominik/simdisplay/tree/main/src)
 
 [![Latest Release](https://img.shields.io/github/v/release/AbayDominik/simdisplay?display_name=tag&sort=semver)](https://github.com/AbayDominik/simdisplay/releases)
 [![License](https://img.shields.io/github/license/AbayDominik/simdisplay)](LICENSE)
