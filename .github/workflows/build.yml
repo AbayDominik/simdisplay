@@ -52,7 +52,15 @@ jobs:
         shell: pwsh
         run: |
           cargo install --locked cargo-deny
-          choco install innosetup --version=6.4.3 --yes --no-progress
+          $innoCompiler = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $innoCompiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed." }
+          }
+          if (-not (Test-Path $innoCompiler)) {
+            throw "Inno Setup compiler not found: $innoCompiler"
+          }
+          Write-Host "Using Inno Setup at $innoCompiler"
       - run: cargo deny check
       - run: cargo fmt --all -- --check
       - run: cargo test
