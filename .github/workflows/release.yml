@@ -61,7 +61,7 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
           }
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/sim-display-setup.exe
