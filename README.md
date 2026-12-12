@@ -1,29 +1,342 @@
 # Sim Display
 
-Windows utility for saving monitor layouts and switching them automatically when games run, with a system-tray UI and CLI.
+**Save your monitor layouts. Switch between them automatically when games launch.**
+
+Sim Display is a Windows utility for managing display configurations. Save your desktop setup, create gaming profiles, and let the application switch between them automatically when your games run.
+
+[**Download latest release**](https://github.com/AbayDominik/simdisplay/releases) · [Report a bug](https://github.com/AbayDominik/simdisplay/issues) · [View source](https://github.com/AbayDominik/simdisplay)
+
+[![Latest Release](https://img.shields.io/github/v/release/AbayDominik/simdisplay?display_name=tag&sort=semver)](https://github.com/AbayDominik/simdisplay/releases)
+[![License](https://img.shields.io/github/license/AbayDominik/simdisplay)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Download and installation](#download-and-installation)
+- [Getting started](#getting-started)
+- [Display profiles](#display-profiles)
+- [Game rules and fullscreen automation](#game-rules-and-fullscreen-automation)
+- [Window sizing](#window-sizing)
+- [Command-line interface](#command-line-interface)
+- [Configuration and recovery](#configuration-and-recovery)
+- [Performance and background operation](#performance-and-background-operation)
+- [Updates](#updates)
+- [Troubleshooting](#troubleshooting)
+- [Building from source](#building-from-source)
+- [License](#license)
 
 ## Features
-- Capture and apply monitor profiles (resolution, refresh rate, position, and DPI scaling).
-- Create uniform or mixed-resolution three-monitor profiles.
-- Confirm before replacing or deleting saved display profiles.
-- Optionally turn off other monitors when configured games run.
-- Resize game windows to span the display layout or a custom rectangle.
-- Restore displays on game exit, optionally on Alt-Tab.
-- Optional emergency restore hotkey, unbound by default.
-- Automatic engine crash recovery and UWP/Xbox process matching.
-- Full English and Hungarian localization.
-- Built-in GitHub Releases update checker and SHA-256-verified self-updater.
 
-## Download and install
+| Feature | Description |
+|---|---|
+| Display profiles | Save and apply resolution, refresh rate, monitor position and DPI scaling. |
+| Mixed-resolution triples | Create three-monitor layouts with different resolutions, such as a 1440p center and 1080p sides. |
+| Automatic switching | Apply saved display profiles when configured games start. |
+| Monitor isolation | Turn off other monitors while a game is running. |
+| Fullscreen detection | Monitor all fullscreen applications or only selected executables. |
+| Window sizing | Span multiple displays or apply a custom window position and size. |
+| Automatic restoration | Restore your previous display configuration when a game exits. |
+| Alt-Tab handling | Optionally restore displays when switching away from a game. |
+| Recovery | Recover saved display configurations after an unexpected interruption. |
+| System tray | Manage the application and access recovery options from the Windows notification area. |
+| Command line | Capture, list, apply and restore display configurations from the terminal. |
+| Automatic updates | Check GitHub Releases and verify downloaded updates using SHA-256. |
+| Localization | English and Hungarian interface, status messages and activity logs. |
 
-Download `sim-display-setup.exe` or the portable ZIP from the Releases page. SHA-256 checksums are published alongside both files.
+## Download and installation
 
-Executables are currently unsigned, so Windows may show a SmartScreen warning.
+Download the latest stable version from the [GitHub Releases page](https://github.com/AbayDominik/simdisplay/releases).
 
-## Command line
+Two packages are available:
 
-`sim-display.exe current | list | capture <name> | sim-triple <name> [hz] [WxH] [sideWxH] | apply <name> | restore | isolate [monitor] | enable-all | run`
+| File | Description |
+|---|---|
+| `sim-display-setup.exe` | Installs Sim Display for your Windows user and creates a Start menu shortcut. |
+| Portable ZIP | Extract the archive and run the application without installing it. |
 
-Configuration, logs, and recovery state are stored in `%APPDATA%\sim-display\`.
+SHA-256 checksums are published alongside both downloads.
 
-Licensed under GPL-3.0.
+**Requirements**
+- 64-bit Windows.
+- No Rust installation required.
+- No administrator rights required for normal installation and operation.
+
+> **Windows SmartScreen:** The executables are currently unsigned. Windows may therefore display an unknown-publisher warning when launching them. Removing this warning requires a trusted Authenticode code-signing certificate. Even after signing, SmartScreen reputation may take time to build.
+
+For unreleased builds, download the `sim-display-downloads` artifact from a successful workflow run in the repository's [Actions](https://github.com/AbayDominik/simdisplay/actions) tab.
+
+## Getting started
+
+### 1. Save your normal desktop layout
+
+Start Sim Display from the Start menu or run the portable executable.
+
+The **Overview** page displays your current monitor arrangement. Hover over a display to see its details.
+
+Open **Display layouts**, capture your current configuration and give it a name such as `desktop`.
+
+### 2. Create a gaming profile
+
+Create another profile for your gaming setup, for example `sim`.
+
+You can use:
+- Three monitors with identical resolutions.
+- Mixed-resolution configurations, such as 1440p in the center and 1080p on the sides.
+- Different refresh rates and monitor positions, provided the resulting configuration is supported by your displays.
+
+Check the profile preview before applying it.
+
+You can also use **Test: keep only this one** to verify individual monitor isolation.
+
+### 3. Add a game rule
+
+Open **Game rules**, browse to your game's executable and select the display profile you want to use.
+
+Configure monitor isolation and other automation settings as needed.
+
+Sim Display supports UWP/Xbox games, launcher stubs and multi-instance executables.
+
+### 4. Configure window sizing (optional)
+
+Open **Window sizing** to create a resize profile for your game.
+
+You can configure the game to span your entire display layout or use a custom window position and size.
+
+### 5. Test everything
+
+Start your game and check that the correct display profile is applied.
+
+Use **Restore displays** in the application or system tray to return to your normal setup whenever needed.
+
+It is worth testing your profiles manually before relying on automatic switching.
+
+## Display profiles
+
+Display profiles store your monitor configuration so it can be applied again whenever needed.
+
+A profile can contain:
+
+- Display resolution.
+- Refresh rate.
+- Monitor position and arrangement.
+- DPI scaling.
+
+Profiles can be captured from your current desktop configuration or created as three-monitor layouts.
+
+Sim Display also supports mixed-resolution triples, allowing configurations such as:
+
+| Monitor | Resolution |
+|---|---|
+| Left | 1920 × 1080 |
+| Center | 2560 × 1440 |
+| Right | 1920 × 1080 |
+
+The example above is a 1080p + 1440p + 1080p layout. Actual supported modes depend on your monitors and Windows display configuration.
+
+Before replacing or deleting a saved profile, Sim Display asks for confirmation. A profile cannot be deleted while a game rule still uses it.
+
+## Game rules and fullscreen automation
+
+Game rules connect individual executables to saved display profiles.
+
+You can enable or disable rules without deleting them.
+
+### Fullscreen detection
+
+Open **Fullscreen automation** in the Workspace navigation.
+
+Two detection modes are available:
+
+- **All fullscreen applications:** Detect fullscreen applications automatically.
+- **Selected executables:** Only detect applications enabled in your game rules.
+
+You can configure executable allowlists and exceptions. Exceptions are always ignored.
+
+### Restoration behavior
+
+Sim Display can restore your previous display configuration when a game exits.
+
+Alt-Tab restoration is optional. You can choose between restoring your displays immediately when the game loses focus or keeping the gaming layout until the game exits.
+
+A global emergency restore hotkey is also available under Settings. It is **unbound by default** and must be configured before it can be used.
+
+## Window sizing
+
+Window sizing is managed separately from display profiles.
+
+Each game can have a saved window-resize configuration.
+
+Available options include:
+
+- **Borderless span:** Resize a game window to span the entire display layout.
+- **Custom rectangle:** Set a custom window position, width and height.
+- **Capture from running window:** Capture coordinates directly from an already running game.
+- **Resize window now:** Immediately apply a saved resize configuration.
+
+New game rules resize windows after detection. An optional delay is available for games that take longer to create their windows.
+
+You can also configure a separate launch target, allowing Sim Display to start a game or open a Steam URL.
+
+If a game runs as administrator, Sim Display may also need to be restarted with administrator privileges to control its window.
+
+## Command-line interface
+
+Sim Display includes a command-line executable named `sim-display.exe`.
+
+### Available commands
+
+```text
+sim-display.exe current
+sim-display.exe list
+sim-display.exe capture <name>
+sim-display.exe sim-triple <name> [hz] [WxH] [sideWxH]
+sim-display.exe apply <name>
+sim-display.exe restore
+sim-display.exe isolate [monitor]
+sim-display.exe enable-all
+sim-display.exe run
+```
+
+| Command | Description |
+|---|---|
+| `current` | Show the current display configuration. |
+| `list` | List saved display profiles. |
+| `capture <name>` | Capture the current display configuration. |
+| `sim-triple` | Create a three-monitor profile, including mixed-resolution layouts. |
+| `apply <name>` | Apply a saved display profile. |
+| `restore` | Restore the saved recovery configuration. |
+| `isolate [monitor]` | Isolate a monitor. |
+| `enable-all` | Re-enable all connected monitors. |
+| `run` | Start the application. |
+
+For example:
+
+```powershell
+sim-display.exe capture desktop
+sim-display.exe list
+sim-display.exe apply sim
+sim-display.exe restore
+sim-display.exe enable-all
+```
+
+## Configuration and recovery
+
+All configuration, logs and recovery information are stored in:
+
+```text
+%APPDATA%\sim-display\
+```
+
+| File | Purpose |
+|---|---|
+| `config.json` | Application settings, saved profiles and game rules. |
+| `log.txt` | Application logs. |
+| `revert.json` | Saved display configuration used for recovery. |
+
+### Automatic recovery
+
+If a display switch is interrupted, Sim Display checks for a saved recovery configuration when it starts again.
+
+You can also use **Enable all monitors / restore layout** to restore the saved layout or re-enable all connected monitors.
+
+If `config.json` cannot be parsed, the original file is preserved in a uniquely named backup:
+
+```text
+config.json.corrupt.*.bak
+```
+
+The application then loads its default settings.
+
+### Uninstalling
+
+Uninstall Sim Display through **Windows Settings > Apps**.
+
+The uninstaller removes the application's Windows startup entries but leaves your saved profiles, configuration and logs in `%APPDATA%\sim-display\`.
+
+Reinstalling the application therefore does not require setting up your profiles again.
+
+## Performance and background operation
+
+Sim Display runs alongside your games. It does not inject into game processes, install an overlay or capture game frames.
+
+The background engine is designed to avoid unnecessary polling when no automation is active.
+
+- When idle, it waits for configuration changes or commands.
+- With automation enabled, process detection runs once per second by default.
+- Focus checks run only when required for fullscreen detection or Alt-Tab handling.
+- Alt-Tab restoration waits one second by default and checks foreground focus every 100 ms while that behavior is active.
+
+The optional Alt-Tab delay can be increased to ignore brief focus changes.
+
+The graphical interface also reduces its background activity when hidden in the system tray.
+
+Actual CPU and memory usage depend on the application state and enabled features. Sim Display does not add work to a game's rendering loop.
+
+### CPU diagnostics
+
+For optional per-thread CPU sampling, set the following environment variable before launching the GUI:
+
+```text
+SIM_DISPLAY_CPU_DIAGNOSTICS=1
+```
+
+Diagnostic samples are written to:
+
+```text
+%TEMP%\sim-display-cpu-diagnostic.log
+```
+
+## Updates
+
+Sim Display includes a built-in GitHub Releases update checker.
+
+The updater can:
+
+- Check GitHub Releases for newer versions.
+- Download available updates.
+- Verify downloaded files using SHA-256 checksums.
+- Apply updates through the built-in self-updater.
+- Optionally perform automatic updates while idle.
+
+You can also check for the latest version manually on the [Releases page](https://github.com/AbayDominik/simdisplay/releases).
+
+## Troubleshooting
+
+**My monitors briefly go black when switching profiles.**
+
+This is normal during certain Windows display-mode changes. Changing resolution or refresh rate can cause screens to blink briefly.
+
+**A game window does not resize correctly.**
+
+Check that the correct executable is assigned to the game rule. For games that create their window later, try increasing the optional resize delay.
+
+**A game runs as administrator and Sim Display cannot control its window.**
+
+Sim Display may also need to run with administrator privileges to interact with an elevated game window.
+
+**My displays do not return to their previous configuration.**
+
+Use **Restore displays** in the application or system tray. You can also use the `restore` or `enable-all` command from the CLI.
+
+Keep a recovery option available when testing new profiles.
+
+## Building from source
+
+Rust is only required if you want to compile or modify Sim Display. It is not needed to install or run the Windows downloads.
+
+With the stable Rust toolchain installed, run:
+
+```bash
+cargo fmt --all -- --check
+cargo test --locked
+cargo build --release --locked
+```
+
+The application uses Windows display-configuration APIs and is designed to run on Windows.
+
+## License
+
+Sim Display is licensed under the [GNU General Public License v3.0](LICENSE).
