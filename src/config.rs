@@ -638,7 +638,7 @@ impl Drop for LockGuard {
                 let mut ov: OVERLAPPED = std::mem::zeroed();
                 let _ = UnlockFileEx(
                     HANDLE(self.file.as_raw_handle() as *mut _),
-                    0,
+                    Some(0),
                     u32::MAX,
                     u32::MAX,
                     &mut ov,
@@ -669,7 +669,7 @@ fn acquire_config_lock() -> Result<LockGuard> {
             LockFileEx(
                 HANDLE(file.as_raw_handle() as *mut _),
                 LOCKFILE_EXCLUSIVE_LOCK,
-                0,
+                Some(0),
                 u32::MAX,
                 u32::MAX,
                 &mut ov,

@@ -3,8 +3,9 @@ const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use windows::core::BOOL;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
@@ -23,7 +24,7 @@ impl Drop for OwnedAcl {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
-                let _ = LocalFree(HLOCAL(self.0.cast()));
+                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
             }
         }
     }

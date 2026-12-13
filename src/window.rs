@@ -3,7 +3,8 @@ use crate::config::{Rule, WindowRule};
 use crate::{display, layout};
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct Search<'a> {
@@ -145,7 +146,7 @@ unsafe fn restore_window_frame(hwnd: HWND, style: isize, ex_style: isize) -> Res
     }
     SetWindowPos(
         hwnd,
-        HWND::default(),
+        Some(HWND::default()),
         0,
         0,
         0,
@@ -254,7 +255,7 @@ fn apply_with_title(pid: u32, rule: &WindowRule, title_filter: Option<&str>) -> 
         }
         if let Err(position_error) = SetWindowPos(
             hwnd,
-            HWND::default(),
+            Some(HWND::default()),
             x,
             y,
             w,

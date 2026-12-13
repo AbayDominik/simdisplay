@@ -434,7 +434,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool) -> Result<()> {
                 ChangeDisplaySettingsExW(
                     name,
                     Some(&dm as *const DEVMODEW),
-                    HWND::default(),
+                    Some(HWND::default()),
                     flags,
                     None,
                 )
@@ -467,7 +467,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool) -> Result<()> {
                 ChangeDisplaySettingsExW(
                     name,
                     Some(&dm as *const DEVMODEW),
-                    HWND::default(),
+                    Some(HWND::default()),
                     CDS_UPDATEREGISTRY | CDS_NORESET,
                     None,
                 )
@@ -479,7 +479,13 @@ fn apply_inner(profile: &Profile, ignore_missing: bool) -> Result<()> {
 
         // 2) commit all of them at once
         let r = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+            ChangeDisplaySettingsExW(
+                PCWSTR::null(),
+                None,
+                Some(HWND::default()),
+                CDS_TYPE(0),
+                None,
+            )
         };
         if r != DISP_CHANGE_SUCCESSFUL {
             bail!("commit failed (DISP_CHANGE {})", r.0);
@@ -675,7 +681,7 @@ fn legacy_detach(keep: &str) -> Result<()> {
             ChangeDisplaySettingsExW(
                 name,
                 Some(&dm as *const DEVMODEW),
-                HWND::default(),
+                Some(HWND::default()),
                 flags,
                 None,
             )
@@ -685,7 +691,13 @@ fn legacy_detach(keep: &str) -> Result<()> {
         }
     }
     let r = unsafe {
-        ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+        ChangeDisplaySettingsExW(
+            PCWSTR::null(),
+            None,
+            Some(HWND::default()),
+            CDS_TYPE(0),
+            None,
+        )
     };
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
