@@ -19,10 +19,10 @@ jobs:
     needs: build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v4
         with:
           name: sim-display-downloads
           path: dist
@@ -40,6 +40,8 @@ jobs:
             if ($raw -match $pattern) {
               $extracted = $Matches[1].Trim()
             }
+          } elseif (Test-Path ".github/RELEASE_NOTES.md") {
+            $extracted = (Get-Content ".github/RELEASE_NOTES.md" -Raw).Trim()
           }
           [System.IO.File]::WriteAllText($notesFile, $extracted)
           "notes_file=$notesFile" >> $env:GITHUB_OUTPUT

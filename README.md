@@ -161,7 +161,7 @@ Sim Display can restore your previous display configuration when a game exits.
 
 Alt-Tab restoration is optional. You can choose between restoring your displays immediately when the game loses focus or keeping the gaming layout until the game exits.
 
-A global emergency restore hotkey is also available under Settings. It is **unbound by default** and must be configured before it can be used.
+A global emergency restore hotkey is also available under Settings. It defaults to `Ctrl+Alt+Shift+R` and can be customized or cleared to disable it.
 
 ## Window sizing
 
@@ -297,7 +297,7 @@ The updater can:
 
 - Check GitHub Releases for newer versions.
 - Download available updates.
-- Verify downloaded files using SHA-256 checksums.
+- Verify downloaded checksums with Minisign (Ed25519) and verify files with SHA-256.
 - Apply updates through the built-in self-updater.
 - Optionally perform automatic updates while idle.
 

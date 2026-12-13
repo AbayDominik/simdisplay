@@ -46,7 +46,12 @@ pub struct SecurityDescriptor {
     _acl: OwnedAcl,
     _sids: Vec<OwnedSid>,
     _token_buf: Vec<u8>,
-    pub attrs: SECURITY_ATTRIBUTES,
+    attrs: SECURITY_ATTRIBUTES,
+}
+impl SecurityDescriptor {
+    pub fn as_security_attributes(&self) -> &SECURITY_ATTRIBUTES {
+        &self.attrs
+    }
 }
 
 impl SecurityDescriptor {

@@ -374,8 +374,11 @@ mod win {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            CreateDirectoryW(PCWSTR(wide_stage.as_ptr()), Some(&sd.attrs))
-                .with_context(|| format!("CreateDirectoryW failed for {}", stage.display()))?;
+            CreateDirectoryW(
+                PCWSTR(wide_stage.as_ptr()),
+                Some(sd.as_security_attributes()),
+            )
+            .with_context(|| format!("CreateDirectoryW failed for {}", stage.display()))?;
         }
         Ok(stage)
     }
@@ -419,28 +422,51 @@ mod win {
         Ok(())
     }
 
-    pub fn run_zip(zip: &Path, expected_sha: &str, stage: &Path, reopen_gui: bool) -> Result<()> {
+    pub fn run_zip(
+        zip: &Path,
+        expected_sha: &str,
+        stage: &Path,
+        reopen_gui: bool,
+        version: &str,
+    ) -> Result<()> {
         let ext = stage.join("ext");
         let exe = std::env::current_exe()?;
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sim-display.exe");
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let cmd = stage.join("upd.cmd");
         let script = "@echo off\r\n\
-             set /a tries=0\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
-             if errorlevel 1 goto verify\r\n\
-             set /a tries+=1\r\n\
-             if %tries% GEQ 40 goto cleanup\r\n\
-             ping -n 2 127.0.0.1 >NUL\r\n\
-             goto waitloop\r\n\
-             :verify\r\n\
-             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }; Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT\"\r\n\
-             if errorlevel 1 goto cleanup\r\n\
-             xcopy /E /Y /I \"%UPD_EXT%\\*\" \"%UPD_DEST%\" >NUL\r\n\
-             :cleanup\r\n\
-             if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
-             rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
+         set /a tries=0\r\n\
+         :waitgui\r\n\
+         tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
+         if errorlevel 1 goto stopdaemon\r\n\
+         set /a tries+=1\r\n\
+         if %tries% GEQ 40 goto abort\r\n\
+         ping -n 2 127.0.0.1 >NUL\r\n\
+         goto waitgui\r\n\
+         :stopdaemon\r\n\
+         taskkill /F /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
+         set /a dtries=0\r\n\
+         :waitdaemon\r\n\
+         tasklist /FI \"IMAGENAME eq %UPD_DAEMON%\" 2>NUL | find /I \"%UPD_DAEMON%\" >NUL\r\n\
+         if errorlevel 1 goto verify\r\n\
+         set /a dtries+=1\r\n\
+         if %dtries% GEQ 20 goto abort\r\n\
+         ping -n 2 127.0.0.1 >NUL\r\n\
+         goto waitdaemon\r\n\
+         :verify\r\n\
+         powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }; Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT\"\r\n\
+         if errorlevel 1 goto abort\r\n\
+         xcopy /E /Y /I \"%UPD_EXT%\\*\" \"%UPD_DEST%\" >NUL\r\n\
+         if errorlevel 1 goto abort\r\n\
+         if not \"%UPD_MARKER%\"==\"\" echo %UPD_VER%>\"%UPD_MARKER%\"\r\n\
+         :abort\r\n\
+         if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
+         rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
+        let marker_file = marker_dir().join("updated_version.txt");
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
@@ -449,8 +475,11 @@ mod win {
             .env("UPD_EXT", &ext)
             .env("UPD_DEST", dir)
             .env("UPD_EXE", &exe)
+            .env("UPD_DAEMON", exe_name)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
+            .env("UPD_VER", version)
+            .env("UPD_MARKER", &marker_file)
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch portable update helper")?;
@@ -513,7 +542,7 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
                     .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
                 win::dl(u, &d, &sha)?;
                 let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-                return win::run_zip(&d, &sha, &stage, reopen_gui);
+                return win::run_zip(&d, &sha, &stage, reopen_gui, &rel.version);
             }
             bail!("release {} has no Windows assets", rel.tag)
         })();

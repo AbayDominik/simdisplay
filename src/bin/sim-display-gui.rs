@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -52,6 +52,7 @@ enum IpcCmd {
 }
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 enum IpcRequest {
@@ -224,7 +225,8 @@ fn handle_ipc_request(
             updates,
             include_logs,
         ))),
-        IpcRequest::ModifyConfig(new_cfg) => {
+        IpcRequest::ModifyConfig(mut new_cfg) => {
+            new_cfg.normalize();
             let (cfg_to_save, hotkey_changed, check_enabled, auto_enabled) = {
                 let mut g = engine::lock(shared);
                 let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
@@ -329,7 +331,7 @@ fn create_pipe_instance(
             65536,
             65536,
             0,
-            Some(&sd.attrs),
+            Some(sd.as_security_attributes()),
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
@@ -358,6 +360,7 @@ fn start_ipc_server(
     let first_pipe = create_pipe_instance(&wide_name, &sd, true)
         .map_err(|code| anyhow::anyhow!("CreateNamedPipeW failed ({code})"))?;
     let server_token = Arc::new(token.clone());
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     let first_pipe_raw = first_pipe.0 as usize;
     std::thread::spawn(move || {
@@ -389,9 +392,24 @@ fn start_ipc_server(
             let shared = shared.clone();
             let tray_ok = tray_ok.clone();
             let updates = updates.clone();
+            if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_IPC_CLIENTS {
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                continue;
+            }
+            active_clients.fetch_add(1, Ordering::AcqRel);
+            let active_clients_guard = active_clients.clone();
             let expected_token = server_token.clone();
             let pipe_raw = pipe.0 as usize;
             std::thread::spawn(move || {
+                struct ClientSlot(Arc<AtomicUsize>);
+                impl Drop for ClientSlot {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _slot = ClientSlot(active_clients_guard);
                 let file = unsafe { File::from_raw_handle(pipe_raw as RawHandle) };
                 let mut reader = BufReader::new(file);
                 let mut line = String::new();
@@ -883,9 +901,18 @@ struct App {
     update_available_version: Option<String>,
     update_status: Option<String>,
     just_updated_version: Option<String>,
+    rule_id: String,
     rule_exe: String,
+    rule_picked_path: Option<String>,
+    rule_match_exact_path: bool,
+    rule_window_title: String,
     rule_profile: String,
     rule_launch: String,
+    rule_launch_args: String,
+    rule_pre_launch: String,
+    rule_post_exit: String,
+    rule_hdr: Option<bool>,
+    enforce_for_s: u32,
     rule_error: Option<String>,
     edit_rule_index: Option<usize>,
     rule_revert: bool,
@@ -945,9 +972,18 @@ impl App {
             update_available_version: initial.update_available_version,
             update_status: initial.update_status,
             just_updated_version,
+            rule_id: String::new(),
             rule_exe: String::new(),
+            rule_picked_path: None,
+            rule_match_exact_path: false,
+            rule_window_title: String::new(),
             rule_profile: String::new(),
             rule_launch: String::new(),
+            rule_launch_args: String::new(),
+            rule_pre_launch: String::new(),
+            rule_post_exit: String::new(),
+            rule_hdr: None,
+            enforce_for_s: 0,
             rule_error: None,
             edit_rule_index: None,
             rule_revert: true,
@@ -1024,9 +1060,17 @@ impl App {
 
     fn load_rule_for_edit(&mut self, index: usize, rule: &Rule) {
         self.edit_rule_index = Some(index);
+        self.rule_id = rule.id.clone();
         self.rule_exe = rule.exe.clone();
+        self.rule_picked_path = rule.exe_path.clone();
+        self.rule_match_exact_path = rule.exe_path.is_some();
+        self.rule_window_title = rule.window_title.clone().unwrap_or_default();
         self.rule_profile = rule.profile.clone();
         self.rule_launch = rule.launch.clone().unwrap_or_default();
+        self.rule_launch_args = rule.launch_args.clone().unwrap_or_default();
+        self.rule_pre_launch = rule.pre_launch.clone().unwrap_or_default();
+        self.rule_post_exit = rule.post_exit.clone().unwrap_or_default();
+        self.rule_hdr = rule.hdr;
         self.rule_revert = rule.revert_on_exit;
         self.rule_alttab = rule.restore_on_alt_tab;
         self.rule_isolate = rule.isolate;
@@ -1039,18 +1083,29 @@ impl App {
         if let Some(window) = &rule.window {
             self.borderless = window.borderless;
             self.delay_ms = window.delay_ms;
+            self.enforce_for_s = window.enforce_for_s;
             if let Some(rect) = window.rect {
                 self.rect = rect;
             }
+        } else {
+            self.enforce_for_s = 0;
         }
         self.rule_error = None;
     }
 
     fn reset_rule_form(&mut self) {
         self.edit_rule_index = None;
+        self.rule_id.clear();
         self.rule_exe.clear();
+        self.rule_picked_path = None;
+        self.rule_match_exact_path = false;
+        self.rule_window_title.clear();
         self.rule_profile.clear();
         self.rule_launch.clear();
+        self.rule_launch_args.clear();
+        self.rule_pre_launch.clear();
+        self.rule_post_exit.clear();
+        self.rule_hdr = None;
         self.rule_error = None;
         self.rule_revert = true;
         self.rule_alttab = false;
@@ -1059,6 +1114,7 @@ impl App {
         self.win_mode = 1;
         self.borderless = true;
         self.delay_ms = 0;
+        self.enforce_for_s = 0;
         self.rect = default_window_rect(&self.monitors);
     }
 
@@ -2043,7 +2099,7 @@ impl eframe::App for App {
                                 }
                                 ui.label(i18n::text(
                                     language,
-                                    "Use \"Enable all monitors / restore layout\" at the top to undo a test.",
+                                    "Use \"Restore displays\" at the top to undo a test.",
                                 ));
                             });
                         ui.separator();
@@ -2530,10 +2586,10 @@ impl eframe::App for App {
                                         .clicked()
                                     {
                                         if let Some(path) = pick_executable(language) {
-                                            if let Some(name) =
-                                                process_name(&path.to_string_lossy())
-                                            {
+                                            let full = path.to_string_lossy().into_owned();
+                                            if let Some(name) = process_name(&full) {
                                                 self.rule_exe = name;
+                                                self.rule_picked_path = Some(full);
                                                 self.rule_error = None;
                                             }
                                         }
@@ -2816,6 +2872,92 @@ impl eframe::App for App {
                                             });
                                     });
                                 }
+                                egui::CollapsingHeader::new(i18n::text(
+                                    language,
+                                    "Advanced rule options",
+                                ))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    if let Some(picked) = &self.rule_picked_path {
+                                        ui.checkbox(
+                                            &mut self.rule_match_exact_path,
+                                            format!(
+                                                "{} ({picked})",
+                                                i18n::text(
+                                                    language,
+                                                    "Match exact executable path",
+                                                )
+                                            ),
+                                        );
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(i18n::text(
+                                            language,
+                                            "Window title contains (optional)",
+                                        ));
+                                        ui.text_edit_singleline(&mut self.rule_window_title);
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(i18n::text(
+                                            language,
+                                            "Launch arguments (optional)",
+                                        ));
+                                        ui.text_edit_singleline(&mut self.rule_launch_args);
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(i18n::text(
+                                            language,
+                                            "Pre-launch command (optional)",
+                                        ));
+                                        ui.text_edit_singleline(&mut self.rule_pre_launch);
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(i18n::text(
+                                            language,
+                                            "Post-exit command (optional)",
+                                        ));
+                                        ui.text_edit_singleline(&mut self.rule_post_exit);
+                                    });
+                                    if self.win_mode > 0 {
+                                        ui.horizontal(|ui| {
+                                            ui.label(i18n::text(
+                                                language,
+                                                "Enforce window placement for",
+                                            ));
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.enforce_for_s)
+                                                    .suffix(" s")
+                                                    .range(0..=300),
+                                            );
+                                        });
+                                    }
+                                    egui::ComboBox::from_label(i18n::text(language, "HDR override"))
+                                        .selected_text(i18n::text(
+                                            language,
+                                            match self.rule_hdr {
+                                                None => "Unchanged",
+                                                Some(true) => "Force On",
+                                                Some(false) => "Force Off",
+                                            },
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.rule_hdr,
+                                                None,
+                                                i18n::text(language, "Unchanged"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.rule_hdr,
+                                                Some(true),
+                                                i18n::text(language, "Force On"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.rule_hdr,
+                                                Some(false),
+                                                i18n::text(language, "Force Off"),
+                                            );
+                                        });
+                                });
                                 if let Some(error) = &self.rule_error {
                                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                                 }
@@ -2876,29 +3018,46 @@ impl eframe::App for App {
                                         let window = match self.win_mode {
                                             0 => None,
                                             1 => Some(WindowRule {
-                                        enforce_for_s: 0,
                                                 borderless: self.borderless,
                                                 rect: None,
                                                 delay_ms: self.delay_ms,
+                                                enforce_for_s: self.enforce_for_s,
                                             }),
                                             _ => Some(WindowRule {
-                                        enforce_for_s: 0,
                                                 borderless: self.borderless,
                                                 rect: Some(self.rect),
                                                 delay_ms: self.delay_ms,
+                                                enforce_for_s: self.enforce_for_s,
                                             }),
                                         };
                                         let launch = Some(self.rule_launch.trim().to_string())
                                             .filter(|s| !s.is_empty());
+                                        let launch_args =
+                                            Some(self.rule_launch_args.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        let pre_launch =
+                                            Some(self.rule_pre_launch.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        let post_exit =
+                                            Some(self.rule_post_exit.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        let window_title =
+                                            Some(self.rule_window_title.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        let exe_path = if self.rule_match_exact_path {
+                                            self.rule_picked_path
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        } else {
+                                            None
+                                        };
                                         let rule = Rule {
-                                    id: String::new(),
-                                    exe_path: None,
-                                    window_title: None,
-                                    launch_args: None,
-                                    pre_launch: None,
-                                    post_exit: None,
-                                    hdr: None,
+                                            id: self.rule_id.clone(),
                                             exe,
+                                            exe_path,
+                                            window_title,
                                             profile: self.rule_profile.clone(),
                                             revert_on_exit: self.rule_revert
                                                 || self.rule_isolate
@@ -2906,6 +3065,10 @@ impl eframe::App for App {
                                             enabled: true,
                                             window,
                                             launch,
+                                            launch_args,
+                                            pre_launch,
+                                            post_exit,
+                                            hdr: self.rule_hdr,
                                             isolate: self.rule_isolate,
                                             keep_monitor: if self.rule_isolate {
                                                 self.rule_keep.clone()
@@ -3066,6 +3229,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     }
 
     sys::idle_message_loop();
+    Ok(())
 }
 
 fn main() -> Result<(), eframe::Error> {

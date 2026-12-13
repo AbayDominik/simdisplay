@@ -2,7 +2,7 @@ use crate::layout::Profile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::Write,
@@ -50,6 +50,15 @@ pub enum Language {
     #[default]
     English,
     Hungarian,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedWindow {
+    pub hwnd: isize,
+    pub show_cmd: u32,
+    pub normal_rect: [i32; 4],
+    pub min_pos: [i32; 2],
+    pub max_pos: [i32; 2],
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -205,6 +214,12 @@ pub struct Config {
     pub fullscreen: FullscreenCfg,
 }
 
+impl Config {
+    pub fn normalize(&mut self) -> bool {
+        migrate_legacy_fields(self)
+    }
+}
+
 fn default_overlay_exclude() -> Vec<String> {
     [
         "gamebar.exe",
@@ -251,6 +266,8 @@ pub struct RevertFile {
     pub created_unix_s: u64,
     pub source: String,
     pub profile: Profile,
+    #[serde(default)]
+    pub windows: Vec<SavedWindow>,
 }
 
 pub fn parse_revert_bytes(bytes: &[u8]) -> Option<RevertFile> {
@@ -264,7 +281,30 @@ pub fn parse_revert_bytes(bytes: &[u8]) -> Option<RevertFile> {
         created_unix_s: 0,
         source: "legacy".into(),
         profile,
+        windows: Vec::new(),
     })
+}
+
+pub fn write_revert(
+    path: &Path,
+    pid: u32,
+    source: &str,
+    profile: Profile,
+    windows: Vec<SavedWindow>,
+) -> Result<()> {
+    let created_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let rf = RevertFile {
+        session_id: generate_id(),
+        pid,
+        created_unix_s,
+        source: source.into(),
+        profile,
+        windows,
+    };
+    write_atomic(path, &serde_json::to_vec_pretty(&rf)?)
 }
 
 pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
@@ -390,11 +430,47 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
     }
 }
 
+fn normalize_opt_string(opt: &mut Option<String>) -> bool {
+    match opt {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                *opt = None;
+                true
+            } else if trimmed.len() != val.len() {
+                *val = trimmed.to_string();
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
+}
+
 pub fn migrate_legacy_fields(config: &mut Config) -> bool {
     let mut changed = false;
 
     if config.schema_version < CURRENT_SCHEMA_VERSION {
         config.schema_version = CURRENT_SCHEMA_VERSION;
+        changed = true;
+    }
+
+    let clamped_poll = config.poll_ms.clamp(250, 60_000);
+    if clamped_poll != config.poll_ms {
+        config.poll_ms = clamped_poll;
+        changed = true;
+    }
+
+    let clamped_timeout = config.launch_timeout_s.clamp(10, 3600);
+    if clamped_timeout != config.launch_timeout_s {
+        config.launch_timeout_s = clamped_timeout;
+        changed = true;
+    }
+
+    let clamped_alttab = config.alt_tab_delay_s.min(60);
+    if clamped_alttab != config.alt_tab_delay_s {
+        config.alt_tab_delay_s = clamped_alttab;
         changed = true;
     }
 
@@ -405,18 +481,65 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
         }
     }
 
+    let mut seen_ids = HashSet::new();
     for rule in &mut config.rules {
-        if rule.id.trim().is_empty() {
-            rule.id = generate_id();
+        let trimmed_id = rule.id.trim().to_string();
+        if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id.clone()) {
+            let fresh = generate_id();
+            seen_ids.insert(fresh.clone());
+            rule.id = fresh;
+            changed = true;
+        } else if trimmed_id != rule.id {
+            rule.id = trimmed_id;
+            changed = true;
+        }
+
+        let trimmed_exe = rule.exe.trim().to_string();
+        if trimmed_exe != rule.exe {
+            rule.exe = trimmed_exe;
+            changed = true;
+        }
+
+        let trimmed_profile = rule.profile.trim().to_string();
+        if trimmed_profile != rule.profile {
+            rule.profile = trimmed_profile;
+            changed = true;
+        }
+
+        changed |= normalize_opt_string(&mut rule.exe_path);
+        changed |= normalize_opt_string(&mut rule.window_title);
+        changed |= normalize_opt_string(&mut rule.launch);
+        changed |= normalize_opt_string(&mut rule.launch_args);
+        changed |= normalize_opt_string(&mut rule.pre_launch);
+        changed |= normalize_opt_string(&mut rule.post_exit);
+        changed |= normalize_opt_string(&mut rule.keep_monitor);
+
+        if (rule.isolate || rule.restore_on_alt_tab) && !rule.revert_on_exit {
+            rule.revert_on_exit = true;
             changed = true;
         }
     }
 
     for rule in &mut config.fullscreen.rules {
-        if rule.id.trim().is_empty() {
-            rule.id = generate_id();
+        let trimmed_id = rule.id.trim().to_string();
+        if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id.clone()) {
+            let fresh = generate_id();
+            seen_ids.insert(fresh.clone());
+            rule.id = fresh;
+            changed = true;
+        } else if trimmed_id != rule.id {
+            rule.id = trimmed_id;
             changed = true;
         }
+
+        let trimmed_exe = rule.exe.trim().to_string();
+        if trimmed_exe != rule.exe {
+            rule.exe = trimmed_exe;
+            changed = true;
+        }
+
+        changed |= normalize_opt_string(&mut rule.exe_path);
+        changed |= normalize_opt_string(&mut rule.window_title);
     }
 
     if !config.fullscreen.include.is_empty() {
@@ -431,8 +554,10 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
                 .iter()
                 .any(|r| r.exe.eq_ignore_ascii_case(&trimmed));
             if !already_present {
+                let fresh = generate_id();
+                seen_ids.insert(fresh.clone());
                 config.fullscreen.rules.push(FullscreenRule {
-                    id: generate_id(),
+                    id: fresh,
                     exe: trimmed,
                     exe_path: None,
                     window_title: None,
@@ -605,22 +730,32 @@ pub fn load() -> Result<Config> {
     if !p.exists() {
         return Ok(Config::default());
     }
-    let _lock = acquire_config_lock()?;
-    let bytes = fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
-    let mut cfg: Config =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", p.display()))?;
-    if migrate_legacy_fields(&mut cfg) {
-        let body = serde_json::to_vec_pretty(&cfg)?;
-        let _ = write_atomic(&p, &body);
+    let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+    match serde_json::from_slice::<Config>(&bytes) {
+        Ok(mut cfg) => {
+            cfg.normalize();
+            Ok(cfg)
+        }
+        Err(parse_err) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bak = p.with_file_name(format!("config.json.corrupt.{ts}.bak"));
+            let _ = fs::rename(&p, &bak);
+            Err(anyhow::Error::new(parse_err).context(format!(
+                "corrupt config moved to {}; using defaults",
+                bak.display()
+            )))
+        }
     }
-    Ok(cfg)
 }
 
 pub fn save(c: &Config) -> Result<()> {
     let p = config_path()?;
     let _lock = acquire_config_lock()?;
     let mut normalized = c.clone();
-    migrate_legacy_fields(&mut normalized);
+    normalized.normalize();
     let body = serde_json::to_vec_pretty(&normalized)?;
     write_atomic(&p, &body)
 }
@@ -636,7 +771,6 @@ pub fn timestamp() -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
 
-    // Howard Hinnant civil-from-days algorithm
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -681,6 +815,7 @@ mod tests {
     fn migration_assigns_ids_and_normalizes_profile_keys() {
         let mut cfg = Config {
             schema_version: 1,
+            poll_ms: 10,
             ..Default::default()
         };
         cfg.profiles.insert(
@@ -692,11 +827,11 @@ mod tests {
         );
         cfg.rules.push(Rule {
             id: String::new(),
-            exe: "iracing.exe".into(),
-            exe_path: None,
+            exe: " iracing.exe ".into(),
+            exe_path: Some("   ".into()),
             window_title: None,
             profile: "Sim".into(),
-            revert_on_exit: true,
+            revert_on_exit: false,
             enabled: true,
             window: None,
             launch: None,
@@ -704,19 +839,54 @@ mod tests {
             pre_launch: None,
             post_exit: None,
             hdr: None,
-            isolate: false,
+            isolate: true,
             keep_monitor: None,
             restore_on_alt_tab: false,
         });
         cfg.fullscreen.include.push("lmu.exe".into());
 
-        assert!(migrate_legacy_fields(&mut cfg));
+        assert!(cfg.normalize());
         assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(cfg.poll_ms, 250);
         assert_eq!(cfg.profiles["Sim"].name, "Sim");
+        assert_eq!(cfg.rules[0].exe, "iracing.exe");
+        assert_eq!(cfg.rules[0].exe_path, None);
+        assert!(cfg.rules[0].revert_on_exit);
         assert!(!cfg.rules[0].id.is_empty());
         assert!(cfg.fullscreen.include.is_empty());
         assert_eq!(cfg.fullscreen.rules.len(), 1);
         assert_eq!(cfg.fullscreen.rules[0].exe, "lmu.exe");
         assert!(!cfg.fullscreen.rules[0].id.is_empty());
+    }
+
+    #[test]
+    fn revert_bytes_parses_structured_and_legacy_profiles() {
+        let profile = Profile {
+            name: "desktop".into(),
+            ..Default::default()
+        };
+        let legacy = serde_json::to_vec(&profile).unwrap();
+        let parsed_legacy = parse_revert_bytes(&legacy).unwrap();
+        assert_eq!(parsed_legacy.source, "legacy");
+        assert_eq!(parsed_legacy.profile.name, "desktop");
+
+        let rf = RevertFile {
+            session_id: "abc".into(),
+            pid: 42,
+            created_unix_s: 12345,
+            source: "engine".into(),
+            profile,
+            windows: vec![SavedWindow {
+                hwnd: 99,
+                show_cmd: 1,
+                normal_rect: [0, 0, 800, 600],
+                min_pos: [-1, -1],
+                max_pos: [-1, -1],
+            }],
+        };
+        let modern = serde_json::to_vec(&rf).unwrap();
+        let parsed_modern = parse_revert_bytes(&modern).unwrap();
+        assert_eq!(parsed_modern.pid, 42);
+        assert_eq!(parsed_modern.windows.len(), 1);
     }
 }

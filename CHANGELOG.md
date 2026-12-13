@@ -1,3 +1,31 @@
+## [0.9.0] - 2026-12-13
+
+### Window Placement & Session Restore
+
+- **Desktop Window Placement Save & Restore:** Captures visible desktop window positions, sizes, and maximized/minimized states alongside the active display layout in structured `revert.json` snapshots and restores them automatically on game exit or via `sim-display restore`.
+- **Window Validity Checks:** Verifies window handles with `IsWindow` before restoring placements so windows closed during a session are skipped cleanly.
+
+### Rule Matching, Window Control & Lifecycle Hooks
+
+- **Exact Executable Path Matching:** Game and fullscreen rules can now match full executable paths (`exe_path`) in addition to executable filenames.
+- **Window Title Filtering:** Added optional `window_title` substring matching so multi-window applications and launchers resize and track the intended window.
+- **Continuous Window Placement Enforcement:** Re-checks and re-applies configured window bounds and borderless styles if a game resets its window geometry after startup.
+- **Launch Arguments & Pre/Post Hooks:** Added per-rule `launch_args`, `pre_launch`, and `post_exit` commands with argument parsing and shell-metacharacter validation.
+- **Advanced Rule UI & Localization:** Added an expandable **Advanced rule options** section in the GUI with full Hungarian translations.
+
+### Display Profiles & HDR
+
+- **Display Orientation Support:** Captures and restores per-monitor screen orientation (`DM_DISPLAYORIENTATION`) when applying profiles.
+- **Refresh-Rate Snapping:** Snaps target refresh rates within ±2 Hz to the closest driver-supported frequency instead of failing on fractional rate differences.
+- **Per-Monitor HDR Overrides:** Added per-monitor HDR state overrides (**Unchanged** / **Force On** / **Force Off**) applied via display target IDs only when the current HDR state differs.
+
+### Updater, Config & Reliability
+
+- **Portable Self-Updater Daemon Handling:** `run_zip` now stops and waits for the background daemon before extracting updates, checks copy completion, and writes `updated_version.txt` so the post-update banner displays reliably.
+- **Config Normalization & Corrupt-File Recovery:** Clamps polling/timeout/Alt-Tab delay bounds, deduplicates rule IDs, trims optional strings, and backs up malformed configs to `config.json.corrupt.<timestamp>.bak` before falling back to defaults.
+- **IPC & Startup Hardening:** Enforced a 256 KiB IPC line limit, validated startup registry executable paths against quotes/control characters, and ensured clean message-loop exit.
+- **CI Manifest Parity Check:** Added automated `assets/app.manifest` version parity verification and updater unit tests to the build workflow.
+
 ## [0.8.1] - 2026-12-12
 
 ### Security & Dependency Updates

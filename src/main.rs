@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use sim_display::display::{self, Profile};
-use sim_display::{config, engine, sys};
+use sim_display::{config, engine, sys, win_placement};
 use std::{thread, time::Duration};
 
 fn print_layout(v: &[display::MonitorState]) {
@@ -27,10 +27,10 @@ fn save_revert_if_missing() -> Result<()> {
     let prev = Profile {
         name: "previous".into(),
         monitors: display::capture()?,
-
         confirmed: true,
     };
-    config::write_atomic(&path, &serde_json::to_vec_pretty(&prev)?)
+    let windows = win_placement::capture_all();
+    config::write_revert(&path, std::process::id(), "cli", prev, windows)
 }
 
 fn main() -> Result<()> {
@@ -47,13 +47,20 @@ fn main() -> Result<()> {
             for r in &cfg.rules {
                 println!(
                     "rule: {} -> '{}' (revert: {}, isolate: {}, alt-tab restore: {}, window: {})",
-                    r.exe, r.profile, r.revert_on_exit, r.isolate, r.restore_on_alt_tab, r.window.is_some()
+                    r.exe,
+                    r.profile,
+                    r.revert_on_exit,
+                    r.isolate,
+                    r.restore_on_alt_tab,
+                    r.window.is_some()
                 );
             }
         }
         ["capture", name] => {
             let mut cfg = config::load()?;
-            let p = Profile { name: name.to_string(), monitors: display::capture()?,
+            let p = Profile {
+                name: name.to_string(),
+                monitors: display::capture()?,
                 confirmed: true,
             };
             print_layout(&p.monitors);
@@ -65,8 +72,16 @@ fn main() -> Result<()> {
         ["sim-triple", name, rest @ ..] if rest.len() <= 3 => {
             let mut cfg = config::load()?;
             let hz: u32 = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(240);
-            let (cw, ch) = rest.get(1).map(|s| parse_res(s)).transpose()?.unwrap_or((1920, 1080));
-            let (sw, sh) = rest.get(2).map(|s| parse_res(s)).transpose()?.unwrap_or((cw, ch));
+            let (cw, ch) = rest
+                .get(1)
+                .map(|s| parse_res(s))
+                .transpose()?
+                .unwrap_or((1920, 1080));
+            let (sw, sh) = rest
+                .get(2)
+                .map(|s| parse_res(s))
+                .transpose()?
+                .unwrap_or((cw, ch));
             let p = display::sim_triple_mixed(name, cw, ch, sw, sh, hz)?;
             print_layout(&p.monitors);
             cfg.profiles.insert(name.to_string(), p);
@@ -76,7 +91,10 @@ fn main() -> Result<()> {
         }
         ["apply", name] => {
             let cfg = config::load()?;
-            let p = cfg.profiles.get(*name).with_context(|| format!("no profile '{name}'"))?;
+            let p = cfg
+                .profiles
+                .get(*name)
+                .with_context(|| format!("no profile '{name}'"))?;
             save_revert_if_missing()?;
             if display::apply(p)? {
                 println!("applied '{name}'");
@@ -84,7 +102,6 @@ fn main() -> Result<()> {
                 println!("'{name}' was already active");
             }
         }
-        // like Win+P "PC screen only": keep one monitor (default: primary), switch the rest off
         ["isolate"] => {
             save_revert_if_missing()?;
             display::isolate(&display::primary_device_path()?)?;
@@ -93,14 +110,31 @@ fn main() -> Result<()> {
             let n = needle.to_lowercase();
             let m = display::enumerate()?
                 .into_iter()
-                .find(|m| m.friendly.to_lowercase().contains(&n) || m.gdi.to_lowercase().contains(&n))
+                .find(|m| {
+                    m.friendly.to_lowercase().contains(&n) || m.gdi.to_lowercase().contains(&n)
+                })
                 .with_context(|| format!("no active monitor matches '{needle}'"))?;
             save_revert_if_missing()?;
             display::isolate(&m.device_path)?;
             println!("kept {}", m.friendly);
         }
-        // like Win+P "Extend": switch everything back on
-        ["restore"] => { let path = config::revert_path()?; if path.exists() { let prev: Profile = serde_json::from_str(&std::fs::read_to_string(&path)?)?; let _ = display::apply(&prev)?; let _ = std::fs::remove_file(&path); println!("restored previous layout"); } else { display::enable_all()?; println!("no saved revert layout; enabled all monitors"); } }
+        ["restore"] => {
+            let path = config::revert_path()?;
+            if path.exists() {
+                let bytes = std::fs::read(&path)?;
+                let rf = config::parse_revert_bytes(&bytes)
+                    .context("revert.json could not be parsed")?;
+                let _ = display::apply_best_effort(&rf.profile)?;
+                if !rf.windows.is_empty() {
+                    let _ = win_placement::restore_all(&rf.windows);
+                }
+                let _ = std::fs::remove_file(&path);
+                println!("restored previous layout");
+            } else {
+                display::enable_all()?;
+                println!("no saved revert layout; enabled all monitors");
+            }
+        }
         ["enable-all"] => {
             display::enable_all()?;
             if let Ok(path) = config::revert_path() {
@@ -109,7 +143,9 @@ fn main() -> Result<()> {
             println!("all monitors on");
         }
         ["run"] => {
-            if !sys::single_instance(false) { bail!("sim-display is already running"); }
+            if !sys::single_instance(false) {
+                bail!("sim-display is already running");
+            }
             let sh = engine::new_shared();
             engine::spawn(sh.clone());
             let mut seen = 0u64;

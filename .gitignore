@@ -3,3 +3,6 @@
 /portable/
 /sim-display-*.zip
 /sim-display-checksums.sha256
+repo-dump.txt
+snapshot.txt
+*_all_code.txt
