@@ -6,8 +6,9 @@ use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{ptr, thread};
+use windows::core::BOOL;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HDC,
@@ -57,7 +58,7 @@ fn post_to_tray(msg: u32) {
     if raw_hwnd != 0 {
         unsafe {
             let _ = PostMessageW(
-                HWND(raw_hwnd as *mut std::ffi::c_void),
+                Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
                 msg,
                 WPARAM(0),
                 LPARAM(0),
@@ -146,7 +147,7 @@ unsafe extern "system" fn tray_window_proc(
 fn apply_emergency_hotkey(hwnd: HWND, sh: &SharedRef, registered: &mut bool) {
     if *registered {
         unsafe {
-            let _ = UnregisterHotKey(hwnd, EMERGENCY_HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID);
         }
         *registered = false;
     }
@@ -157,9 +158,10 @@ fn apply_emergency_hotkey(hwnd: HWND, sh: &SharedRef, registered: &mut bool) {
     }
     match config::parse_hotkey(trimmed) {
         Some((mods, vk)) => {
-            let ok =
-                unsafe { RegisterHotKey(hwnd, EMERGENCY_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk) }
-                    .is_ok();
+            let ok = unsafe {
+                RegisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk)
+            }
+            .is_ok();
             if ok {
                 *registered = true;
             } else {
@@ -196,18 +198,18 @@ fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
     let mut bits = ptr::null_mut();
     let color_bitmap = unsafe {
         CreateDIBSection(
-            HDC::default(),
+            Some(HDC::default()),
             &bitmap_info,
             DIB_RGB_COLORS,
             &mut bits,
-            HANDLE::default(),
+            Some(HANDLE::default()),
             0,
         )
     }
     .context("could not create tray icon bitmap")?;
     if bits.is_null() {
         unsafe {
-            let _ = DeleteObject(color_bitmap);
+            let _ = DeleteObject(color_bitmap.into());
         }
         return Err(anyhow!("tray icon bitmap has no pixel buffer"));
     }
@@ -240,7 +242,7 @@ fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
         unsafe { CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
     if mask_bitmap.is_invalid() {
         unsafe {
-            let _ = DeleteObject(color_bitmap);
+            let _ = DeleteObject(color_bitmap.into());
         }
         return Err(anyhow!("could not create tray icon mask"));
     }
@@ -253,8 +255,8 @@ fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
     };
     let icon = unsafe { windows::Win32::UI::WindowsAndMessaging::CreateIconIndirect(&icon_info) };
     unsafe {
-        let _ = DeleteObject(mask_bitmap);
-        let _ = DeleteObject(color_bitmap);
+        let _ = DeleteObject(mask_bitmap.into());
+        let _ = DeleteObject(color_bitmap.into());
     }
     icon.context("could not create tray icon")
 }
@@ -272,7 +274,7 @@ fn create_window() -> Result<HWND> {
         ..Default::default()
     };
     if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(anyhow!(windows::core::Error::from_win32()))
+        return Err(anyhow!(windows::core::Error::from_thread()))
             .context("could not register tray window class");
     }
     unsafe {
@@ -285,9 +287,9 @@ fn create_window() -> Result<HWND> {
             0,
             0,
             0,
-            HWND::default(),
+            Some(HWND::default()),
             None,
-            instance,
+            Some(instance),
             None,
         )
     }
@@ -445,7 +447,7 @@ fn show_menu(hwnd: HWND, sh: &SharedRef) -> Result<Option<u32>> {
             )
         };
         unsafe {
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
         Ok((selection.0 != 0).then_some(selection.0 as u32))
     })();
@@ -621,7 +623,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
         }
         if hotkey_registered {
             unsafe {
-                let _ = UnregisterHotKey(hwnd, EMERGENCY_HOTKEY_ID);
+                let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID);
             }
         }
         data.uFlags = NIF_ICON;

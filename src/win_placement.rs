@@ -1,5 +1,6 @@
 pub use crate::config::SavedWindow;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId, IsWindow,
@@ -62,7 +63,7 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
     for item in saved {
         let hwnd = HWND(item.hwnd as *mut std::ffi::c_void);
         unsafe {
-            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 continue;
             }
             let mut wp = WINDOWPLACEMENT {
