@@ -14,7 +14,7 @@ cpu-diag = []
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 blake2 = "0.10"
 ed25519-dalek = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
