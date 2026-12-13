@@ -1,18 +1,30 @@
 //! Game window selection and resizing helpers.
-use crate::config::WindowRule;
+use crate::config::{Rule, WindowRule};
 use crate::{display, layout};
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-struct Search {
+struct Search<'a> {
     pid: u32,
-    best: Option<(HWND, i64)>,
+    title_filter: Option<&'a str>,
+    best_matching: Option<(HWND, i64)>,
+    best_any: Option<(HWND, i64)>,
+}
+
+fn window_title_matches(hwnd: HWND, needle_lower: &str) -> bool {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        return false;
+    }
+    let title = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+    title.contains(needle_lower)
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let s = &mut *(lparam.0 as *mut Search);
+    let s = &mut *(lparam.0 as *mut Search<'_>);
     let mut wpid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut wpid));
     if wpid == s.pid && IsWindowVisible(hwnd).as_bool() {
@@ -26,8 +38,17 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 let height = i64::from(r.bottom) - i64::from(r.top);
                 if width > 0 && height > 0 {
                     let area = width.saturating_mul(height);
-                    if area > 200 * 100 && s.best.is_none_or(|(_, a)| area > a) {
-                        s.best = Some((hwnd, area));
+                    if area > 200 * 100 {
+                        if s.best_any.is_none_or(|(_, a)| area > a) {
+                            s.best_any = Some((hwnd, area));
+                        }
+                        if let Some(filter) = s.title_filter {
+                            if window_title_matches(hwnd, filter)
+                                && s.best_matching.is_none_or(|(_, a)| area > a)
+                            {
+                                s.best_matching = Some((hwnd, area));
+                            }
+                        }
                     }
                 }
             }
@@ -36,12 +57,65 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
-pub fn find_main_window(pid: u32) -> Option<HWND> {
-    let mut s = Search { pid, best: None };
-    unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut s as *mut Search as isize));
+struct TitleProbe<'a> {
+    pid: u32,
+    needle_lower: &'a str,
+    matched: bool,
+}
+
+unsafe extern "system" fn title_probe_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let p = &mut *(lparam.0 as *mut TitleProbe<'_>);
+    let mut wpid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+    if wpid == p.pid
+        && IsWindowVisible(hwnd).as_bool()
+        && window_title_matches(hwnd, p.needle_lower)
+    {
+        p.matched = true;
+        return BOOL(0);
     }
-    s.best.map(|(h, _)| h)
+    TRUE
+}
+
+pub fn process_has_window_title(pid: u32, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let needle_lower = trimmed.to_ascii_lowercase();
+    let mut probe = TitleProbe {
+        pid,
+        needle_lower: &needle_lower,
+        matched: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(title_probe_cb),
+            LPARAM(&mut probe as *mut TitleProbe<'_> as isize),
+        );
+    }
+    probe.matched
+}
+
+pub fn find_main_window_matching(pid: u32, title_filter: Option<&str>) -> Option<HWND> {
+    let normalized = title_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut s = Search {
+        pid,
+        title_filter: normalized.as_deref(),
+        best_matching: None,
+        best_any: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut s as *mut Search<'_> as isize));
+    }
+    s.best_matching.or(s.best_any).map(|(h, _)| h)
+}
+
+pub fn find_main_window(pid: u32) -> Option<HWND> {
+    find_main_window_matching(pid, None)
 }
 
 pub fn capture_window_rect(pid: u32) -> Option<[i32; 4]> {
@@ -81,9 +155,43 @@ unsafe fn restore_window_frame(hwnd: HWND, style: isize, ex_style: isize) -> Res
     .context("could not refresh the original game window frame")
 }
 
-/// Ok(true) = applied, Ok(false) = window not there yet.
-pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
-    let Some(hwnd) = find_main_window(pid) else {
+pub fn is_window_positioned(pid: u32, rule: &Rule) -> bool {
+    let Some(win_rule) = &rule.window else {
+        return true;
+    };
+    let Some(hwnd) = find_main_window_matching(pid, rule.window_title.as_deref()) else {
+        return false;
+    };
+    let Ok((tx, ty, tw, th)) = (match win_rule.rect {
+        Some([x, y, w, h]) => Ok((x, y, w, h)),
+        None => span_all(),
+    }) else {
+        return true;
+    };
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return false;
+    }
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    let rect_ok = (r.left - tx).abs() <= 2
+        && (r.top - ty).abs() <= 2
+        && (w - tw).abs() <= 2
+        && (h - th).abs() <= 2;
+    if !rect_ok {
+        return false;
+    }
+    if win_rule.borderless {
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if style & WS_CAPTION.0 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_with_title(pid: u32, rule: &WindowRule, title_filter: Option<&str>) -> Result<bool> {
+    let Some(hwnd) = find_main_window_matching(pid, title_filter) else {
         return Ok(false);
     };
     let (x, y, w, h) = match rule.rect {
@@ -174,4 +282,17 @@ pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Ok(true) = applied, Ok(false) = window not there yet.
+pub fn apply(pid: u32, rule: &WindowRule) -> Result<bool> {
+    apply_with_title(pid, rule, None)
+}
+
+/// Apply a game's window rule, preferring a window whose title matches `rule.window_title`.
+pub fn apply_rule(pid: u32, rule: &Rule) -> Result<bool> {
+    let Some(win_rule) = &rule.window else {
+        return Ok(false);
+    };
+    apply_with_title(pid, win_rule, rule.window_title.as_deref())
 }

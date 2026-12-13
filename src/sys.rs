@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::{thread, time::Duration};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
     HWND, LPARAM, TRUE, WPARAM,
@@ -18,7 +18,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -83,8 +86,8 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
     Ok(())
 }
 
-/// Open an exe / shortcut / URL like double-clicking it.
-pub fn shell_open(target: &str) -> Result<()> {
+/// Open an exe / shortcut / URL with optional arguments.
+pub fn shell_open_with_args(target: &str, args: Option<&str>) -> Result<()> {
     let t = target.trim().trim_matches('"');
     let path = std::path::Path::new(t);
     let dir = if path.is_file() {
@@ -92,7 +95,13 @@ pub fn shell_open(target: &str) -> Result<()> {
     } else {
         None
     };
-    shell_execute("open", t, None, dir)
+    let params = args.map(str::trim).filter(|s| !s.is_empty());
+    shell_execute("open", t, params, dir)
+}
+
+/// Open an exe / shortcut / URL like double-clicking it.
+pub fn shell_open(target: &str) -> Result<()> {
+    shell_open_with_args(target, None)
 }
 
 /// Relaunch this exe with a UAC prompt. The caller should exit when this returns Ok.
@@ -145,6 +154,16 @@ struct Find<'a> {
     found: Option<HWND>,
 }
 
+fn current_gui_exe_lower() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "sim-display-gui.exe".to_string())
+}
+
 unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let f = &mut *(lparam.0 as *mut Find<'_>);
     let mut wp = 0u32;
@@ -160,9 +179,10 @@ unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let n = GetWindowTextW(hwnd, &mut buf);
     if n > 0 && buf[..n as usize] == f.title[..] {
         if f.exclude_self {
+            let expected_exe = current_gui_exe_lower();
             let is_gui = process_exe_name(wp)
                 .as_deref()
-                .is_some_and(|name| name == "sim-display-gui.exe");
+                .is_some_and(|name| name == expected_exe || name == "sim-display-gui.exe");
             if !is_gui {
                 return TRUE;
             }
@@ -340,13 +360,13 @@ pub fn hide_main_window() {
     }
 }
 
-pub fn idle_message_loop() -> ! {
+pub fn idle_message_loop() {
     let _ = trim_working_set();
     let mut msg = MSG::default();
     loop {
         let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if res.0 <= 0 {
-            std::process::exit(0);
+            break;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -420,7 +440,13 @@ pub fn startup_enabled() -> bool {
 /// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
 /// Not elevated: normal per-user Run entry.
 pub fn set_startup(enable: bool) -> Result<String> {
-    let exe = std::env::current_exe()?.display().to_string();
+    let exe_path = std::env::current_exe()?;
+    let exe = exe_path
+        .to_str()
+        .ok_or_else(|| anyhow!("executable path is not valid UTF-8"))?;
+    if exe.contains(['"', '\r', '\n', '\0']) {
+        bail!("executable path contains unsafe characters");
+    }
     let cmdline = format!("\"{exe}\" --tray");
     if enable {
         if is_elevated() {
@@ -456,12 +482,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
     }
 }
 
-pub fn process_exe_name(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+pub fn process_full_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -480,15 +501,43 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
         if len == 0 {
             return None;
         }
-        let slice = &buf[..len as usize];
-        let start = slice
-            .iter()
-            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
-            .map_or(0, |idx| idx + 1);
-        let file_slice = &slice[start..];
-        if file_slice.is_empty() {
-            return None;
-        }
-        Some(String::from_utf16_lossy(file_slice).to_ascii_lowercase())
+        let full = String::from_utf16_lossy(&buf[..len as usize])
+            .trim()
+            .to_ascii_lowercase();
+        (!full.is_empty()).then_some(full)
     }
+}
+
+pub fn process_exe_name(pid: u32) -> Option<String> {
+    let full = process_full_path(pid)?;
+    let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+pub fn process_matches_rule(
+    pid: u32,
+    proc_name: &str,
+    exe: &str,
+    exe_path: Option<&str>,
+    window_title: Option<&str>,
+) -> bool {
+    if !proc_name.eq_ignore_ascii_case(exe.trim()) {
+        return false;
+    }
+    if let Some(expected_path) = exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(actual_path) = process_full_path(pid) else {
+            return false;
+        };
+        let norm_expected = expected_path.replace('/', "\\").to_ascii_lowercase();
+        let norm_actual = actual_path.replace('/', "\\");
+        if norm_actual != norm_expected {
+            return false;
+        }
+    }
+    if let Some(expected_title) = window_title.map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::window::process_has_window_title(pid, expected_title) {
+            return false;
+        }
+    }
+    true
 }

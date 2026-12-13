@@ -1,19 +1,11 @@
+pub use crate::config::SavedWindow;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
+    EnumWindows, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, SW_SHOWMAXIMIZED,
     SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WS_CHILD, WS_EX_TOOLWINDOW,
 };
-
-#[derive(Clone, Debug)]
-pub struct SavedWindow {
-    pub hwnd: isize,
-    pub show_cmd: u32,
-    pub normal_rect: [i32; 4],
-    pub min_pos: [i32; 2],
-    pub max_pos: [i32; 2],
-}
 
 pub fn capture_all() -> Vec<SavedWindow> {
     let mut list = Vec::new();
@@ -70,7 +62,7 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
     for item in saved {
         let hwnd = HWND(item.hwnd as *mut std::ffi::c_void);
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
+            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 continue;
             }
             let mut wp = WINDOWPLACEMENT {

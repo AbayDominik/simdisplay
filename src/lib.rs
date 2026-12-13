@@ -20,6 +20,8 @@ pub mod updater;
 #[cfg(windows)]
 pub mod win_acl;
 #[cfg(windows)]
+pub mod win_placement;
+#[cfg(windows)]
 pub mod window;
 
 /// Call once at startup so all coordinates are physical pixels.
