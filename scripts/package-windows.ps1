@@ -44,11 +44,13 @@ finally {
 }
 
 $assets = @("dist\sim-display-setup.exe", $portableZip)
-$checksums = @("# version: $Version") + (foreach ($asset in $assets) {
+$checksums = @("# version: $Version")
+
+foreach ($asset in $assets) {
     if (!(Test-Path $asset)) {
         throw "Packaged download missing: $asset"
     }
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $(Split-Path $asset -Leaf)"
-})
+    $checksums += "$hash  $(Split-Path $asset -Leaf)"
+}
 $checksums | Set-Content -Encoding ascii (Join-Path "dist" "sim-display-checksums.sha256")
