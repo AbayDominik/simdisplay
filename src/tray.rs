@@ -4,7 +4,8 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::{ptr, thread};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -23,14 +24,15 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW, PostMessageW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetMessageW, LookupIconIdFromDirectoryEx, PeekMessageW, PostMessageW,
     PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_ENDSESSION,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_REMOVE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -51,6 +53,7 @@ static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
+static SHUTDOWN_DONE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 
 fn post_to_tray(msg: u32) {
     let raw_hwnd = TRAY_HWND.load(Ordering::Relaxed);
@@ -79,6 +82,28 @@ pub fn reload_hotkey() {
 
 pub fn request_quit() {
     post_to_tray(TRAY_QUIT_MESSAGE);
+}
+
+pub fn wait_for_shutdown(timeout: Duration) {
+    let (lock, cvar) = SHUTDOWN_DONE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    let deadline = Instant::now() + timeout;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (next, _) = cvar
+            .wait_timeout(done, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        done = next;
+    }
+}
+
+fn mark_shutdown_done() {
+    let (lock, cvar) = SHUTDOWN_DONE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cvar.notify_all();
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -120,6 +145,12 @@ unsafe extern "system" fn tray_window_proc(
     }
     if message == TRAY_QUIT_MESSAGE {
         let _ = PostThreadMessageW(thread_id, TRAY_QUIT_MESSAGE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if message == WM_DISPLAYCHANGE {
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_display_changed(sh);
+        }
         return LRESULT(0);
     }
     if message == WM_ENDSESSION && wparam.0 != 0 {
@@ -180,6 +211,35 @@ fn lock_hotkey(sh: &SharedRef) -> String {
 }
 
 fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    const ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
+    unsafe {
+        let offset = LookupIconIdFromDirectoryEx(
+            ICO_BYTES.as_ptr(),
+            true,
+            ICON_SIZE,
+            ICON_SIZE,
+            LR_DEFAULTCOLOR,
+        );
+        if offset > 0 && (offset as usize) < ICO_BYTES.len() {
+            let slice = &ICO_BYTES[offset as usize..];
+            if let Ok(icon) = CreateIconFromResourceEx(
+                slice,
+                true,
+                0x0003_0000,
+                ICON_SIZE,
+                ICON_SIZE,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !icon.is_invalid() {
+                    return Ok(icon);
+                }
+            }
+        }
+    }
+    make_icon_fallback()
+}
+
+fn make_icon_fallback() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
     let bitmap_info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -495,6 +555,10 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
             }
         };
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_OPEN_GUI_MESSAGE, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_SYNC_CONFIG_MESSAGE, MSGFLT_ALLOW, None);
+        }
         let icon = match make_icon() {
             Ok(icon) => icon,
             Err(error) => {
@@ -612,7 +676,9 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
 
         TRAY_HWND.store(0, Ordering::Relaxed);
         sys::close_ui_window();
-        engine::revert(&sh);
+        if engine::has_valid_revert() {
+            engine::revert(&sh);
+        }
         if !fg_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(fg_hook);
@@ -630,6 +696,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
             let _ = DestroyIcon(icon);
             let _ = DestroyWindow(hwnd);
         }
+        mark_shutdown_done();
         std::process::exit(0);
     });
 }

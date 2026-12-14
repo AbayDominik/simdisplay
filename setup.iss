@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "0.9.0"
+#define AppVersion "0.9.1"
 #endif
 
 #define AppName "Sim Display"
@@ -32,6 +32,7 @@ UninstallDisplayIcon={app}\sim-display-gui.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "hungarian"; MessagesFile: "compiler:Languages\Hungarian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
@@ -61,8 +62,14 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN SimDisplay /F"; Flags: 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
+  ResultCode: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+    if Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplay', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplay /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{userappdata}\sim-display');
     if DirExists(DataDir) then

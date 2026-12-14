@@ -4,11 +4,18 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use blake2::{Blake2b512, Digest as _};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const MAX_TEXT_RESPONSE_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const MAX_ASSET_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+#[cfg(windows)]
+static LATEST_ETAG_CACHE: std::sync::Mutex<Option<(String, ReleaseInfo)>> =
+    std::sync::Mutex::new(None);
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/AbayDominik/simdisplay/releases/latest";
 pub const MINISIGN_PUBKEY_B64: &str = "RWQFBpQCYhV1gSqZ9d+hE3rep2bAxj3ov3PughBsWM6t2Czki4xn/cMP";
@@ -26,16 +33,16 @@ pub struct ReleaseInfo {
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let core = v
         .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()?;
+        .strip_prefix(['v', 'V'])
+        .unwrap_or_else(|| v.trim());
+    if core.is_empty() || !core.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
     let mut p = core.split('.');
-    let out = (
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-        p.next().unwrap_or("0").parse().ok()?,
-    );
-    p.next().is_none().then_some(out)
+    let major = p.next()?.parse().ok()?;
+    let minor = p.next()?.parse().ok()?;
+    let patch = p.next()?.parse().ok()?;
+    p.next().is_none().then_some((major, minor, patch))
 }
 
 pub fn is_newer_version(cur: &str, cand: &str) -> bool {
@@ -43,7 +50,8 @@ pub fn is_newer_version(cur: &str, cand: &str) -> bool {
 }
 
 fn marker_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("sim-display")
@@ -78,6 +86,9 @@ pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
         .trim()
         .to_string();
     let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if parse_semver(&version).is_none() {
+        bail!("invalid release version tag: {tag}");
+    }
     let (mut setup_url, mut portable_url, mut checksums_url, mut checksums_sig_url) =
         (None, None, None, None);
     if let Some(assets) = root.get("assets").and_then(Value::as_array) {
@@ -126,6 +137,23 @@ pub fn parse_sha256_for_asset(text: &str, filename: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn verify_signed_checksums_version(text: &str, expected_version: &str) -> Result<()> {
+    let expected = expected_version.trim().trim_start_matches(['v', 'V']);
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let trimmed = line.trim();
+        if let Some(ver) = trimmed.strip_prefix("# version:") {
+            if ver.trim().trim_start_matches(['v', 'V']) == expected {
+                return Ok(());
+            }
+            bail!(
+                "signed checksums version ({}) does not match release ({expected})",
+                ver.trim()
+            );
+        }
+    }
+    bail!("signed checksums file is missing a version header")
 }
 
 /// Verify a Minisign `.minisig` signature (supporting both prehashed `ED` and legacy `Ed` modes).
@@ -188,11 +216,11 @@ pub fn verify_minisign(message: &[u8], minisig_text: &str, pubkey_b64: &str) -> 
     if prehashed {
         let digest = Blake2b512::digest(message);
         verifying_key
-            .verify(digest.as_slice(), &signature)
+            .verify_strict(digest.as_slice(), &signature)
             .context("Minisign checksum signature verification failed")?;
     } else {
         verifying_key
-            .verify(message, &signature)
+            .verify_strict(message, &signature)
             .context("Minisign checksum signature verification failed")?;
     }
 
@@ -200,7 +228,7 @@ pub fn verify_minisign(message: &[u8], minisig_text: &str, pubkey_b64: &str) -> 
     global_payload.extend_from_slice(&sig_bytes);
     global_payload.extend_from_slice(trusted_comment.as_bytes());
     verifying_key
-        .verify(&global_payload, &global_sig)
+        .verify_strict(&global_payload, &global_sig)
         .context("Minisign global signature verification failed")?;
 
     Ok(())
@@ -269,6 +297,16 @@ mod win {
             .unwrap_or(false)
     }
 
+    fn read_capped_string(resp: ureq::Response, max_bytes: usize) -> Result<String> {
+        let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).context("read HTTP response")?;
+        if buf.len() > max_bytes {
+            bail!("HTTP response exceeded {max_bytes} bytes");
+        }
+        String::from_utf8(buf).context("invalid UTF-8 in HTTP response")
+    }
+
     pub fn fetch(url: &str) -> Result<String> {
         ensure_https(url)?;
         let resp = ureq::get(url)
@@ -277,7 +315,30 @@ mod win {
             .timeout(Duration::from_secs(30))
             .call()
             .with_context(|| format!("HTTPS GET failed for {url}"))?;
-        resp.into_string().context("invalid UTF-8 in HTTP response")
+        read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)
+    }
+
+    pub fn fetch_with_etag(
+        url: &str,
+        etag: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        ensure_https(url)?;
+        let mut req = ureq::get(url)
+            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .set("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(30));
+        if let Some(tag) = etag {
+            req = req.set("If-None-Match", tag);
+        }
+        let resp = req
+            .call()
+            .with_context(|| format!("HTTPS GET failed for {url}"))?;
+        if resp.status() == 304 {
+            return Ok((None, etag.map(str::to_string)));
+        }
+        let next_etag = resp.header("ETag").map(str::to_string);
+        let body = read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)?;
+        Ok((Some(body), next_etag))
     }
 
     pub fn dl(url: &str, dest: &Path, expected_sha: &str) -> Result<()> {
@@ -295,10 +356,20 @@ mod win {
             .with_context(|| format!("create staging file {}", dest.display()))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
+        let mut total = 0u64;
         loop {
             let n = reader.read(&mut buf).context("read update stream")?;
             if n == 0 {
                 break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_ASSET_DOWNLOAD_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                bail!(
+                    "update asset exceeded {} MiB limit",
+                    MAX_ASSET_DOWNLOAD_BYTES / (1024 * 1024)
+                );
             }
             file.write_all(&buf[..n]).context("write update file")?;
             hasher.update(&buf[..n]);
@@ -352,16 +423,29 @@ mod win {
                 parent.display()
             );
         }
-        std::fs::create_dir_all(&parent)?;
-        if is_reparse_point(&parent) {
-            bail!("staging parent became a reparse point {}", parent.display());
-        }
-
         let sd = if elevated {
             SecurityDescriptor::admins_and_system_only(FILE_ALL_ACCESS.0)?
         } else {
             SecurityDescriptor::current_user_only(FILE_ALL_ACCESS.0)?
         };
+        let wide_parent: Vec<u16> = parent
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = CreateDirectoryW(
+                PCWSTR(wide_parent.as_ptr()),
+                Some(sd.as_security_attributes()),
+            );
+        }
+        if is_reparse_point(&parent) {
+            bail!("staging parent became a reparse point {}", parent.display());
+        }
+        if elevated {
+            SecurityDescriptor::verify_admins_or_system_owner(&parent)?;
+        }
         let suffix = random_hex_suffix()?;
         let stage = parent.join(format!(
             "update-{clean_ver}-{}-{suffix}",
@@ -398,13 +482,16 @@ mod win {
              tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
              if errorlevel 1 goto verify\r\n\
              set /a tries+=1\r\n\
-             if %tries% GEQ 40 goto cleanup\r\n\
+             if %tries% GEQ 40 goto timeout_err\r\n\
              ping -n 2 127.0.0.1 >NUL\r\n\
              goto waitloop\r\n\
              :verify\r\n\
              powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }\"\r\n\
              if errorlevel 1 goto cleanup\r\n\
              \"%UPD_FILE%\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
+             goto cleanup\r\n\
+             :timeout_err\r\n\
+             echo Timed out waiting for Sim Display to exit before update.>>\"%LOCALAPPDATA%\\sim-display\\log.txt\"\r\n\
              :cleanup\r\n\
              if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
              rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
@@ -422,14 +509,9 @@ mod win {
         Ok(())
     }
 
-    pub fn run_zip(
-        zip: &Path,
-        expected_sha: &str,
-        stage: &Path,
-        reopen_gui: bool,
-        version: &str,
-    ) -> Result<()> {
+    pub fn run_zip(zip: &Path, expected_sha: &str, stage: &Path, reopen_gui: bool) -> Result<()> {
         let ext = stage.join("ext");
+        let backup = stage.join("backup");
         let exe = std::env::current_exe()?;
         let exe_name = exe
             .file_name()
@@ -444,42 +526,48 @@ mod win {
          tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
          if errorlevel 1 goto stopdaemon\r\n\
          set /a tries+=1\r\n\
-         if %tries% GEQ 40 goto abort\r\n\
+         if %tries% GEQ 40 goto timeout_err\r\n\
          ping -n 2 127.0.0.1 >NUL\r\n\
          goto waitgui\r\n\
          :stopdaemon\r\n\
-         taskkill /F /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
+         taskkill /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
          set /a dtries=0\r\n\
          :waitdaemon\r\n\
          tasklist /FI \"IMAGENAME eq %UPD_DAEMON%\" 2>NUL | find /I \"%UPD_DAEMON%\" >NUL\r\n\
          if errorlevel 1 goto verify\r\n\
          set /a dtries+=1\r\n\
+         if %dtries% EQU 6 taskkill /F /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
          if %dtries% GEQ 20 goto abort\r\n\
          ping -n 2 127.0.0.1 >NUL\r\n\
          goto waitdaemon\r\n\
          :verify\r\n\
          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }; Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT\"\r\n\
          if errorlevel 1 goto abort\r\n\
+         mkdir \"%UPD_BACKUP%\" >NUL 2>&1\r\n\
+         for %%F in (sim-display-gui.exe sim-display.exe README.md LICENSE) do if exist \"%UPD_DEST%\\%%F\" move /Y \"%UPD_DEST%\\%%F\" \"%UPD_BACKUP%\\%%F\" >NUL 2>&1\r\n\
          xcopy /E /Y /I \"%UPD_EXT%\\*\" \"%UPD_DEST%\" >NUL\r\n\
-         if errorlevel 1 goto abort\r\n\
-         if not \"%UPD_MARKER%\"==\"\" echo %UPD_VER%>\"%UPD_MARKER%\"\r\n\
+         if errorlevel 1 goto rollback\r\n\
+         goto abort\r\n\
+         :rollback\r\n\
+         for %%F in (sim-display-gui.exe sim-display.exe README.md LICENSE) do if exist \"%UPD_BACKUP%\\%%F\" move /Y \"%UPD_BACKUP%\\%%F\" \"%UPD_DEST%\\%%F\" >NUL 2>&1\r\n\
+         goto abort\r\n\
+         :timeout_err\r\n\
+         echo Timed out waiting for Sim Display to exit before portable update.>>\"%LOCALAPPDATA%\\sim-display\\log.txt\"\r\n\
          :abort\r\n\
          if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
          rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
-        let marker_file = marker_dir().join("updated_version.txt");
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
             .args(["/C", &cmd.to_string_lossy()])
             .env("UPD_FILE", zip)
             .env("UPD_SHA", expected_sha)
             .env("UPD_EXT", &ext)
+            .env("UPD_BACKUP", &backup)
             .env("UPD_DEST", dir)
             .env("UPD_EXE", &exe)
             .env("UPD_DAEMON", exe_name)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
-            .env("UPD_VER", version)
-            .env("UPD_MARKER", &marker_file)
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch portable update helper")?;
@@ -487,10 +575,58 @@ mod win {
     }
 }
 
+pub fn cleanup_stale_stage_dirs() {
+    let current_pid_tag = format!("-{}-", std::process::id());
+    let mut roots = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("sim-display"));
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(pd).join("sim-display"));
+    }
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("update-") && !name_str.contains(&current_pid_tag) {
+                let old_enough = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_none_or(|age| age > std::time::Duration::from_secs(600));
+                if old_enough {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
 pub fn check_latest() -> Result<Option<ReleaseInfo>> {
     #[cfg(windows)]
     {
-        let info = parse_github_release(&win::fetch(RELEASES_API_URL)?)?;
+        let cached = LATEST_ETAG_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let etag_ref = cached.as_ref().map(|(e, _)| e.as_str());
+        let info = match win::fetch_with_etag(RELEASES_API_URL, etag_ref)? {
+            (Some(body), next_etag) => {
+                let parsed = parse_github_release(&body)?;
+                if let Some(tag) = next_etag {
+                    *LATEST_ETAG_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((tag, parsed.clone()));
+                }
+                parsed
+            }
+            (None, _) => cached
+                .map(|(_, info)| info)
+                .ok_or_else(|| anyhow!("HTTP 304 without cached release info"))?,
+        };
         Ok(is_newer_version(CURRENT_VERSION, &info.version).then_some(info))
     }
     #[cfg(not(windows))]
@@ -513,6 +649,7 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
         let sums = win::fetch(sums_url)?;
         let sig = win::fetch(sig_url)?;
         verify_minisign(sums.as_bytes(), &sig, MINISIGN_PUBKEY_B64)?;
+        verify_signed_checksums_version(&sums, &rel.version)?;
 
         let stage = win::secure_stage_dir(&rel.version)?;
         let res = (|| -> Result<()> {
@@ -542,7 +679,7 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
                     .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
                 win::dl(u, &d, &sha)?;
                 let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-                return win::run_zip(&d, &sha, &stage, reopen_gui, &rel.version);
+                return win::run_zip(&d, &sha, &stage, reopen_gui);
             }
             bail!("release {} has no Windows assets", rel.tag)
         })();
@@ -593,11 +730,15 @@ mod tests {
     #[test]
     fn updater_parses_semver_and_sha() {
         assert!(is_newer_version("0.4.0", "v0.5.0") && !is_newer_version("0.5.0", "v0.5.0"));
-        let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/sim-display-setup.exe\n";
+        assert!(parse_semver("99.0.0-&calc").is_none());
+        assert!(parse_semver("0.9.2-beta").is_none());
+        let sum = "# version: 0.9.2\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/sim-display-setup.exe\n";
         assert_eq!(
             parse_sha256_for_asset(sum, "sim-display-setup.exe").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+        verify_signed_checksums_version(sum, "0.9.2").unwrap();
+        assert!(verify_signed_checksums_version(sum, "0.9.3").is_err());
     }
 
     #[test]
