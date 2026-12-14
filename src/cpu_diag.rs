@@ -71,7 +71,11 @@ fn thread_times() -> anyhow::Result<HashMap<u32, u64>> {
 
             match unsafe { Thread32Next(snapshot, &mut entry) } {
                 Ok(()) => {}
-                Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => break,
+                Err(error)
+                    if error.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) =>
+                {
+                    break
+                }
                 Err(error) => return Err(error).context("Thread32Next failed"),
             }
         }

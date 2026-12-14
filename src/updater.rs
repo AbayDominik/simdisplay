@@ -297,8 +297,11 @@ mod win {
             .unwrap_or(false)
     }
 
-    fn read_capped_string(resp: ureq::Response, max_bytes: usize) -> Result<String> {
-        let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
+    fn read_capped_string(
+        mut resp: ureq::http::Response<ureq::Body>,
+        max_bytes: usize,
+    ) -> Result<String> {
+        let mut reader = resp.body_mut().as_reader().take((max_bytes + 1) as u64);
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).context("read HTTP response")?;
         if buf.len() > max_bytes {
@@ -310,9 +313,11 @@ mod win {
     pub fn fetch(url: &str) -> Result<String> {
         ensure_https(url)?;
         let resp = ureq::get(url)
-            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
-            .set("Accept", "application/vnd.github+json")
-            .timeout(Duration::from_secs(30))
+            .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .config()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
             .call()
             .with_context(|| format!("HTTPS GET failed for {url}"))?;
         read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)
@@ -324,31 +329,39 @@ mod win {
     ) -> Result<(Option<String>, Option<String>)> {
         ensure_https(url)?;
         let mut req = ureq::get(url)
-            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
-            .set("Accept", "application/vnd.github+json")
-            .timeout(Duration::from_secs(30));
+            .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .config()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build();
         if let Some(tag) = etag {
-            req = req.set("If-None-Match", tag);
+            req = req.header("If-None-Match", tag);
         }
         let resp = req
             .call()
             .with_context(|| format!("HTTPS GET failed for {url}"))?;
-        if resp.status() == 304 {
+        if resp.status().as_u16() == 304 {
             return Ok((None, etag.map(str::to_string)));
         }
-        let next_etag = resp.header("ETag").map(str::to_string);
+        let next_etag = resp
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let body = read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)?;
         Ok((Some(body), next_etag))
     }
 
     pub fn dl(url: &str, dest: &Path, expected_sha: &str) -> Result<()> {
         ensure_https(url)?;
-        let resp = ureq::get(url)
-            .set("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
-            .timeout(Duration::from_secs(120))
+        let mut resp = ureq::get(url)
+            .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .build()
             .call()
             .with_context(|| format!("HTTPS download failed for {url}"))?;
-        let mut reader = resp.into_reader();
+        let mut reader = resp.body_mut().as_reader();
         let mut file: File = OpenOptions::new()
             .write(true)
             .create_new(true)
