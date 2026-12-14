@@ -188,9 +188,10 @@ fn apply_emergency_hotkey(hwnd: HWND, sh: &SharedRef, registered: &mut bool) {
     }
     match config::parse_hotkey(trimmed) {
         Some((mods, vk)) => {
-            let ok =
-                unsafe { RegisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk) }
-                    .is_ok();
+            let ok = unsafe {
+                RegisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk)
+            }
+            .is_ok();
             if ok {
                 *registered = true;
             } else {
@@ -254,17 +255,9 @@ fn make_icon_fallback() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON
     };
 
     let mut bits = ptr::null_mut();
-    let color_bitmap = unsafe {
-        CreateDIBSection(
-            None,
-            &bitmap_info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-    }
-    .context("could not create tray icon bitmap")?;
+    let color_bitmap =
+        unsafe { CreateDIBSection(None, &bitmap_info, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .context("could not create tray icon bitmap")?;
     if bits.is_null() {
         unsafe {
             let _ = DeleteObject(color_bitmap.into());
