@@ -700,7 +700,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Threading::{
         GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
     };
