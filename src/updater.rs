@@ -354,7 +354,7 @@ mod win {
 
     pub fn dl(url: &str, dest: &Path, expected_sha: &str) -> Result<()> {
         ensure_https(url)?;
-        let resp = ureq::get(url)
+        let mut resp = ureq::get(url)
             .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
             .config()
             .timeout_global(Some(Duration::from_secs(120)))
