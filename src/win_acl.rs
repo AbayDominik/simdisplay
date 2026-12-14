@@ -4,8 +4,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL};
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
     TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
@@ -25,7 +25,7 @@ impl Drop for OwnedAcl {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
-                let _ = LocalFree(HLOCAL(self.0.cast()));
+                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
             }
         }
     }
@@ -212,7 +212,7 @@ impl SecurityDescriptor {
             };
         if !sd.0.is_null() {
             unsafe {
-                let _ = LocalFree(HLOCAL(sd.0));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
         }
         if !is_trusted_owner {

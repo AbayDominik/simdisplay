@@ -1,4 +1,6 @@
+
 name: release
+
 on:
   push:
     tags:
@@ -6,6 +8,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -20,50 +26,158 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sim-display-downloads
           path: dist
-      - name: Verify release tag & extract notes
+
+      - name: Verify release tag and extract notes
         id: meta
         shell: pwsh
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match Cargo.toml version v$version" }
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          # Read the package version directly from Cargo.toml.
+          # This avoids requiring Rust/Cargo on the publishing runner.
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          $packageSection = [regex]::Match(
+            $cargoToml,
+            '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)'
+          )
+
+          if (-not $packageSection.Success) {
+            throw "Could not find [package] in Cargo.toml"
+          }
+
+          $versionMatch = [regex]::Match(
+            $packageSection.Groups[1].Value,
+            '(?m)^version\s*=\s*"([^"]+)"'
+          )
+
+          if (-not $versionMatch.Success) {
+            throw "Could not read package version from Cargo.toml"
+          }
+
+          $version = $versionMatch.Groups[1].Value
+          $expectedTag = "v$version"
+
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Tag must match Cargo.toml version: $expectedTag"
+          }
+
+          # Verify that all expected build artifacts exist.
+          $requiredAssets = @(
+            "dist/sim-display-setup.exe",
+            "dist/sim-display-portable-windows-x64.zip",
+            "dist/sim-display-checksums.sha256"
+          )
+
+          foreach ($asset in $requiredAssets) {
+            if (-not (Test-Path $asset -PathType Leaf)) {
+              throw "Required release asset is missing: $asset"
+            }
+          }
+
+          # Extract the matching changelog section.
           $extracted = ""
+
           if (Test-Path "CHANGELOG.md") {
             $raw = Get-Content "CHANGELOG.md" -Raw
             $pattern = "(?ms)^##\s+\[?v?$([regex]::Escape($version))\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+
             if ($raw -match $pattern) {
               $extracted = $Matches[1].Trim()
             }
-          } elseif (Test-Path ".github/RELEASE_NOTES.md") {
+          }
+
+          # Fall back to the dedicated release notes if necessary.
+          if (
+            [string]::IsNullOrWhiteSpace($extracted) -and
+            (Test-Path ".github/RELEASE_NOTES.md")
+          ) {
             $extracted = (Get-Content ".github/RELEASE_NOTES.md" -Raw).Trim()
           }
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [System.IO.File]::WriteAllText($notesFile, $extracted)
+
+          $hasNotes = -not [string]::IsNullOrWhiteSpace($extracted)
+
           "notes_file=$notesFile" >> $env:GITHUB_OUTPUT
-          "has_notes=$([bool]$extracted)" >> $env:GITHUB_OUTPUT
+          "has_notes=$($hasNotes.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: Sign release checksums with Minisign
         shell: pwsh
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          if (-not $env:MINISIGN_SECRET_KEY) { throw "MINISIGN_SECRET_KEY secret is not configured" }
-          choco install minisign --version=0.11 --yes --no-progress
+          if ([string]::IsNullOrWhiteSpace($env:MINISIGN_SECRET_KEY)) {
+            throw "MINISIGN_SECRET_KEY secret is not configured"
+          }
+
+          $archivePath = Join-Path $env:RUNNER_TEMP "minisign.zip"
+          $extractPath = Join-Path $env:RUNNER_TEMP "minisign"
+
+          $url = "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip"
+          $expectedHash = "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
+
+          # Download Minisign.
+          Invoke-WebRequest -Uri $url -OutFile $archivePath
+
+          # Verify the downloaded archive before executing its contents.
+          $actualHash = (Get-FileHash $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          if ($actualHash -ne $expectedHash) {
+            throw "Minisign SHA-256 verification failed."
+          }
+
+          # Extract and locate minisign.exe.
+          Expand-Archive $archivePath -DestinationPath $extractPath -Force
+
+          $binary = Get-ChildItem $extractPath -Filter "minisign.exe" -Recurse |
+            Select-Object -First 1
+
+          if (-not $binary) {
+            throw "Minisign executable not found."
+          }
+
+          $minisignExe = $binary.FullName
           $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
+
           try {
-            [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
-            $env:MINISIGN_PASSWORD | minisign -S -s $keyPath -m "dist/sim-display-checksums.sha256" -x "dist/sim-display-checksums.sha256.minisig"
-            if ($LASTEXITCODE -ne 0) { throw "minisign signing failed" }
-          } finally {
+            # Write the signing key to a temporary file.
+            [System.IO.File]::WriteAllText(
+              $keyPath,
+              $env:MINISIGN_SECRET_KEY.Trim() + "`n"
+            )
+
+            # -E explicitly selects Ed25519 for compatibility with
+            # the application's existing Ed25519 signature verification.
+            $env:MINISIGN_PASSWORD |
+              & $minisignExe -E -S `
+                -s $keyPath `
+                -m "dist/sim-display-checksums.sha256" `
+                -x "dist/sim-display-checksums.sha256.minisig"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Minisign signing failed with exit code $LASTEXITCODE"
+            }
+
+            if (-not (Test-Path "dist/sim-display-checksums.sha256.minisig")) {
+              throw "Minisign signature file was not created."
+            }
+          }
+          finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
           }
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -71,23 +185,48 @@ jobs:
             dist/sim-display-setup.exe
             dist/sim-display-portable-windows-x64.zip
             dist/sim-display-checksums.sha256
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+          HAS_RELEASE_NOTES: ${{ steps.meta.outputs.has_notes }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $argsList = @("release", "create", $tag, "--title", "Sim Display $tag")
-          if ("${{ steps.meta.outputs.has_notes }}" -eq "True") {
-            $argsList += @("--notes-file", "${{ steps.meta.outputs.notes_file }}")
-          } else {
+
+          $argsList = @(
+            "release",
+            "create",
+            $tag,
+            "--title",
+            "Sim Display $tag",
+            "--verify-tag"
+          )
+
+          if ($env:HAS_RELEASE_NOTES -eq "true") {
+            $argsList += @("--notes-file", $env:RELEASE_NOTES_FILE)
+          }
+          else {
             $argsList += "--generate-notes"
           }
-          if ($tag -like "*-*") { $argsList += "--prerelease" } else { $argsList += "--latest" }
+
+          if ($tag -like "*-*") {
+            $argsList += "--prerelease"
+          }
+          else {
+            $argsList += "--latest"
+          }
+
           $argsList += @(
             "dist/sim-display-setup.exe",
             "dist/sim-display-portable-windows-x64.zip",
             "dist/sim-display-checksums.sha256",
             "dist/sim-display-checksums.sha256.minisig"
           )
+
           & gh @argsList
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release creation failed."
+          }
