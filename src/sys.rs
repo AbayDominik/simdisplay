@@ -729,7 +729,7 @@ pub fn process_full_path(pid: u32) -> Option<String> {
         return None;
     }
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         let res = QueryFullProcessImageNameW(
