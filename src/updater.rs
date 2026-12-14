@@ -297,7 +297,10 @@ mod win {
             .unwrap_or(false)
     }
 
-    fn read_capped_string(mut resp: ureq::http::Response<ureq::Body>, max_bytes: usize) -> Result<String> {
+    fn read_capped_string(
+        mut resp: ureq::http::Response<ureq::Body>,
+        max_bytes: usize,
+    ) -> Result<String> {
         let mut reader = resp.body_mut().as_reader().take((max_bytes + 1) as u64);
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).context("read HTTP response")?;
@@ -340,7 +343,11 @@ mod win {
         if resp.status().as_u16() == 304 {
             return Ok((None, etag.map(str::to_string)));
         }
-        let next_etag = resp.headers().get("ETag").and_then(|value| value.to_str().ok()).map(str::to_string);
+        let next_etag = resp
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let body = read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)?;
         Ok((Some(body), next_etag))
     }
