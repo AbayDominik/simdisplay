@@ -212,7 +212,7 @@ impl SecurityDescriptor {
             };
         if !sd.0.is_null() {
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(sd.0));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
         }
         if !is_trusted_owner {
