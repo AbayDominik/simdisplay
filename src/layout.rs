@@ -87,19 +87,19 @@ pub fn select_triple_monitors(base_monitors: &[MonitorState]) -> Result<Vec<Moni
     }
 }
 
-pub fn sim_triple_custom_layout(
+pub fn sim_triple_exact_layout(
     base_monitors: &[MonitorState],
     cw: u32,
     ch: u32,
     sw: u32,
     sh: u32,
-    refresh_rates: [u32; 3],
+    refresh_rates: [(u32, Option<(u32, u32)>); 3],
 ) -> Result<Vec<MonitorState>> {
     let v = select_triple_monitors(base_monitors)?;
     if cw == 0 || ch == 0 || sw == 0 || sh == 0 {
         bail!("monitor dimensions must be greater than zero");
     }
-    if refresh_rates.contains(&0) {
+    if refresh_rates.iter().any(|(hz, _)| *hz == 0) {
         bail!("monitor refresh rate must be greater than zero");
     }
     let cw_i = i32::try_from(cw).map_err(|_| anyhow!("center width overflow"))?;
@@ -116,17 +116,41 @@ pub fn sim_triple_custom_layout(
             (0, 0, cw, ch, refresh_rates[1]),
             (cw_i, sy, sw, sh, refresh_rates[2]),
         ])
-        .map(|(m, (x, y, width, height, refresh))| MonitorState {
-            x,
-            y,
-            width,
-            height,
-            refresh,
-            refresh_exact: None,
-            orientation: 0,
-            ..m
-        })
+        .map(
+            |(m, (x, y, width, height, (refresh, refresh_exact)))| MonitorState {
+                x,
+                y,
+                width,
+                height,
+                refresh,
+                refresh_exact,
+                orientation: 0,
+                ..m
+            },
+        )
         .collect())
+}
+
+pub fn sim_triple_custom_layout(
+    base_monitors: &[MonitorState],
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    refresh_rates: [u32; 3],
+) -> Result<Vec<MonitorState>> {
+    sim_triple_exact_layout(
+        base_monitors,
+        cw,
+        ch,
+        sw,
+        sh,
+        [
+            (refresh_rates[0], None),
+            (refresh_rates[1], None),
+            (refresh_rates[2], None),
+        ],
+    )
 }
 
 pub fn sim_triple_mixed_layout(
@@ -179,6 +203,14 @@ pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
                     && c.width == w.width
                     && c.height == w.height
                     && c.refresh.abs_diff(w.refresh) <= 1
+                    && match (c.refresh_exact, w.refresh_exact) {
+                        (Some((cn, cd)), Some((wn, wd))) if cd > 0 && wd > 0 => {
+                            ((f64::from(cn) / f64::from(cd)) - (f64::from(wn) / f64::from(wd)))
+                                .abs()
+                                < 0.01
+                        }
+                        _ => true,
+                    }
                     && (w.scale == 0 || c.scale == 0 || c.scale == w.scale)
                     && c.orientation == w.orientation
                     && (w.hdr.is_none() || c.hdr == w.hdr)
