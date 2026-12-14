@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use std::{thread, time::Duration};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
-    HWND, LPARAM, TRUE, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, HWND,
+    LPARAM, TRUE, WPARAM,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
@@ -567,7 +567,15 @@ fn ok(cmd: &str, args: &[&str]) -> bool {
 fn has_run_entry() -> bool {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_QUERY_VALUE, &mut key).is_err() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
             return false;
         }
         let mut size = 0u32;
