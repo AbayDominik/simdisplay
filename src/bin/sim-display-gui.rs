@@ -2219,13 +2219,14 @@ impl eframe::App for App {
                                             )
                                             .changed()
                                         {
+                                            let exact = display::exact_refresh_for_monitor(m, hz);
                                             let prof_name = name.clone();
                                             modify(&ipc, move |c| {
                                                 if let Some(prof) = c.profiles.get_mut(&prof_name) {
                                                     if let Some(mon) = prof.monitors.get_mut(mon_idx)
                                                     {
                                                         mon.refresh = hz;
-                                                        mon.refresh_exact = None;
+                                                        mon.refresh_exact = exact;
                                                     }
                                                 }
                                             });
@@ -2239,7 +2240,7 @@ impl eframe::App for App {
                                             .clicked()
                                         {
                                             match display::max_refresh_for_monitor(m) {
-                                                Ok(max_hz) => {
+                                                Ok((max_hz, exact)) => {
                                                     let prof_name = name.clone();
                                                     modify(&ipc, move |c| {
                                                         if let Some(prof) =
@@ -2249,7 +2250,7 @@ impl eframe::App for App {
                                                                 prof.monitors.get_mut(mon_idx)
                                                             {
                                                                 mon.refresh = max_hz;
-                                                                mon.refresh_exact = None;
+                                                                mon.refresh_exact = exact;
                                                             }
                                                         }
                                                     });

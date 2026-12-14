@@ -1,3 +1,9 @@
+## [0.9.3] - 2026-12-14
+
+### Exact Refresh Rate Selection (300 Hz vs. 299.95 Hz)
+
+- **Exact Refresh Rational Matching:** Queries `QueryDisplayConfig(QDC_ALL_PATHS)` to resolve the exact `Numerator / Denominator` refresh rate closest to the requested Hz (e.g., `300000/1000` instead of `299.95 Hz`), clears stale target `modeInfoIdx` entries, and applies it via `SetDisplayConfig`.
+
 ## [0.9.2] - 2026-12-14
 
 ### Per-Monitor Max Refresh Rate & Profile Hz Controls
