@@ -167,10 +167,10 @@ jobs:
               $env:MINISIGN_SECRET_KEY.Trim() + "`n"
             )
 
-            # -E explicitly selects Ed25519 for compatibility with
-            # the application's existing Ed25519 signature verification.
+            # The supplied secret-key file is the existing Ed25519 key.
+            # Minisign 2.x selects the key type from -s; do not combine -E with -s.
             $env:MINISIGN_PASSWORD |
-              & $minisignExe -E -S `
+              & $minisignExe -S `
                 -s $keyPath `
                 -m "dist/sim-display-checksums.sha256" `
                 -x "dist/sim-display-checksums.sha256.minisig"
