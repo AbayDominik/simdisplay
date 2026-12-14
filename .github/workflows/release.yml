@@ -5,9 +5,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build:
@@ -18,11 +16,15 @@ jobs:
   publish:
     needs: build
     runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab78da8d01422bf331 # v4.2.1
         with:
           name: sim-display-downloads
           path: dist
@@ -53,7 +55,7 @@ jobs:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           if (-not $env:MINISIGN_SECRET_KEY) { throw "MINISIGN_SECRET_KEY secret is not configured" }
-          choco install minisign --yes --no-progress
+          choco install minisign --version=0.11 --yes --no-progress
           $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
           try {
             [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
@@ -63,7 +65,7 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
           }
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
             dist/sim-display-setup.exe

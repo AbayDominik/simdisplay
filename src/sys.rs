@@ -12,15 +12,19 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
     HWND, LPARAM, TRUE, WPARAM,
 };
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -95,6 +99,16 @@ pub fn shell_open_with_args(target: &str, args: Option<&str>) -> Result<()> {
     } else {
         None
     };
+    if is_elevated()
+        && path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        let parsed = args.map(split_win_args).unwrap_or_default();
+        let arg_refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+        return spawn_de_elevated(t, &arg_refs, dir, None);
+    }
     let params = args.map(str::trim).filter(|s| !s.is_empty());
     shell_execute("open", t, params, dir)
 }
@@ -295,6 +309,168 @@ pub fn close_ui_window() {
     }
 }
 
+fn split_win_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+pub fn spawn_de_elevated(
+    program: &str,
+    args: &[&str],
+    dir: Option<&str>,
+    wait_timeout: Option<std::time::Duration>,
+) -> Result<()> {
+    if is_elevated() {
+        if let Ok(child) = spawn_with_shell_token(program, args, dir, wait_timeout.is_some()) {
+            if let Some(timeout) = wait_timeout {
+                let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+                unsafe {
+                    let _ = WaitForSingleObject(child, ms);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(child);
+            }
+            return Ok(());
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args).creation_flags(0x0800_0000);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(timeout) = wait_timeout {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
+fn spawn_with_shell_token(
+    program: &str,
+    args: &[&str],
+    dir: Option<&str>,
+    no_window: bool,
+) -> Result<HANDLE> {
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.0.is_null() {
+            bail!("no desktop shell window");
+        }
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            bail!("no desktop shell PID");
+        }
+        let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)?;
+        let mut shell_tok = HANDLE::default();
+        let tok_res = OpenProcessToken(shell_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok);
+        let _ = CloseHandle(shell_proc);
+        tok_res?;
+
+        let mut primary_tok = HANDLE::default();
+        let dup_res = DuplicateTokenEx(
+            shell_tok,
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_tok,
+        );
+        let _ = CloseHandle(shell_tok);
+        dup_res?;
+
+        let mut cmdline = quote_win_arg(program);
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_win_arg(a));
+        }
+        let mut wide_cmd = wide(&cmdline);
+        let wide_dir = dir.map(wide);
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let flags = if no_window {
+            CREATE_NO_WINDOW
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
+        let res = CreateProcessWithTokenW(
+            primary_tok,
+            Default::default(),
+            PCWSTR::null(),
+            PWSTR(wide_cmd.as_mut_ptr()),
+            flags,
+            None,
+            wide_dir
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(primary_tok);
+        res?;
+        let _ = CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+}
+
 pub fn spawn_detached(program: &str, args: &[&str]) -> Result<()> {
     Command::new(program)
         .args(args)
@@ -437,6 +613,14 @@ pub fn startup_enabled() -> bool {
     has_run_entry() || ok("schtasks", &["/Query", "/TN", TASK])
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
 /// Not elevated: normal per-user Run entry.
 pub fn set_startup(enable: bool) -> Result<String> {
@@ -450,13 +634,63 @@ pub fn set_startup(enable: bool) -> Result<String> {
     let cmdline = format!("\"{exe}\" --tray");
     if enable {
         if is_elevated() {
+            let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+                (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!("{d}\\{u}"),
+                (_, Ok(u)) if !u.is_empty() => u,
+                _ => String::new(),
+            };
+            let user_tag = if user.is_empty() {
+                String::new()
+            } else {
+                format!("<UserId>{}</UserId>", xml_escape(&user))
+            };
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      {user_tag}\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      {user_tag}\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Enabled>true</Enabled>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{}</Command>\r\n\
+      <Arguments>--tray</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+                xml_escape(exe)
+            );
+            let xml_path =
+                std::env::temp_dir().join(format!("sim-display-task-{}.xml", std::process::id()));
+            let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
+                .chain(xml.encode_utf16())
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            std::fs::write(&xml_path, utf16_bytes)?;
+            let xml_str = xml_path.to_string_lossy().into_owned();
             let o = run_quiet(
                 "schtasks",
-                &[
-                    "/Create", "/TN", TASK, "/TR", &cmdline, "/SC", "ONLOGON", "/RL", "HIGHEST",
-                    "/F",
-                ],
-            )?;
+                &["/Create", "/TN", TASK, "/XML", &xml_str, "/F"],
+            );
+            let _ = std::fs::remove_file(&xml_path);
+            let o = o?;
             if !o.status.success() {
                 bail!(
                     "schtasks failed: {}",
@@ -488,7 +722,7 @@ pub fn process_full_path(pid: u32) -> Option<String> {
     }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
-        let mut buf = [0u16; 512];
+        let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         let res = QueryFullProcessImageNameW(
             h,

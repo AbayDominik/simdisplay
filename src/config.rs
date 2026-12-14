@@ -73,7 +73,7 @@ pub struct WindowRule {
     pub enforce_for_s: u32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Rule {
     #[serde(default)]
     pub id: String,

@@ -77,8 +77,8 @@ pub fn sim_triple_mixed_layout(
     sh: u32,
     hz: u32,
 ) -> Result<Vec<MonitorState>> {
-    if base_monitors.len() != 3 {
-        bail!("need exactly 3 monitors, found {}", base_monitors.len());
+    if base_monitors.len() < 3 {
+        bail!("need at least 3 monitors, found {}", base_monitors.len());
     }
     if cw == 0 || ch == 0 || sw == 0 || sh == 0 {
         bail!("monitor dimensions must be greater than zero");
@@ -91,8 +91,18 @@ pub fn sim_triple_mixed_layout(
         bail!("monitor width is too large for a three-display layout");
     }
     let sy = (ch_i - sh_i) / 2;
-    let mut v = base_monitors.to_vec();
-    v.sort_by_key(|m| m.x);
+    let mut sorted = base_monitors.to_vec();
+    sorted.sort_by_key(|m| m.x);
+    let v = if sorted.len() == 3 {
+        sorted
+    } else {
+        let p = sorted
+            .iter()
+            .position(|m| m.x == 0 && m.y == 0)
+            .unwrap_or(sorted.len() / 2);
+        let start = p.saturating_sub(1).min(sorted.len() - 3);
+        sorted[start..start + 3].to_vec()
+    };
     Ok(v.into_iter()
         .zip([(-sw_i, sy, sw, sh), (0, 0, cw, ch), (cw_i, sy, sw, sh)])
         .map(|(m, (x, y, width, height))| MonitorState {
@@ -102,7 +112,6 @@ pub fn sim_triple_mixed_layout(
             height,
             refresh: hz,
             refresh_exact: None,
-            scale: 100,
             orientation: 0,
             ..m
         })
@@ -148,7 +157,7 @@ pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
                     && c.width == w.width
                     && c.height == w.height
                     && c.refresh.abs_diff(w.refresh) <= 1
-                    && c.scale == w.scale
+                    && (w.scale == 0 || c.scale == 0 || c.scale == w.scale)
                     && c.orientation == w.orientation
                     && (w.hdr.is_none() || c.hdr == w.hdr)
             })

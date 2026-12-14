@@ -14,13 +14,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::HRESULT;
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HWND, STILL_ACTIVE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, STILL_ACTIVE, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
+const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(2500);
+const MIN_ALT_TAB_SETTLE: Duration = Duration::from_millis(250);
+const CFG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
+const REVERT_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
+const PROFILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ALT_TAB_HOOK_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
@@ -100,6 +108,7 @@ pub struct Shared {
     wake: Arc<Condvar>,
     wake_revision: u64,
     pub config_saved_revision: u64,
+    pub display_revision: u64,
 }
 pub type SharedRef = Arc<Mutex<Shared>>;
 
@@ -132,7 +141,9 @@ pub fn new_shared() -> SharedRef {
             .map(|m| m.len() > 512 * 1024)
             .unwrap_or(false)
         {
-            let _ = std::fs::remove_file(&p);
+            let backup = p.with_file_name("log.1.txt");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(&p, &backup);
         }
     }
     let (cfg, load_error) = match config::load() {
@@ -149,6 +160,7 @@ pub fn new_shared() -> SharedRef {
         wake: Arc::new(Condvar::new()),
         wake_revision: 0,
         config_saved_revision: 0,
+        display_revision: 0,
     }));
     if let Some(error) = load_error {
         log(
@@ -169,6 +181,12 @@ pub fn notify_changed(s: &SharedRef) {
     notify_changed_locked(&mut lock(s));
 }
 
+pub fn notify_display_changed(s: &SharedRef) {
+    let mut shared = lock(s);
+    shared.display_revision = shared.display_revision.wrapping_add(1);
+    notify_changed_locked(&mut shared);
+}
+
 fn notify_changed_locked(shared: &mut Shared) {
     shared.wake_revision = shared.wake_revision.wrapping_add(1);
     shared.wake.notify_one();
@@ -177,6 +195,14 @@ fn notify_changed_locked(shared: &mut Shared) {
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
     let line = format!("{}  {}", config::timestamp(), msg.as_ref());
     if let Ok(p) = config::log_path() {
+        if std::fs::metadata(&p)
+            .map(|m| m.len() > 512 * 1024)
+            .unwrap_or(false)
+        {
+            let backup = p.with_file_name("log.1.txt");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(&p, &backup);
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -205,9 +231,63 @@ fn set_status(s: &SharedRef, st: impl Into<String>) {
     }
 }
 
+struct OwnedProcess {
+    handle: HANDLE,
+    created_at: u64,
+}
+
+impl OwnedProcess {
+    fn open(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+            .ok()?
+        };
+        let created_at = process_creation_time(handle).unwrap_or(0);
+        Some(Self { handle, created_at })
+    }
+
+    fn is_alive(&self) -> bool {
+        let wait = unsafe { WaitForSingleObject(self.handle, 0) };
+        if wait != WAIT_TIMEOUT {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) }.is_ok();
+        if !ok || code != STILL_ACTIVE.0 as u32 {
+            return false;
+        }
+        if self.created_at != 0 {
+            if let Some(now_created) = process_creation_time(self.handle) {
+                if now_created != self.created_at {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 struct Active {
     exe: String,
     pid: u32,
+    proc_handle: Option<OwnedProcess>,
     rule: Rule,
     since: Instant,
     applies: u8,
@@ -247,6 +327,7 @@ fn active_focus_action(
 struct AutoIso {
     exe: String,
     pid: u32,
+    proc_handle: Option<OwnedProcess>,
     away_since: Option<Instant>,
 }
 
@@ -291,14 +372,19 @@ fn processes() -> Result<Vec<(u32, String)>> {
     Ok(out)
 }
 
+fn process_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
+    }
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 fn pid_is_alive(pid: u32) -> bool {
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut code = 0u32;
-    let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
-    let _ = unsafe { CloseHandle(handle) };
-    ok && code == STILL_ACTIVE.0 as u32
+    OwnedProcess::open(pid).is_some_and(|p| p.is_alive())
 }
 
 /// Capture `[x, y, width, height]` from the first visible window of any running process matching `exe`.
@@ -316,12 +402,24 @@ pub fn capture_exe_window_rect(exe: &str) -> Result<Option<[i32; 4]>> {
 
 fn read_revert() -> Option<RevertFile> {
     let p = config::revert_path().ok()?;
-    let bytes = std::fs::read(p).ok()?;
-    config::parse_revert_bytes(&bytes)
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
+                let _ = std::fs::remove_file(&p);
+                return None;
+            }
+        }
+    }
+    let bytes = std::fs::read(&p).ok()?;
+    let rf = config::parse_revert_bytes(&bytes)?;
+    if rf.pid != 0 && rf.pid != std::process::id() && pid_is_alive(rf.pid) {
+        return None;
+    }
+    Some(rf)
 }
 
-fn revert_exists() -> bool {
-    config::revert_path().map(|p| p.exists()).unwrap_or(false)
+pub fn has_valid_revert() -> bool {
+    read_revert().is_some()
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
@@ -359,7 +457,7 @@ pub fn revert(sh: &SharedRef) {
 
 fn split_hook_command(raw: &str) -> Option<(String, Vec<String>)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0', '&', '|', ';', '<', '>', '`']) {
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0', '`']) {
         return None;
     }
     let mut parts = Vec::new();
@@ -368,6 +466,9 @@ fn split_hook_command(raw: &str) -> Option<(String, Vec<String>)> {
     for ch in trimmed.chars() {
         match ch {
             '"' => in_quotes = !in_quotes,
+            '&' | '|' | ';' | '<' | '>' if !in_quotes => {
+                return None;
+            }
             c if c.is_whitespace() && !in_quotes => {
                 if !current.is_empty() {
                     parts.push(std::mem::take(&mut current));
@@ -383,35 +484,48 @@ fn split_hook_command(raw: &str) -> Option<(String, Vec<String>)> {
         parts.push(current);
     }
     let program = parts.first()?.clone();
+    if program.is_empty() {
+        return None;
+    }
     let args = parts.into_iter().skip(1).collect();
     Some((program, args))
 }
 
-fn run_hook_command(sh: &SharedRef, label: &str, raw: Option<&str>) {
+fn run_hook_command_with_wait(
+    sh: &SharedRef,
+    label: &str,
+    raw: Option<&str>,
+    wait_timeout: Option<std::time::Duration>,
+) {
     let Some(cmd_line) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
     let Some((program, args)) = split_hook_command(cmd_line) else {
-        log(
-            sh,
-            format!("Skipped unsafe {label} hook command: {cmd_line}"),
-        );
+        log(sh, format!("Skipped unsafe {label} hook command"));
         return;
     };
-    log(sh, format!("Running {label} hook: {cmd_line}"));
+    log(sh, format!("Running {label} hook: {program}"));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let res = if program.to_ascii_lowercase().ends_with(".cmd")
-        || program.to_ascii_lowercase().ends_with(".bat")
-    {
+    let is_batch = program.to_ascii_lowercase().ends_with(".cmd")
+        || program.to_ascii_lowercase().ends_with(".bat");
+    if is_batch && program.contains(['&', '|', ';', '<', '>', '%', '^']) {
+        log(sh, format!("Skipped unsafe {label} batch path"));
+        return;
+    }
+    let res = if is_batch {
         let mut cmd_args = vec!["/C", program.as_str()];
         cmd_args.extend(arg_refs);
-        sys::spawn_detached("cmd.exe", &cmd_args)
+        sys::spawn_de_elevated("cmd.exe", &cmd_args, None, wait_timeout)
     } else {
-        sys::spawn_detached(&program, &arg_refs)
+        sys::spawn_de_elevated(&program, &arg_refs, None, wait_timeout)
     };
     if let Err(e) = res {
         log(sh, format!("{label} hook failed: {e:#}"));
     }
+}
+
+fn run_hook_command(sh: &SharedRef, label: &str, raw: Option<&str>) {
+    run_hook_command_with_wait(sh, label, raw, None);
 }
 
 fn save_revert(sh: &SharedRef) -> bool {
@@ -472,11 +586,11 @@ fn isolate_keep(sh: &SharedRef, keep: Option<String>) -> bool {
     }
 }
 
-fn config_file_mtime() -> Option<SystemTime> {
+fn config_file_sig() -> Option<(SystemTime, u64)> {
     config::config_path()
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok())
+        .and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 const CFG_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -489,13 +603,15 @@ struct Engine {
     auto: Option<AutoIso>,
     cand: Option<Cand>,
     pending: Option<Pending>,
+    pending_confirm: Option<(String, Instant)>,
     procs_buf: Vec<(u32, String)>,
     names: HashMap<u32, String>,
     last_scan: Option<Instant>,
     last_fg: Instant,
     last_mtime_check: Instant,
     retry_after: Option<Instant>,
-    last_cfg_mtime: Option<SystemTime>,
+    last_cfg_sig: Option<(SystemTime, u64)>,
+    pending_cfg_sig: Option<(SystemTime, u64, Instant)>,
     observed_saved_rev: u64,
 }
 
@@ -556,7 +672,14 @@ fn next_poll_delay(
     scan_elapsed: Duration,
     focus_elapsed: Duration,
 ) -> Duration {
-    let process_interval = Duration::from_millis(cfg.poll_ms.max(250));
+    let mut process_interval = Duration::from_millis(cfg.poll_ms.max(250));
+    if active_rule_restores_on_alt_tab.is_none()
+        && !pending
+        && !auto_active
+        && FG_HOOK_ACTIVE.load(Ordering::Relaxed)
+    {
+        process_interval = process_interval.max(IDLE_SCAN_INTERVAL);
+    }
     let mut delay = process_interval.saturating_sub(scan_elapsed);
     if let Some(focus_interval) =
         focus_poll_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active)
@@ -585,13 +708,15 @@ impl Engine {
             auto: None,
             cand: None,
             pending: None,
+            pending_confirm: None,
             procs_buf: Vec::with_capacity(256),
             names: HashMap::with_capacity(256),
             last_scan: None,
             last_fg: now,
             last_mtime_check: now,
             retry_after: None,
-            last_cfg_mtime: config_file_mtime(),
+            last_cfg_sig: config_file_sig(),
+            pending_cfg_sig: None,
             observed_saved_rev: saved_rev,
         }
     }
@@ -608,7 +733,8 @@ impl Engine {
         };
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
-            self.last_cfg_mtime = config_file_mtime();
+            self.last_cfg_sig = config_file_sig();
+            self.pending_cfg_sig = None;
             self.last_mtime_check = Instant::now();
             return;
         }
@@ -616,37 +742,86 @@ impl Engine {
             return;
         }
         self.last_mtime_check = Instant::now();
-        let current_mtime = config_file_mtime();
-        if current_mtime.is_some() && current_mtime != self.last_cfg_mtime {
-            self.last_cfg_mtime = current_mtime;
-            if let Ok(reloaded) = config::load() {
-                let arc_reloaded = Arc::new(reloaded.clone());
-                let mut g = lock(&self.sh);
-                g.cfg = reloaded;
-                g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                self.cfg = arc_reloaded;
-                self.observed_cfg_rev = g.wake_revision;
-                self.observed_saved_rev = g.config_saved_revision;
-                drop(g);
-                log(&self.sh, "reloaded config.json after external change");
+        let Some(current_sig) = config_file_sig() else {
+            return;
+        };
+        if Some(current_sig) == self.last_cfg_sig {
+            self.pending_cfg_sig = None;
+            return;
+        }
+        match self.pending_cfg_sig {
+            Some((mtime, len, since)) if (mtime, len) == current_sig => {
+                if since.elapsed() < CFG_RELOAD_DEBOUNCE {
+                    return;
+                }
             }
+            _ => {
+                self.pending_cfg_sig = Some((current_sig.0, current_sig.1, Instant::now()));
+                return;
+            }
+        }
+        let Ok(path) = config::config_path() else {
+            return;
+        };
+        let mut parsed_ok = false;
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match std::fs::read(&path)
+                .map_err(|e| format!("{e}"))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Config>(&bytes)
+                        .map_err(|e| format!("line {}, column {}: {e}", e.line(), e.column()))
+                }) {
+                Ok(_) => {
+                    parsed_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        self.last_cfg_sig = Some(current_sig);
+        self.pending_cfg_sig = None;
+        if !parsed_ok {
+            if let Some(err) = last_err {
+                log(
+                    &self.sh,
+                    format!("ignored malformed config.json reload ({err})"),
+                );
+            }
+            return;
+        }
+        if let Ok(reloaded) = config::load() {
+            let arc_reloaded = Arc::new(reloaded.clone());
+            let mut g = lock(&self.sh);
+            g.cfg = reloaded;
+            g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
+            self.cfg = arc_reloaded;
+            self.observed_cfg_rev = g.wake_revision;
+            self.observed_saved_rev = g.config_saved_revision;
+            drop(g);
+            log(&self.sh, "reloaded config.json after external change");
         }
     }
 
     /// Switch to the game layout: save the current one, apply the profile, HDR, and monitor isolation.
-    fn enter(&self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
+    fn enter(&mut self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
         let sh = &self.sh;
-        if rule.wants_revert() {
-            if !save_revert(sh) {
-                return false;
-            }
-        } else {
-            let _ = save_revert(sh);
+        if rule.wants_revert() && !save_revert(sh) {
+            return false;
         }
+        let mut unconfirmed = false;
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
                 Some(p) => match display::apply(p) {
-                    Ok(true) => log(sh, format!("applied '{}'", rule.profile)),
+                    Ok(true) => {
+                        unconfirmed = !p.confirmed;
+                        log(sh, format!("applied '{}'", rule.profile));
+                    }
                     Ok(false) => log(sh, format!("'{}' was already active", rule.profile)),
                     Err(e) => {
                         log(sh, format!("apply failed: {e:#}"));
@@ -668,6 +843,16 @@ impl Engine {
             }
             return false;
         }
+        if unconfirmed {
+            self.pending_confirm = Some((
+                rule.profile.clone(),
+                Instant::now() + PROFILE_CONFIRM_TIMEOUT,
+            ));
+            log(
+                sh,
+                "profile unconfirmed - reverting in 15 s unless confirmed",
+            );
+        }
         true
     }
 
@@ -675,6 +860,7 @@ impl Engine {
         revert(&self.sh);
         self.auto = None;
         self.cand = None;
+        self.pending_confirm = None;
         set_status(&self.sh, "idle");
     }
 
@@ -689,6 +875,7 @@ impl Engine {
         self.auto = None;
         self.cand = None;
         self.pending = None;
+        self.pending_confirm = None;
         if should_revert {
             revert(&self.sh);
         }
@@ -696,7 +883,7 @@ impl Engine {
     }
 
     fn recover(&mut self) {
-        if revert_exists() {
+        if has_valid_revert() {
             let cfg = lock(&self.sh).cfg.clone();
             match processes() {
                 Ok(processes) => {
@@ -734,9 +921,26 @@ impl Engine {
         match c {
             Cmd::Apply(name) => match cfg.profiles.get(&name) {
                 Some(p) => {
+                    if !p.confirmed
+                        && self.active.is_none()
+                        && self.auto.is_none()
+                        && !has_valid_revert()
+                    {
+                        let _ = save_revert(&sh);
+                    }
                     log(&sh, format!("applying '{name}'..."));
                     match display::apply(p) {
-                        Ok(true) => log(&sh, format!("applied '{name}'")),
+                        Ok(true) => {
+                            log(&sh, format!("applied '{name}'"));
+                            if !p.confirmed {
+                                self.pending_confirm =
+                                    Some((name.clone(), Instant::now() + PROFILE_CONFIRM_TIMEOUT));
+                                log(
+                                    &sh,
+                                    "profile unconfirmed - reverting in 15 s unless confirmed",
+                                );
+                            }
+                        }
                         Ok(false) => log(&sh, format!("'{name}' was already active")),
                         Err(e) => log(&sh, format!("apply failed: {e:#}")),
                     }
@@ -744,7 +948,7 @@ impl Engine {
                 None => log(&sh, format!("no profile '{name}'")),
             },
             Cmd::Revert => {
-                if revert_exists() {
+                if has_valid_revert() {
                     revert(&sh);
                 } else {
                     log(&sh, "no saved layout - switching all monitors on");
@@ -755,6 +959,7 @@ impl Engine {
                 }
                 self.auto = None;
                 self.cand = None;
+                self.pending_confirm = None;
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
                 if let Some(pending) = &mut self.pending {
                     pending.manually_reverted = true;
@@ -787,7 +992,11 @@ impl Engine {
                 let Some(rule) = cfg
                     .rules
                     .iter()
-                    .find(|r| r.exe.eq_ignore_ascii_case(&exe))
+                    .find(|r| {
+                        r.exe.eq_ignore_ascii_case(&exe)
+                            && r.launch.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .or_else(|| cfg.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(&exe)))
                     .cloned()
                 else {
                     return log(&sh, format!("no rule for {exe}"));
@@ -797,7 +1006,15 @@ impl Engine {
                 };
                 match processes() {
                     Ok(processes)
-                        if processes.iter().any(|(_, n)| n.eq_ignore_ascii_case(&exe)) =>
+                        if processes.iter().any(|(pid, n)| {
+                            sys::process_matches_rule(
+                                *pid,
+                                n,
+                                &rule.exe,
+                                rule.exe_path.as_deref(),
+                                None,
+                            )
+                        }) =>
                     {
                         return log(&sh, format!("{exe} is already running"));
                     }
@@ -809,7 +1026,12 @@ impl Engine {
                         );
                     }
                 }
-                run_hook_command(&sh, "pre-launch", rule.pre_launch.as_deref());
+                run_hook_command_with_wait(
+                    &sh,
+                    "pre-launch",
+                    rule.pre_launch.as_deref(),
+                    Some(Duration::from_secs(15)),
+                );
                 log(&sh, format!("launching {exe}: switching displays first"));
                 if !self.enter(&rule, &cfg.profiles) {
                     return log(
@@ -836,41 +1058,42 @@ impl Engine {
                 }
             }
             Cmd::ApplyWindow(exe) => {
-                let Some(rule) = cfg
+                let matching_rules: Vec<Rule> = cfg
                     .rules
                     .iter()
-                    .find(|r| r.exe.eq_ignore_ascii_case(&exe) && r.window.is_some())
+                    .filter(|r| r.exe.eq_ignore_ascii_case(&exe) && r.window.is_some())
                     .cloned()
-                else {
+                    .collect();
+                if matching_rules.is_empty() {
                     return log(&sh, format!("rule {exe} has no window rule"));
-                };
-                let pids: Vec<u32> = match processes() {
-                    Ok(processes) => processes
-                        .into_iter()
-                        .filter(|(pid, n)| {
-                            sys::process_matches_rule(
-                                *pid,
-                                n,
-                                &rule.exe,
-                                rule.exe_path.as_deref(),
-                                None,
-                            )
-                        })
-                        .map(|(pid, _)| pid)
-                        .collect(),
+                }
+                let procs = match processes() {
+                    Ok(processes) => processes,
                     Err(e) => {
                         return log(&sh, format!("could not find {exe} process: {e:#}"));
                     }
                 };
-                if pids.is_empty() {
-                    return log(&sh, format!("{exe} is not running"));
-                }
-                for pid in pids {
-                    match window::apply_rule(pid, &rule) {
-                        Ok(true) => return log(&sh, "window rule applied"),
-                        Ok(false) => {}
-                        Err(e) => return log(&sh, format!("window rule failed: {e:#}")),
+                let mut any_running = false;
+                for rule in &matching_rules {
+                    for (pid, n) in &procs {
+                        if sys::process_matches_rule(
+                            *pid,
+                            n,
+                            &rule.exe,
+                            rule.exe_path.as_deref(),
+                            None,
+                        ) {
+                            any_running = true;
+                            match window::apply_rule(*pid, rule) {
+                                Ok(true) => return log(&sh, "window rule applied"),
+                                Ok(false) => {}
+                                Err(e) => return log(&sh, format!("window rule failed: {e:#}")),
+                            }
+                        }
                     }
+                }
+                if !any_running {
+                    return log(&sh, format!("{exe} is not running"));
                 }
                 log(&sh, "no window found for that process yet");
             }
@@ -910,6 +1133,7 @@ impl Engine {
         self.active = Some(Active {
             exe: r.exe.clone(),
             pid,
+            proc_handle: OwnedProcess::open(pid),
             rule: r.clone(),
             since: Instant::now(),
             applies: 0,
@@ -935,7 +1159,11 @@ impl Engine {
                                 <= Duration::from_millis(w.delay_ms)
                                     + Duration::from_secs(u64::from(w.enforce_for_s)))
                 });
-            if !needs_window_scan && pid_is_alive(a.pid) {
+            let alive = a
+                .proc_handle
+                .as_ref()
+                .map_or_else(|| pid_is_alive(a.pid), OwnedProcess::is_alive);
+            if !needs_window_scan && alive {
                 return;
             }
         }
@@ -955,7 +1183,11 @@ impl Engine {
         }
 
         if let Some(mut a) = self.active.take() {
-            if !self.names.contains_key(&a.pid) {
+            let same_instance_alive = a
+                .proc_handle
+                .as_ref()
+                .map_or_else(|| self.names.contains_key(&a.pid), OwnedProcess::is_alive);
+            if !same_instance_alive {
                 if let Some((new_pid, _)) = self.procs_buf.iter().find(|(pid, n)| {
                     *pid != a.pid
                         && sys::process_matches_rule(
@@ -968,6 +1200,7 @@ impl Engine {
                 }) {
                     log(&sh, format!("{} switched to pid {new_pid}", a.exe));
                     a.pid = *new_pid;
+                    a.proc_handle = OwnedProcess::open(*new_pid);
                     a.since = Instant::now();
                     a.applies = 0;
                     a.last_apply = None;
@@ -1021,6 +1254,9 @@ impl Engine {
                             }
                         }
                         if let Some(pid) = applied_pid {
+                            if pid != a.pid {
+                                a.proc_handle = OwnedProcess::open(pid);
+                            }
                             a.pid = pid;
                             if a.applies < 2 {
                                 a.applies += 1;
@@ -1045,13 +1281,18 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            if !self.names.contains_key(&au.pid) {
+            let same_instance_alive = au
+                .proc_handle
+                .as_ref()
+                .map_or_else(|| self.names.contains_key(&au.pid), OwnedProcess::is_alive);
+            if !same_instance_alive {
                 if let Some((new_pid, _)) = self
                     .procs_buf
                     .iter()
                     .find(|(pid, n)| *pid != au.pid && n.eq_ignore_ascii_case(&au.exe))
                 {
                     au.pid = *new_pid;
+                    au.proc_handle = OwnedProcess::open(*new_pid);
                     self.auto = Some(au);
                 } else {
                     log(&sh, "fullscreen game closed");
@@ -1119,7 +1360,7 @@ impl Engine {
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
         let fg = focus::foreground();
-        let delay = Duration::from_secs(cfg.alt_tab_delay_s as u64);
+        let delay = Duration::from_secs(cfg.alt_tab_delay_s as u64).max(MIN_ALT_TAB_SETTLE);
 
         if let Some(mut a) = self.active.take() {
             if let Some((hwnd, fpid)) = fg {
@@ -1139,6 +1380,9 @@ impl Engine {
                     return;
                 }
                 if same_exe {
+                    if fpid != a.pid {
+                        a.proc_handle = OwnedProcess::open(fpid);
+                    }
                     a.pid = fpid;
                     a.seen_focus = true;
                 }
@@ -1203,6 +1447,9 @@ impl Engine {
                         return;
                     }
                     if same_exe {
+                        if fpid != au.pid {
+                            au.proc_handle = OwnedProcess::open(fpid);
+                        }
                         au.pid = fpid;
                         au.away_since = None;
                     } else {
@@ -1313,6 +1560,7 @@ impl Engine {
                 self.auto = Some(AutoIso {
                     exe: c.exe,
                     pid: c.pid,
+                    proc_handle: OwnedProcess::open(c.pid),
                     away_since: None,
                 });
             }
@@ -1329,6 +1577,24 @@ impl Engine {
         loop {
             self.refresh_cached_cfg();
             self.drain_cmds();
+            if let Some((prof_name, deadline)) = &self.pending_confirm {
+                if Instant::now() >= *deadline {
+                    let prof_name = prof_name.clone();
+                    self.pending_confirm = None;
+                    if self
+                        .cfg
+                        .profiles
+                        .get(&prof_name)
+                        .is_some_and(|p| !p.confirmed)
+                    {
+                        log(
+                            &self.sh,
+                            "profile confirmation timed out - reverting layout",
+                        );
+                        revert(&self.sh);
+                    }
+                }
+            }
             let observed_revision = self.observed_cfg_rev;
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
@@ -1383,17 +1649,74 @@ impl Engine {
 pub fn spawn(sh: SharedRef) {
     thread::spawn(move || {
         crate::cpu_diag::register_current_thread("engine");
+        let mut backoff = Duration::from_secs(2);
         loop {
             let s = sh.clone();
+            let started = Instant::now();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 Engine::new(s).run()
             }));
             if r.is_err() {
-                log(&sh, "engine crashed - restarting in 2 s");
-                thread::sleep(Duration::from_secs(2));
+                if started.elapsed() >= Duration::from_secs(60) {
+                    backoff = Duration::from_secs(2);
+                }
+                log(
+                    &sh,
+                    format!("engine crashed - restarting in {} s", backoff.as_secs()),
+                );
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(60));
             } else {
                 break;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_hook_command_allows_quoted_ampersand_and_blocks_unquoted_shell_ops() {
+        let parsed = split_hook_command(r#""C:\Tom & Jerry\tool.exe" --flag "a & b""#).unwrap();
+        assert_eq!(parsed.0, r"C:\Tom & Jerry\tool.exe");
+        assert_eq!(parsed.1, vec!["--flag", "a & b"]);
+
+        assert!(split_hook_command(r"C:\tool.exe & calc.exe").is_none());
+        assert!(split_hook_command(r"C:\tool.exe | calc.exe").is_none());
+        assert!(split_hook_command(r#""C:\unclosed.exe"#).is_none());
+    }
+
+    #[test]
+    fn active_focus_action_transitions_correctly() {
+        let mut a = Active {
+            exe: "cs2.exe".into(),
+            pid: 100,
+            proc_handle: None,
+            rule: Rule {
+                restore_on_alt_tab: true,
+                ..Default::default()
+            },
+            since: Instant::now(),
+            applies: 0,
+            last_apply: None,
+            entered: true,
+            manually_reverted: false,
+            seen_focus: true,
+            focus_state: false,
+            focus_since: Instant::now(),
+        };
+        assert_eq!(
+            active_focus_action(&a, false, true),
+            Some(ActiveFocusAction::Restore)
+        );
+        a.entered = false;
+        assert_eq!(
+            active_focus_action(&a, true, true),
+            Some(ActiveFocusAction::Reapply)
+        );
+        a.manually_reverted = true;
+        assert_eq!(active_focus_action(&a, true, true), None);
+    }
 }

@@ -1,22 +1,20 @@
 ## What's Changed
 
 ### Security & Update Integrity
-- **Authenticated Named-Pipe IPC:** Replaced local TCP loopback sockets between the background service and UI process (`sim-display-gui --ui`) with a Windows named pipe (`\\.\pipe\sim-display-<pid>-<id>`). Enforces `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`, applies a current-user-only Windows DACL, caps incoming message lines (`256 KiB`), rejects HTTP `GET` / `POST` probes, and authenticates every request with a 256-bit `BCryptGenRandom` session token using constant-time verification.
-- **Cryptographically Signed Auto-Updates (Minisign / Ed25519):** Added signature verification (`sim-display-checksums.sha256.minisig`, supporting both prehashed `ED` and legacy `Ed` packets) against the embedded release public key before downloading or running any update.
-- **Hardened Update Staging & Verification:** Enforced HTTPS-only update URLs, constant-time SHA-256 verification on downloaded installer and portable archives, reparse-point checks across staging paths, randomized staging directories protected by restrictive Windows ACLs, and secondary PowerShell hash re-verification inside the update helper script before installation.
+- **Release Tag Validation & Signed Version Binding:** Strictly validates release tags as `^\d+\.\d+\.\d+$`, removes shell `echo %UPD_VER%` interpolation from the portable update batch helper, and binds `# version: <version>` inside the Minisign-signed `sim-display-checksums.sha256` file using `verify_strict` to prevent command injection and cross-version replay/downgrade attacks.
+- **De-Elevated Game & Hook Launches:** When Sim Display runs elevated, game launches and `pre_launch` / `post_exit` hooks now duplicate the desktop shell's medium-integrity token (`CreateProcessWithTokenW`) so games and external tools do not inherit administrator privileges.
+- **Elevated Staging Parent ACL & Ownership Check:** Creates `%ProgramData%\sim-display` with an `Administrators`/`SYSTEM`-only DACL and verifies directory ownership before staging elevated updates, plus cleans up stale `update-*` directories at startup.
+- **Downloader Hardening & Rollback:** Enforces response size caps (`1 MiB` metadata, `100 MiB` assets), uses `If-None-Match` ETag caching for GitHub Releases API checks, backs up portable files before extracting updates, and restores them on copy failure.
 
-### Display Engine & Bug Fixes
-- **Best-Effort DPI & Safe Layout Restore:** Prevented `DisplayConfig` DPI read/write failures from aborting layout switches or triggering unnecessary resolution rollbacks, and ensured failed restores fall back to Windows Extend (`SDC_TOPOLOGY_EXTEND`) instead of re-isolating monitors.
-- **Triple-Screen Span & Identical Monitor Matching:** Ignored borderless windows spanning across multiple monitors during fullscreen auto-detection and added left-to-right position fallback when multiple identical monitors share the same model name.
+### Display Layer & Stretched Alt-Tab Restoration
+- **Stretched Fullscreen Alt-Tab Restore Fix (CS2 / Exclusive Fullscreen):** Stopped `display::isolate` from saving temporary single-monitor/stretched states into the Windows display database (`SDC_SAVE_TO_DATABASE`), added a minimum DXGI exclusive-fullscreen settle window on Alt-Tab focus loss, and added post-commit layout verification with automatic retry so stretched resolutions (such as `1280x960` on a `2560x1440` panel) reliably restore native desktop resolution on Alt-Tab.
+- **Resolved-Index Detach & Queue Rollback:** Detaches only display indices outside the resolved monitor index set (fixing fallback-matched monitors being detached right after configuration) and flushes queued `CDS_NORESET` registry entries on apply failure.
+- **DPI, HDR, Rotation & Multi-Monitor Fixes:** Preserves unknown DPI scales instead of overwriting monitors with `100%`, logs DPI/HDR errors and waits for async HDR transitions, matches rotated (`90°`/`270°`) resolutions in `supported_refresh`, tolerates failing virtual display paths during enumeration, waits reliably for slow NVIDIA monitor bring-up in `enable_all`, and supports `sim-triple` layouts on setups with more than 3 connected monitors.
 
-### UI, Window Sizing & Tray Reliability
-- **Window Sizing Workspace:** Added a dedicated **Window sizing** page to view, trigger (`Resize window now`), and configure per-game borderless/windowed dimensions, full-desktop span rules, and custom coordinates.
-- **Live Monitor Map & Rule Controls:** Added a scaled multi-monitor arrangement preview with primary-display highlighting and hover specs, game rule priority reordering (`↑` / `↓`), running-window bounds capture, and confirmation prompts before overwriting or deleting in-use display profiles.
-- **Tray, Hotkey & Session Handling:** Improved tray window/thread message dispatch, live reloading of the global emergency restore hotkey, automatic tray icon recovery after Explorer restarts (`TaskbarCreated`), and display layout restoration on Windows shutdown/logoff (`WM_ENDSESSION`).
-- **Post-Update Banner:** Added a one-time confirmation banner on startup after an update completes.
+### Engine, Tray, Installer & CI
+- **Process Handle Tracking & Instant Exit Detection:** Holds `SYNCHRONIZE` handles with creation-time checks to prevent PID reuse bugs and detect game exits immediately, plus adds a 15-second auto-revert confirmation timer for unconfirmed profiles.
+- **Rule & Hook Reliability:** Honors `revert_on_exit = false` without writing stale `revert.json` files, validates `revert.json` age/PID, allows quoted `&` paths in hooks, waits with timeout on `pre_launch` hooks, debounces and pre-validates hot-reloaded `config.json` edits without quarantining mid-write saves, rotates `log.txt` to `log.1.txt`, and supports `32,768`-char long paths.
+- **Tray, Scheduled Task & Installer:** Allows UIPI window messages (`ChangeWindowMessageFilterEx`) to an elevated tray, refreshes display state immediately on `WM_DISPLAYCHANGE`, embeds `assets/icon.ico` for the tray icon, creates scheduled tasks via XML (`ExecutionTimeLimit=PT0S`, battery stops disabled), waits for graceful tray revert before auto-update exit, adds Hungarian language support to `setup.iss`, and removes elevated scheduled tasks on uninstall.
+- **Hardened CI & Release Pipeline:** Scopes write/OIDC permissions to the `publish` job only, pins GitHub Actions to commit SHAs, installs prebuilt `cargo-deny`, and runs `--all-features` checks and full unit test suites.
 
-### Build & Release Pipeline
-- **CI & Minisign Signing:** Updated the Windows release workflow to validate `Cargo.toml` version parity, enforce `rustfmt` and `clippy -D warnings`, sign release checksums with Minisign, and publish `.github/RELEASE_NOTES.md` as the `Latest` release.
-- **Windows Build Fixes:** Enabled `ed25519-dalek` `std` error support and fixed `GetLastError()` / `BCryptGenRandom` bindings for clean MSVC compilation.
-
-**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.6.4...v0.7.0
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.0...v0.9.2

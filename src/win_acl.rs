@@ -3,15 +3,17 @@ const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
-    SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
-    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows::Win32::Security::{
     AllocateAndInitializeSid, FreeSid, GetTokenInformation, InitializeSecurityDescriptor,
-    SetSecurityDescriptorDacl, TokenUser, ACL, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    IsWellKnownSid, SetSecurityDescriptorDacl, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid, ACL, NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER,
 };
@@ -173,6 +175,53 @@ impl SecurityDescriptor {
         ];
 
         Self::from_entries(&entries, vec![admin_owned, system_owned], Vec::new())
+    }
+
+    pub fn verify_admins_or_system_owner(path: &Path) -> Result<()> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                &mut sd,
+            )
+        };
+        if err.0 != 0 {
+            bail!(
+                "GetNamedSecurityInfoW failed for {} ({})",
+                path.display(),
+                err.0
+            );
+        }
+        let is_trusted_owner = !owner_sid.is_invalid()
+            && unsafe {
+                IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid).as_bool()
+                    || IsWellKnownSid(owner_sid, WinLocalSystemSid).as_bool()
+            };
+        if !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(sd.0));
+            }
+        }
+        if !is_trusted_owner {
+            bail!(
+                "untrusted owner on elevated staging directory {}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     fn from_entries(

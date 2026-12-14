@@ -27,8 +27,8 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -266,7 +266,12 @@ fn handle_ipc_request(
             IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
         }
         IpcRequest::Log(msg) => {
-            engine::log(shared, msg);
+            let sanitized: String = msg
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .collect();
+            engine::log(shared, sanitized);
             IpcResponse::Ack
         }
         IpcRequest::CaptureWindowRect(exe) => {
@@ -306,6 +311,7 @@ fn handle_ipc_request(
             if tray_ok.load(Ordering::Relaxed) {
                 tray::request_quit();
             } else {
+                engine::revert(shared);
                 std::process::exit(0);
             }
             IpcResponse::Ack
@@ -471,6 +477,9 @@ fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
 }
 
 fn connect_pipe_client(wide_pipe: &[u16]) -> Option<BufReader<File>> {
+    if !unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 2000) }.as_bool() {
+        return None;
+    }
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_pipe.as_ptr()),
@@ -584,7 +593,7 @@ fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates: Upd
                         sys::close_ui_window();
                         if tray_ok.load(Ordering::Relaxed) {
                             tray::request_quit();
-                            std::thread::sleep(Duration::from_millis(120));
+                            tray::wait_for_shutdown(Duration::from_secs(5));
                         }
                         std::process::exit(0);
                     }
@@ -3219,6 +3228,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     engine::set_on_idle_hook(move || {
         updates_for_idle.1.notify_all();
     });
+    sim_display::updater::cleanup_stale_stage_dirs();
     engine::spawn(shared.clone());
     tray::spawn(shared.clone(), tray_ok.clone(), ui_pipe.clone());
     spawn_update_worker(shared.clone(), tray_ok.clone(), updates.clone());

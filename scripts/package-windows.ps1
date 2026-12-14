@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version
 )
 
@@ -44,11 +44,11 @@ finally {
 }
 
 $assets = @("dist\sim-display-setup.exe", $portableZip)
-$checksums = foreach ($asset in $assets) {
+$checksums = @("# version: $Version") + (foreach ($asset in $assets) {
     if (!(Test-Path $asset)) {
         throw "Packaged download missing: $asset"
     }
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $(Split-Path $asset -Leaf)"
-}
+})
 $checksums | Set-Content -Encoding ascii (Join-Path "dist" "sim-display-checksums.sha256")
