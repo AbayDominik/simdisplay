@@ -10,7 +10,7 @@ use std::{
 };
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{HWND, LUID, POINTL};
+use windows::Win32::Foundation::{LUID, POINTL};
 use windows::Win32::Graphics::Gdi::*;
 
 pub struct Active {
