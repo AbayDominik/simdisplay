@@ -138,17 +138,26 @@ jobs:
             throw "Minisign SHA-256 verification failed."
           }
 
-          # Extract and locate minisign.exe.
+          # Extract the archive and select the executable for this runner's architecture.
           Expand-Archive $archivePath -DestinationPath $extractPath -Force
 
-          $binary = Get-ChildItem $extractPath -Filter "minisign.exe" -Recurse |
-            Select-Object -First 1
-
-          if (-not $binary) {
-            throw "Minisign executable not found."
+          $minisignArch = switch ($env:PROCESSOR_ARCHITECTURE) {
+            "AMD64" { "x86_64" }
+            "ARM64" { "aarch64" }
+            default { throw "Unsupported Windows runner architecture: $env:PROCESSOR_ARCHITECTURE" }
           }
 
-          $minisignExe = $binary.FullName
+          $binaries = @(
+            Get-ChildItem $extractPath -Filter "minisign.exe" -File -Recurse |
+              Where-Object { $_.Directory.Name -eq $minisignArch }
+          )
+
+          if ($binaries.Count -ne 1) {
+            throw "Expected exactly one Minisign executable for $minisignArch, found $($binaries.Count)."
+          }
+
+          $minisignExe = $binaries[0].FullName
+          Write-Host "Using Minisign $minisignArch executable: $minisignExe"
           $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
 
           try {
