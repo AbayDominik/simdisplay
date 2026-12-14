@@ -1,21 +1,14 @@
 ## [0.9.1] - 2026-12-14
 
-### Display Switching, HDR & Triple-Monitor Stability
+### What's Changed
 
-- **Post-Exit Mode Re-Verification:** Re-verifies live monitor resolutions and positions after committing a display change and performs a single re-commit if an exclusive-fullscreen game resets the desktop mode late during exit.
-- **HDR Settle Polling & Non-Persistent Display Config:** Polls HDR state transitions until settled instead of returning immediately, and stops writing transient profile switches into the Windows display database (`SDC_SAVE_TO_DATABASE`).
-- **Identical Monitor Fallback & Rotated Refresh Rates:** Matches identical monitor models by position without detaching configured displays, preserves original per-monitor DPI scaling when building 3-monitor layouts, and matches refresh-rate tables across rotated (`90°`/`270°`) orientations.
+- Improved display switching and restoration, including HDR, DPI, and multi-monitor handling.
+- Improved game detection, profile confirmation, and automatic revert behavior.
+- Hardened the auto-updater with signed version validation, safer staging, and rollback.
+- Improved tray reliability, startup handling, and installer support.
+- Updated CI and build workflows.
 
-### Engine, Tray & Process Safety
-
-- **PID Reuse Protection & Unconfirmed Profile Auto-Revert:** Tracks process handles and creation timestamps (`OwnedProcess`) to avoid PID-reuse false positives, and automatically reverts unconfirmed display profiles after 15 seconds unless confirmed.
-- **Debounced Config Reloads & Idle CPU Reduction:** Debounces external `config.json` reloads with retry validation for malformed mid-write states, lowers background polling frequency when idle with an active foreground hook, and skips unsafe unquoted shell metacharacters in pre-launch/post-exit hooks.
-- **Tray Icon, UIPI & Graceful Shutdown:** Loads the embedded `assets/icon.ico` resource for the system tray icon, allows cross-privilege tray IPC messages (`ChangeWindowMessageFilterEx`), listens for `WM_DISPLAYCHANGE`, and waits cleanly for tray shutdown before exit.
-
-### Updater & IPC Security
-
-- **Named-Pipe Readiness & Log Sanitization:** Waits for named-pipe server readiness (`WaitNamedPipeW`) before connecting and strips control characters from IPC log messages.
-- **Signed Checksum Version Binding & Atomic Rollback:** Verifies that the signed `sim-display-checksums.sha256` header matches the target release version, enforces strict Ed25519 signature verification (`verify_strict`), bounds HTTP response/asset download sizes, adds ETag caching for GitHub release checks, backs up and rolls back portable updates on failure, and cleans up stale staging directories on startup.
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.0...v0.9.1
 
 ## [0.9.0] - 2026-12-13
 
