@@ -69,19 +69,38 @@ pub fn rel_for_percent(percent: u32, min_rel: i32, max_rel: i32) -> Result<i32> 
     i32::try_from(rel).map_err(|_| anyhow!("scale offset is outside the supported range"))
 }
 
-pub fn sim_triple_mixed_layout(
+pub fn select_triple_monitors(base_monitors: &[MonitorState]) -> Result<Vec<MonitorState>> {
+    if base_monitors.len() < 3 {
+        bail!("need at least 3 monitors, found {}", base_monitors.len());
+    }
+    let mut sorted = base_monitors.to_vec();
+    sorted.sort_by_key(|m| m.x);
+    if sorted.len() == 3 {
+        Ok(sorted)
+    } else {
+        let p = sorted
+            .iter()
+            .position(|m| m.x == 0 && m.y == 0)
+            .unwrap_or(sorted.len() / 2);
+        let start = p.saturating_sub(1).min(sorted.len() - 3);
+        Ok(sorted[start..start + 3].to_vec())
+    }
+}
+
+pub fn sim_triple_custom_layout(
     base_monitors: &[MonitorState],
     cw: u32,
     ch: u32,
     sw: u32,
     sh: u32,
-    hz: u32,
+    refresh_rates: [u32; 3],
 ) -> Result<Vec<MonitorState>> {
-    if base_monitors.len() < 3 {
-        bail!("need at least 3 monitors, found {}", base_monitors.len());
-    }
+    let v = select_triple_monitors(base_monitors)?;
     if cw == 0 || ch == 0 || sw == 0 || sh == 0 {
         bail!("monitor dimensions must be greater than zero");
+    }
+    if refresh_rates.contains(&0) {
+        bail!("monitor refresh rate must be greater than zero");
     }
     let cw_i = i32::try_from(cw).map_err(|_| anyhow!("center width overflow"))?;
     let ch_i = i32::try_from(ch).map_err(|_| anyhow!("center height overflow"))?;
@@ -91,31 +110,34 @@ pub fn sim_triple_mixed_layout(
         bail!("monitor width is too large for a three-display layout");
     }
     let sy = (ch_i - sh_i) / 2;
-    let mut sorted = base_monitors.to_vec();
-    sorted.sort_by_key(|m| m.x);
-    let v = if sorted.len() == 3 {
-        sorted
-    } else {
-        let p = sorted
-            .iter()
-            .position(|m| m.x == 0 && m.y == 0)
-            .unwrap_or(sorted.len() / 2);
-        let start = p.saturating_sub(1).min(sorted.len() - 3);
-        sorted[start..start + 3].to_vec()
-    };
     Ok(v.into_iter()
-        .zip([(-sw_i, sy, sw, sh), (0, 0, cw, ch), (cw_i, sy, sw, sh)])
-        .map(|(m, (x, y, width, height))| MonitorState {
+        .zip([
+            (-sw_i, sy, sw, sh, refresh_rates[0]),
+            (0, 0, cw, ch, refresh_rates[1]),
+            (cw_i, sy, sw, sh, refresh_rates[2]),
+        ])
+        .map(|(m, (x, y, width, height, refresh))| MonitorState {
             x,
             y,
             width,
             height,
-            refresh: hz,
+            refresh,
             refresh_exact: None,
             orientation: 0,
             ..m
         })
         .collect())
+}
+
+pub fn sim_triple_mixed_layout(
+    base_monitors: &[MonitorState],
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    hz: u32,
+) -> Result<Vec<MonitorState>> {
+    sim_triple_custom_layout(base_monitors, cw, ch, sw, sh, [hz, hz, hz])
 }
 
 pub fn sim_triple_layout(
@@ -124,7 +146,7 @@ pub fn sim_triple_layout(
     h: u32,
     hz: u32,
 ) -> Result<Vec<MonitorState>> {
-    sim_triple_mixed_layout(base_monitors, w, h, w, h, hz)
+    sim_triple_custom_layout(base_monitors, w, h, w, h, [hz, hz, hz])
 }
 
 pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
@@ -227,6 +249,13 @@ mod tests {
         assert_eq!((out[0].x, out[0].y), (-1920, 180));
         assert_eq!((out[1].x, out[1].y), (0, 0));
         assert_eq!((out[2].x, out[2].y), (2560, 180));
+
+        let per_hz =
+            sim_triple_custom_layout(&mons, 1920, 1080, 1920, 1080, [240, 300, 240]).unwrap();
+        assert_eq!(
+            (per_hz[0].refresh, per_hz[1].refresh, per_hz[2].refresh),
+            (240, 300, 240)
+        );
     }
 
     #[test]

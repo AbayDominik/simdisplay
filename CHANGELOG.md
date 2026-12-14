@@ -1,3 +1,11 @@
+## [0.9.2] - 2026-12-14
+
+### Per-Monitor Max Refresh Rate & Profile Hz Controls
+
+- **Max Hz per Monitor in Triple-Screen Builder:** Added a `Max Hz per monitor` option (enabled by default) when creating 3-monitor layouts, automatically selecting each display's highest supported refresh rate at its target resolution (e.g., 240 Hz on side monitors and 300 Hz on the center monitor at 1920x1080).
+- **Custom Center & Side Refresh Rates:** When `Max Hz per monitor` is unchecked in mixed-resolution triple mode, center and side refresh rates can be configured independently.
+- **Per-Monitor Refresh Editing on Saved Profiles:** Added inline Hz adjustment and a one-click `Max` button for each monitor inside saved profiles under Display layouts.
+
 ## [0.9.1] - 2026-12-14
 
 ### What's Changed

@@ -516,9 +516,6 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                 && resolve_monitors(active, &wanted_monitors)
                     .iter()
                     .all(Option::is_some)
-                && resolve_monitors(active, &wanted_monitors)
-                    .iter()
-                    .all(Option::is_some)
         });
 
         // Verify live resolution/position after commit; if an exclusive-fullscreen game
@@ -639,6 +636,24 @@ pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
     }
 }
 
+pub fn max_refresh_for_monitor(m: &MonitorState) -> Result<u32> {
+    let active = enumerate()?;
+    let resolved = resolve_monitors(&active, std::slice::from_ref(m));
+    let ai = resolved
+        .first()
+        .and_then(|&slot| slot)
+        .ok_or_else(|| anyhow!("monitor not active: {} ({})", m.name, m.device_path))?;
+    let supported = supported_refresh(&active[ai].gdi, m.width, m.height);
+    supported.last().copied().ok_or_else(|| {
+        anyhow!(
+            "{}: {}x{} is not a supported resolution",
+            m.name,
+            m.width,
+            m.height
+        )
+    })
+}
+
 /// 3 monitors side by side at w x h (middle primary at 0,0), 100% scale.
 pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
     let cur = capture()?;
@@ -660,6 +675,59 @@ pub fn sim_triple_mixed(
     Ok(Profile {
         name: name.to_string(),
         monitors: layout::sim_triple_mixed_layout(&cur, cw, ch, sw, sh, refresh)?,
+        confirmed: true,
+    })
+}
+pub fn sim_triple_custom(
+    name: &str,
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    refresh_rates: [u32; 3],
+) -> Result<Profile> {
+    let cur = capture()?;
+    Ok(Profile {
+        name: name.to_string(),
+        monitors: layout::sim_triple_custom_layout(&cur, cw, ch, sw, sh, refresh_rates)?,
+        confirmed: true,
+    })
+}
+pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Result<Profile> {
+    let cur = capture()?;
+    let triple = layout::select_triple_monitors(&cur)?;
+    let active = enumerate()?;
+    let wanted_views: Vec<MonitorState> = triple
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let (w, h) = if idx == 1 { (cw, ch) } else { (sw, sh) };
+            MonitorState {
+                width: w,
+                height: h,
+                ..m.clone()
+            }
+        })
+        .collect();
+    let resolved = resolve_monitors(&active, &wanted_views);
+    let mut rates = [0u32; 3];
+    for (idx, (m, slot)) in wanted_views.iter().zip(resolved.iter()).enumerate() {
+        let ai =
+            (*slot).ok_or_else(|| anyhow!("monitor not active: {} ({})", m.name, m.device_path))?;
+        let supported = supported_refresh(&active[ai].gdi, m.width, m.height);
+        let Some(&max_hz) = supported.last() else {
+            bail!(
+                "{}: {}x{} is not a supported resolution",
+                m.name,
+                m.width,
+                m.height
+            );
+        };
+        rates[idx] = max_hz;
+    }
+    Ok(Profile {
+        name: name.to_string(),
+        monitors: layout::sim_triple_custom_layout(&cur, cw, ch, sw, sh, rates)?,
         confirmed: true,
     })
 }
