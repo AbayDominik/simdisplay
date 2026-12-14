@@ -356,7 +356,9 @@ fn processes_into(out: &mut Vec<(u32, String)>) -> Result<()> {
             out.push((e.th32ProcessID, from_wide(&e.szExeFile)));
             match unsafe { Process32NextW(snap, &mut e) } {
                 Ok(()) => {}
-                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => break,
+                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
+                    break
+                }
                 Err(e) => return Err(e).context("Process32NextW"),
             }
         }
