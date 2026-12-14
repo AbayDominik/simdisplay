@@ -900,6 +900,8 @@ struct App {
     cap_name: String,
     sim_name: String,
     sim_hz: u32,
+    sim_side_hz: u32,
+    sim_max_hz: bool,
     sim_w: u32,
     sim_h: u32,
     sim_mixed: bool,
@@ -970,7 +972,9 @@ impl App {
             hotkey_error: None,
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
-            sim_hz: 240,
+            sim_hz: 300,
+            sim_side_hz: 240,
+            sim_max_hz: true,
             sim_w: 1920,
             sim_h: 1080,
             sim_mixed: false,
@@ -1398,17 +1402,32 @@ impl eframe::App for App {
                                     ));
                                     ui.horizontal(|ui| {
                                         ui.text_edit_singleline(&mut self.sim_name);
+                                        ui.checkbox(
+                                            &mut self.sim_max_hz,
+                                            i18n::text(language, "Max Hz per monitor"),
+                                        );
                                         if ui
                                             .button(i18n::text(language, "Create triple profile"))
                                             .clicked()
                                             && !self.sim_name.trim().is_empty()
                                         {
-                                            match display::sim_triple(
-                                                self.sim_name.trim(),
-                                                self.sim_w,
-                                                self.sim_h,
-                                                self.sim_hz,
-                                            ) {
+                                            let res = if self.sim_max_hz {
+                                                display::sim_triple_max_hz(
+                                                    self.sim_name.trim(),
+                                                    self.sim_w,
+                                                    self.sim_h,
+                                                    self.sim_w,
+                                                    self.sim_h,
+                                                )
+                                            } else {
+                                                display::sim_triple(
+                                                    self.sim_name.trim(),
+                                                    self.sim_w,
+                                                    self.sim_h,
+                                                    self.sim_hz,
+                                                )
+                                            };
+                                            match res {
                                                 Ok(profile) => {
                                                     let name = self.sim_name.trim().to_string();
                                                     modify(&ipc, move |c| {
@@ -2185,11 +2204,63 @@ impl eframe::App for App {
                                         }
                                     }
                                 });
-                                for m in &p.monitors {
-                                    ui.monospace(format!(
-                                        "   {:<20} {}x{} @{}Hz  ({},{})  {}%",
-                                        m.name, m.width, m.height, m.refresh, m.x, m.y, m.scale
-                                    ));
+                                for (mon_idx, m) in p.monitors.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.monospace(format!(
+                                            "   {:<20} {}x{}",
+                                            m.name, m.width, m.height
+                                        ));
+                                        let mut hz = m.refresh;
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut hz)
+                                                    .suffix(" Hz")
+                                                    .range(30..=500),
+                                            )
+                                            .changed()
+                                        {
+                                            let prof_name = name.clone();
+                                            modify(&ipc, move |c| {
+                                                if let Some(prof) = c.profiles.get_mut(&prof_name) {
+                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx)
+                                                    {
+                                                        mon.refresh = hz;
+                                                        mon.refresh_exact = None;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if ui
+                                            .small_button(i18n::text(language, "Max"))
+                                            .on_hover_text(i18n::text(
+                                                language,
+                                                "Set this monitor to its highest supported refresh rate at this resolution.",
+                                            ))
+                                            .clicked()
+                                        {
+                                            match display::max_refresh_for_monitor(m) {
+                                                Ok(max_hz) => {
+                                                    let prof_name = name.clone();
+                                                    modify(&ipc, move |c| {
+                                                        if let Some(prof) =
+                                                            c.profiles.get_mut(&prof_name)
+                                                        {
+                                                            if let Some(mon) =
+                                                                prof.monitors.get_mut(mon_idx)
+                                                            {
+                                                                mon.refresh = max_hz;
+                                                                mon.refresh_exact = None;
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    log_msg(&ipc, format!("max hz failed: {e:#}"))
+                                                }
+                                            }
+                                        }
+                                        ui.monospace(format!("({},{})  {}%", m.x, m.y, m.scale));
+                                    });
                                 }
                             });
                         }
@@ -2217,9 +2288,17 @@ impl eframe::App for App {
                                 }
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(i18n::text(language, "Triple profile"));
                             ui.text_edit_singleline(&mut self.sim_name);
+                            ui.checkbox(
+                                &mut self.sim_max_hz,
+                                i18n::text(language, "Max Hz per monitor"),
+                            )
+                            .on_hover_text(i18n::text(
+                                language,
+                                "Each monitor automatically uses its highest supported refresh rate at the chosen resolution.",
+                            ));
                             ui.checkbox(
                                 &mut self.sim_mixed,
                                 i18n::text(language, "Mixed resolution"),
@@ -2230,6 +2309,13 @@ impl eframe::App for App {
                             ui.add(egui::DragValue::new(&mut self.sim_w).range(640..=7680));
                             ui.label("x");
                             ui.add(egui::DragValue::new(&mut self.sim_h).range(480..=4320));
+                            if !self.sim_max_hz {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.sim_hz)
+                                        .suffix(" Hz")
+                                        .range(30..=500),
+                                );
+                            }
                             if self.sim_mixed {
                                 ui.label(i18n::text(language, "Sides"));
                                 ui.add(
@@ -2239,31 +2325,40 @@ impl eframe::App for App {
                                 ui.add(
                                     egui::DragValue::new(&mut self.sim_side_h).range(480..=4320),
                                 );
+                                if !self.sim_max_hz {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.sim_side_hz)
+                                            .suffix(" Hz")
+                                            .range(30..=500),
+                                    );
+                                }
                             }
-                            ui.add(
-                                egui::DragValue::new(&mut self.sim_hz)
-                                    .suffix(" Hz")
-                                    .range(30..=500),
-                            );
                             if ui
                                 .button(i18n::text(language, "Create triple from current monitors"))
                                 .clicked()
                                 && !self.sim_name.trim().is_empty()
                             {
-                                let res = if self.sim_mixed {
-                                    display::sim_triple_mixed(
+                                let (cw, ch, sw, sh) = if self.sim_mixed {
+                                    (self.sim_w, self.sim_h, self.sim_side_w, self.sim_side_h)
+                                } else {
+                                    (self.sim_w, self.sim_h, self.sim_w, self.sim_h)
+                                };
+                                let res = if self.sim_max_hz {
+                                    display::sim_triple_max_hz(self.sim_name.trim(), cw, ch, sw, sh)
+                                } else if self.sim_mixed {
+                                    display::sim_triple_custom(
                                         self.sim_name.trim(),
-                                        self.sim_w,
-                                        self.sim_h,
-                                        self.sim_side_w,
-                                        self.sim_side_h,
-                                        self.sim_hz,
+                                        cw,
+                                        ch,
+                                        sw,
+                                        sh,
+                                        [self.sim_side_hz, self.sim_hz, self.sim_side_hz],
                                     )
                                 } else {
                                     display::sim_triple(
                                         self.sim_name.trim(),
-                                        self.sim_w,
-                                        self.sim_h,
+                                        cw,
+                                        ch,
                                         self.sim_hz,
                                     )
                                 };

@@ -25,6 +25,14 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Apply hotkey" => "Gyorsbillentyű mentése",
         "Mixed resolution" => "Vegyes felbontás",
+        "Max Hz per monitor" => "Max. Hz kijelzőnként",
+        "Each monitor automatically uses its highest supported refresh rate at the chosen resolution." => {
+            "Minden kijelző automatikusan a választott felbontáson támogatott legmagasabb képfrissítést használja."
+        }
+        "Set this monitor to its highest supported refresh rate at this resolution." => {
+            "A kijelző beállítása az ezen a felbontáson támogatott legmagasabb képfrissítésre."
+        }
+        "Max" => "Max",
         "Center" => "Középső",
         "Sides" => "Oldalsók",
         "Check for updates on startup" => "Frissítések keresése indításkor",
