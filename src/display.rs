@@ -520,7 +520,7 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             x,
             y,
             refresh_exact: Some((num, den)),
-            scale: dpi::get_scale(p.sourceInfo.adapterId, p.sourceInfo.id),
+            scale: dpi::try_get_scale(p.sourceInfo.adapterId, p.sourceInfo.id).unwrap_or(0),
             ..Default::default()
         });
     }
