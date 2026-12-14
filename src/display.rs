@@ -350,7 +350,7 @@ fn resolve_monitors(list: &[Active], wanted: &[MonitorState]) -> Vec<Option<usiz
 
 fn flush_pending_display_changes() {
     unsafe {
-        let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_RESET, None);
+        let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_RESET, None);
     }
 }
 
@@ -465,7 +465,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                 ChangeDisplaySettingsExW(
                     name,
                     Some(&dm as *const DEVMODEW),
-                    HWND::default(),
+                    None,
                     flags,
                     None,
                 )
@@ -500,7 +500,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                 ChangeDisplaySettingsExW(
                     name,
                     Some(&dm as *const DEVMODEW),
-                    HWND::default(),
+                    None,
                     CDS_UPDATEREGISTRY | CDS_NORESET,
                     None,
                 )
@@ -513,7 +513,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
 
         // 2) commit all of them at once
         let r = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+            ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
         };
         if r != DISP_CHANGE_SUCCESSFUL {
             flush_pending_display_changes();
@@ -560,7 +560,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                         ChangeDisplaySettingsExW(
                             name,
                             Some(&dm as *const DEVMODEW),
-                            HWND::default(),
+                            None,
                             flags,
                             None,
                         )
@@ -570,7 +570,7 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                     ChangeDisplaySettingsExW(
                         PCWSTR::null(),
                         None,
-                        HWND::default(),
+                        None,
                         CDS_TYPE(0),
                         None,
                     )
@@ -776,7 +776,7 @@ fn legacy_detach(keep: &str) -> Result<()> {
             ChangeDisplaySettingsExW(
                 name,
                 Some(&dm as *const DEVMODEW),
-                HWND::default(),
+                None,
                 flags,
                 None,
             )
@@ -786,7 +786,7 @@ fn legacy_detach(keep: &str) -> Result<()> {
         }
     }
     let r = unsafe {
-        ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None)
+        ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
     };
     if r != DISP_CHANGE_SUCCESSFUL {
         bail!("commit failed (DISP_CHANGE {})", r.0);
