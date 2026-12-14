@@ -7,9 +7,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::{thread, time::Duration};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE,
     HWND, LPARAM, TRUE, WPARAM,
 };
 use windows::Win32::Security::{
@@ -73,7 +73,7 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
     let dir = dir.map(wide);
     let r = unsafe {
         ShellExecuteW(
-            HWND::default(),
+            None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             params
@@ -223,7 +223,7 @@ fn find_own_window() -> Option<HWND> {
     let cached = MAIN_HWND.load(Ordering::Relaxed);
     if cached != 0 {
         let hwnd = HWND(cached as *mut c_void);
-        if unsafe { IsWindow(hwnd).as_bool() } {
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return Some(hwnd);
         }
         MAIN_HWND.store(0, Ordering::Relaxed);
@@ -304,7 +304,7 @@ pub fn open_ui_window(pipe_name: &str, updated_version: Option<&str>) {
 pub fn close_ui_window() {
     if let Some(h) = find_ui_window() {
         unsafe {
-            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -455,7 +455,7 @@ fn spawn_with_shell_token(
             primary_tok,
             Default::default(),
             PCWSTR::null(),
-            PWSTR(wide_cmd.as_mut_ptr()),
+            Some(PWSTR(wide_cmd.as_mut_ptr())),
             flags,
             None,
             wide_dir
@@ -503,7 +503,7 @@ pub fn show_main_window(own: bool) {
     {
         unsafe {
             let _ = PostMessageW(
-                tray_hwnd,
+                Some(tray_hwnd),
                 crate::tray::TRAY_OPEN_GUI_MESSAGE,
                 WPARAM(0),
                 LPARAM(0),
@@ -519,7 +519,7 @@ pub fn notify_tray_sync() {
     {
         unsafe {
             let _ = PostMessageW(
-                tray_hwnd,
+                Some(tray_hwnd),
                 crate::tray::TRAY_SYNC_CONFIG_MESSAGE,
                 WPARAM(0),
                 LPARAM(0),
@@ -567,7 +567,7 @@ fn ok(cmd: &str, args: &[&str]) -> bool {
 fn has_run_entry() -> bool {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_QUERY_VALUE, &mut key).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_QUERY_VALUE, &mut key).is_err() {
             return false;
         }
         let mut size = 0u32;
@@ -584,10 +584,10 @@ fn set_run_entry(cmdline: &str) -> Result<()> {
         unsafe { std::slice::from_raw_parts(wide_val.as_ptr().cast::<u8>(), wide_val.len() * 2) };
     unsafe {
         let mut key = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key)
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_SET_VALUE, &mut key)
             .ok()
             .map_err(|e| anyhow!("reg open failed: {e}"))?;
-        let res = RegSetValueExW(key, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).ok();
+        let res = RegSetValueExW(key, RUN_VALUE_NAME, None, REG_SZ, Some(bytes)).ok();
         let _ = RegCloseKey(key);
         res.map_err(|e| anyhow!("reg write failed: {e}"))
     }
@@ -596,7 +596,7 @@ fn set_run_entry(cmdline: &str) -> Result<()> {
 fn remove_run_entry() -> Result<()> {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_SET_VALUE, &mut key).is_err() {
             return Ok(());
         }
         let status = RegDeleteValueW(key, RUN_VALUE_NAME);
