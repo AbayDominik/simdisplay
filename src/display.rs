@@ -480,6 +480,7 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
         }
     }
 
+    let mut settled = vec![false; needing.len()];
     if !batched_modes.is_empty() {
         let virt = sdc_virtual_flags(&base_paths);
         for extra in [
@@ -513,14 +514,21 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
             let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
             if r == 0 {
                 if let Ok((live_p, live_m)) = query_paths() {
-                    let all_ok = batched_modes.iter().all(|&(m, t, _, min_hz, _)| {
-                        active_target_hz(&live_p, &live_m, m.target_adapter, m.target_id) >= min_hz
-                            && active_target_size(&live_p, &live_m, m.target_adapter, m.target_id)
+                    for (idx, &(m, t, _, min_hz)) in needing.iter().enumerate() {
+                        settled[idx] =
+                            active_target_hz(&live_p, &live_m, m.target_adapter, m.target_id)
+                                >= min_hz
+                                && active_target_size(
+                                    &live_p,
+                                    &live_m,
+                                    m.target_adapter,
+                                    m.target_id,
+                                )
                                 .is_some_and(|(w, h)| {
                                     mode_dimensions_match(w, h, t.width, t.height)
-                                })
-                    });
-                    if all_ok {
+                                });
+                    }
+                    if settled.iter().all(|&ok| ok) {
                         return;
                     }
                 }
@@ -529,8 +537,10 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
     }
 
     // Fallback per monitor only for displays that still haven't settled.
-    for &(m, t, hz, _) in &needing {
-        force_exact_rate(m, t, hz);
+    for (idx, &(m, t, hz, _)) in needing.iter().enumerate() {
+        if !settled[idx] {
+            force_exact_rate(m, t, hz);
+        }
     }
 }
 

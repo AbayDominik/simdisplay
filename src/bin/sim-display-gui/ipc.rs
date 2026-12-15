@@ -287,8 +287,14 @@ fn handle_ipc_request(
                 IpcCmd::Launch(key) => Cmd::Launch(key),
             };
             engine::send(shared, engine_cmd);
+            let cur_rev = engine::lock(shared).config_saved_revision;
             IpcResponse::State(Box::new(build_snapshot(
-                shared, tray_ok, updates, false, 0, None,
+                shared,
+                tray_ok,
+                updates,
+                false,
+                0,
+                Some(cur_rev),
             )))
         }
         IpcRequest::Log(msg) => {
@@ -312,8 +318,14 @@ fn handle_ipc_request(
                 cvar.notify_all();
             }
             drop(st);
+            let cur_rev = engine::lock(shared).config_saved_revision;
             IpcResponse::State(Box::new(build_snapshot(
-                shared, tray_ok, updates, false, 0, None,
+                shared,
+                tray_ok,
+                updates,
+                false,
+                0,
+                Some(cur_rev),
             )))
         }
         IpcRequest::InstallUpdate => {
@@ -326,8 +338,14 @@ fn handle_ipc_request(
                 }
             }
             drop(st);
+            let cur_rev = engine::lock(shared).config_saved_revision;
             IpcResponse::State(Box::new(build_snapshot(
-                shared, tray_ok, updates, false, 0, None,
+                shared,
+                tray_ok,
+                updates,
+                false,
+                0,
+                Some(cur_rev),
             )))
         }
         IpcRequest::DismissUpdate => {
@@ -335,8 +353,14 @@ fn handle_ipc_request(
                 let mut st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.available = None;
             }
+            let cur_rev = engine::lock(shared).config_saved_revision;
             IpcResponse::State(Box::new(build_snapshot(
-                shared, tray_ok, updates, false, 0, None,
+                shared,
+                tray_ok,
+                updates,
+                false,
+                0,
+                Some(cur_rev),
             )))
         }
         IpcRequest::Quit => {
@@ -464,9 +488,7 @@ impl OverlappedServerConn {
             let mut read_n = 0u32;
             let res = unsafe { ReadFile(self.pipe, Some(&mut chunk), None, Some(&mut ov)) };
             let ok = match res {
-                Ok(()) => {
-                    unsafe { GetOverlappedResult(self.pipe, &ov, &mut read_n, false) }.is_ok()
-                }
+                Ok(()) => unsafe { GetOverlappedResult(self.pipe, &ov, &mut read_n, true) }.is_ok(),
                 Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
                     let ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
                     let wait = unsafe { WaitForSingleObject(self.event, ms.max(1)) };
@@ -506,7 +528,7 @@ impl OverlappedServerConn {
             let res = unsafe { WriteFile(self.pipe, Some(data), None, Some(&mut ov)) };
             let ok = match res {
                 Ok(()) => {
-                    unsafe { GetOverlappedResult(self.pipe, &ov, &mut written, false) }.is_ok()
+                    unsafe { GetOverlappedResult(self.pipe, &ov, &mut written, true) }.is_ok()
                 }
                 Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
                     let ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;

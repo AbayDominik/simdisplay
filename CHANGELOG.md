@@ -1,3 +1,18 @@
+## [0.9.6] - 2026-12-15
+
+### Self-Updater Fix
+
+- **Fixed In-App Self-Updater Execution:** Replaced the broken `cmd.exe /C "call \"%UPD_SCRIPT%\""` launcher introduced in v0.9.4 (where Rust's Windows argument escaping caused `cmd.exe` to fail on backslash-escaped quotes) with direct `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File` scripts (`upd-setup.ps1` / `upd-zip.ps1`) resolved from `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+- **Reliable Cleanup & Error Logging:** Set the helper working directory to `%TEMP%` so the staging and install folders are never locked during install/cleanup, cleared `UPD_*` environment variables before relaunching the updated binary, and logged any update error to `%APPDATA%\sim-display\log.txt`.
+- *Upgrade note:* If you are updating from **v0.9.4** or **v0.9.5**, download and run the **v0.9.6** installer or portable zip manually once so the fixed updater is installed; future in-app updates from v0.9.6 onward will run automatically.
+
+### Engine, Display & IPC Refinements
+
+- **Fullscreen Auto-Isolation Fixes:** Respawned `ProcessExitWatcher` when an auto-isolated fullscreen game switches to a child/sibling PID, and ran one initial `fg_tick()` on startup or config enable so already-focused fullscreen games are detected immediately even when `EVENT_SYSTEM_FOREGROUND` is active.
+- **PID-Reuse Cache Protection:** Added a 5-second TTL to `Engine::exe_for_pid` so recycled Windows PIDs can never return a stale executable name during long uptime.
+- **Faster IPC & Batched Exact-Refresh Fallback:** Avoided cloning/serializing `Config` in `SendCmd`, `CheckUpdates`, `InstallUpdate`, and `DismissUpdate` IPC responses, passed `bWait = true` to `GetOverlappedResult` after synchronous overlapped reads/writes, and skipped per-monitor `force_exact_rate` retries for displays that already settled during the batched `SetDisplayConfig` commit.
+- **Expanded Unit Tests:** Added unit tests for `updater::ensure_https` GitHub host pinning and `tray::select_ico_image` 32x32 `.ico` parsing.
+
 ## [0.9.5] - 2026-12-15
 
 ### Background Engine & Gaming Performance
