@@ -12,13 +12,84 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
+#[derive(Clone, Copy)]
+struct SavedDisplayMode {
+    display_id: u32,
+    width: u32,
+    height: u32,
+    freq: u32,
+    scaling: u32,
+}
+
 static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
-static SAVED_DISPLAY_SCALING: OnceLock<Mutex<Vec<(u32, u32)>>> = OnceLock::new();
+static SAVED_DISPLAY_MODES: OnceLock<Mutex<Vec<SavedDisplayMode>>> = OnceLock::new();
 static LAST_SCALING_RESTORE_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn saved_scaling_store() -> &'static Mutex<Vec<(u32, u32)>> {
-    SAVED_DISPLAY_SCALING.get_or_init(|| Mutex::new(Vec::new()))
+fn saved_modes_store() -> &'static Mutex<Vec<SavedDisplayMode>> {
+    SAVED_DISPLAY_MODES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Snapshot file kept next to `revert.json` so a scaling restore still works if Sim Display
+/// was interrupted while Surround was active and recovers the desktop on the next launch.
+fn saved_modes_path() -> Option<std::path::PathBuf> {
+    crate::config::dir()
+        .ok()
+        .map(|dir| dir.join("nvapi-scaling.txt"))
+}
+
+fn serialize_saved_modes(modes: &[SavedDisplayMode]) -> String {
+    let mut out = String::new();
+    for m in modes {
+        out.push_str(&format!(
+            "{} {} {} {} {}\n",
+            m.display_id, m.width, m.height, m.freq, m.scaling
+        ));
+    }
+    out
+}
+
+fn parse_saved_modes(text: &str) -> Vec<SavedDisplayMode> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let display_id = parts.next()?.parse().ok()?;
+            let width = parts.next()?.parse().ok()?;
+            let height = parts.next()?.parse().ok()?;
+            let freq = parts.next()?.parse().ok()?;
+            let scaling = parts.next()?.parse().ok()?;
+            Some(SavedDisplayMode {
+                display_id,
+                width,
+                height,
+                freq,
+                scaling,
+            })
+        })
+        .collect()
+}
+
+fn load_saved_modes_from_disk() -> Vec<SavedDisplayMode> {
+    saved_modes_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_saved_modes(&text))
+        .unwrap_or_default()
+}
+
+fn store_saved_modes(modes: &[SavedDisplayMode]) {
+    if let Some(path) = saved_modes_path() {
+        let _ = crate::config::write_atomic(&path, serialize_saved_modes(modes).as_bytes());
+    }
+}
+
+fn clear_saved_modes() {
+    saved_modes_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if let Some(path) = saved_modes_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 // Official NVAPI QueryInterface IDs (verified against NVAPI SDK / NvAPIWrapper).
@@ -29,7 +100,9 @@ const ID_DISP_GET_DISPLAY_CONFIG: u32 = 0x11AB_CCF8;
 const ID_DISP_SET_DISPLAY_CONFIG: u32 = 0x5D8C_F8DE;
 const ID_MOSAIC_ENUM_DISPLAY_GRIDS: u32 = 0xDF28_87AF;
 const ID_MOSAIC_SET_DISPLAY_GRIDS: u32 = 0x4D95_9A89;
-const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5B1E_E971;
+// Verified against NVIDIA's official nvapi_interface.h:
+// { "NvAPI_Mosaic_EnableCurrentTopo", 0x5f1aa66c }
+const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5F1A_A66C;
 
 const NVAPI_OK: i32 = 0;
 const NV_MOSAIC_MAX_DISPLAYS: usize = 64;
@@ -293,7 +366,6 @@ struct OwnedDisplayConfig {
     target_vecs: Vec<Vec<NvDisplayConfigPathTargetInfoV2>>,
     detail_vecs: Vec<Vec<NvDisplayConfigPathAdvancedTargetInfoV1>>,
     _source_modes: Vec<NvDisplayConfigSourceModeInfoV1>,
-    _luids: Vec<u64>,
 }
 
 impl NvApiSession {
@@ -432,26 +504,35 @@ impl NvApiSession {
         let Some(get_cfg) = self.get_display_config else {
             bail!("NvAPI_DISP_GetDisplayConfig unavailable");
         };
+        // Documented three-pass protocol: count -> paths + sourceModeInfo -> targetInfo/details.
         let mut path_count = 0u32;
         let rc = unsafe { get_cfg(&mut path_count, std::ptr::null_mut()) };
         if rc != NVAPI_OK || path_count == 0 {
             bail!("NvAPI_DISP_GetDisplayConfig(count) failed ({rc})");
         }
-        let mut paths = vec![NvDisplayConfigPathInfoV2::default(); path_count as usize];
+        let initial_capacity = path_count as usize;
+        let mut paths = vec![NvDisplayConfigPathInfoV2::default(); initial_capacity];
+        let mut source_modes = vec![NvDisplayConfigSourceModeInfoV1::default(); initial_capacity];
+        for (i, path) in paths.iter_mut().enumerate() {
+            path.source_mode_info = &mut source_modes[i] as *mut _;
+        }
         let rc2 = unsafe { get_cfg(&mut path_count, paths.as_mut_ptr()) };
         if rc2 != NVAPI_OK {
-            bail!("NvAPI_DISP_GetDisplayConfig(targets) failed ({rc2})");
+            bail!("NvAPI_DISP_GetDisplayConfig(paths) failed ({rc2})");
         }
-        paths.truncate(path_count as usize);
+        let path_count = (path_count as usize).min(initial_capacity);
+        if path_count == 0 {
+            bail!("NvAPI_DISP_GetDisplayConfig returned no display paths");
+        }
+        paths.truncate(path_count);
+        source_modes.truncate(path_count);
 
-        let mut source_modes = vec![NvDisplayConfigSourceModeInfoV1::default(); paths.len()];
-        let mut luids = vec![0u64; paths.len()];
+        let expected_target_counts: Vec<u32> = paths.iter().map(|p| p.target_info_count).collect();
         let mut target_vecs: Vec<Vec<NvDisplayConfigPathTargetInfoV2>> =
-            Vec::with_capacity(paths.len());
+            Vec::with_capacity(path_count);
         let mut detail_vecs: Vec<Vec<NvDisplayConfigPathAdvancedTargetInfoV1>> =
-            Vec::with_capacity(paths.len());
-
-        for (i, path) in paths.iter_mut().enumerate() {
+            Vec::with_capacity(path_count);
+        for path in &mut paths {
             let tc = path.target_info_count as usize;
             let mut details = vec![NvDisplayConfigPathAdvancedTargetInfoV1::default(); tc];
             let mut targets = vec![NvDisplayConfigPathTargetInfoV2::default(); tc];
@@ -463,29 +544,34 @@ impl NvApiSession {
             } else {
                 targets.as_mut_ptr()
             };
-            path.source_mode_info = &mut source_modes[i] as *mut _;
-            path.os_adapter_luid = &mut luids[i] as *mut _;
             target_vecs.push(targets);
             detail_vecs.push(details);
         }
 
-        let mut fill_count = paths.len() as u32;
+        let mut fill_count = path_count as u32;
         let rc3 = unsafe { get_cfg(&mut fill_count, paths.as_mut_ptr()) };
         if rc3 != NVAPI_OK {
             bail!("NvAPI_DISP_GetDisplayConfig(fill) failed ({rc3})");
+        }
+        if fill_count as usize != path_count
+            || paths
+                .iter()
+                .zip(expected_target_counts.iter())
+                .any(|(p, expected)| p.target_info_count != *expected)
+        {
+            bail!("NvAPI_DISP_GetDisplayConfig topology changed while reading");
         }
         Ok(OwnedDisplayConfig {
             paths,
             target_vecs,
             detail_vecs,
             _source_modes: source_modes,
-            _luids: luids,
         })
     }
 
-    fn snapshot_display_scaling(&self) {
+    fn snapshot_display_modes(&self) {
         if LAST_SCALING_RESTORE_FAILED.load(Ordering::Relaxed)
-            && !saved_scaling_store()
+            && !saved_modes_store()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
@@ -493,21 +579,48 @@ impl NvApiSession {
             // Keep the earlier pre-Surround snapshot instead of recording a stuck GPU-scaling state.
             return;
         }
+        // Never overwrite the pre-Surround snapshot with a combined Surround topology's
+        // forced GPU-scaling state (e.g. if Enable Surround is triggered twice).
+        if self
+            .enum_grids()
+            .map(|grids| grids.iter().any(|g| g.display_count > 1))
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Ok(cfg) = self.read_display_config() else {
             return;
         };
         let mut entries = Vec::new();
-        for (targets, details) in cfg.target_vecs.iter().zip(cfg.detail_vecs.iter()) {
+        for (i, (targets, details)) in cfg
+            .target_vecs
+            .iter()
+            .zip(cfg.detail_vecs.iter())
+            .enumerate()
+        {
+            let sm = cfg._source_modes.get(i).copied().unwrap_or_default();
             for (t, d) in targets.iter().zip(details.iter()) {
-                if t.display_id != 0 && d.scaling != 0 {
-                    entries.push((t.display_id, d.scaling));
+                if t.display_id != 0 {
+                    let freq = if d.refresh_rate_1k >= 1000 {
+                        (d.refresh_rate_1k + 500) / 1000
+                    } else {
+                        0
+                    };
+                    entries.push(SavedDisplayMode {
+                        display_id: t.display_id,
+                        width: sm.width,
+                        height: sm.height,
+                        freq,
+                        scaling: d.scaling,
+                    });
                 }
             }
         }
         if !entries.is_empty() {
-            *saved_scaling_store()
+            *saved_modes_store()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = entries;
+                .unwrap_or_else(|e| e.into_inner()) = entries.clone();
+            store_saved_modes(&entries);
         }
     }
 
@@ -530,11 +643,26 @@ impl NvApiSession {
         let rc2 =
             unsafe { (self.set_display_grids)(retry_grids.as_ptr(), retry_grids.len() as u32, 0) };
         if rc2 != NVAPI_OK {
-            bail!(
-                "NvAPI_Mosaic_SetDisplayGrids failed (rc={rc}, retry_rc={rc2}); verify all monitors share identical EDID timing/polarity at the target resolution & Hz"
-            );
+            bail!("NvAPI_Mosaic_SetDisplayGrids failed (rc={rc}, retry_rc={rc2})");
         }
         Ok(())
+    }
+
+    fn poll_surround_inactive(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let still_active = self
+                .enum_grids()
+                .map(|grids| grids.iter().any(|g| g.display_count > 1))
+                .unwrap_or(true);
+            if !still_active {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -601,9 +729,9 @@ pub fn enable_surround(
         }
     }
 
-    // Remember each monitor's pre-Surround NV_SCALING mode (Display vs GPU scaling)
-    // so exiting Surround restores Display scaling ("Megjelenítő") automatically.
-    nv.snapshot_display_scaling();
+    // Remember each monitor's pre-Surround native mode and NV_SCALING (Display vs GPU scaling)
+    // so exiting Surround restores native modes and Display scaling ("Megjelenítő") cleanly.
+    nv.snapshot_display_modes();
 
     let mut grid = NvMosaicGridTopoV2 {
         rows: 1,
@@ -640,9 +768,12 @@ pub fn enable_surround(
     nv.set_grids(&[grid])
 }
 
-/// Disable any active NVIDIA Surround / Mosaic grid by splitting all displays
-/// back into independent 1x1 grids (with valid non-zero display settings),
-/// falling back to `NvAPI_Mosaic_EnableCurrentTopo(0)` or a single-display 1x1 reset.
+/// Disable any active NVIDIA Surround / Mosaic grid cleanly.
+///
+/// Prefers `NvAPI_Mosaic_EnableCurrentTopo(0)` (the native Control Panel disable path,
+/// avoiding leaving non-native `1x1` Mosaic grids behind that can break NVIDIA App scaling UI),
+/// and falls back to splitting each display into a `1x1` grid (first with each monitor's saved
+/// pre-Surround native mode, then with the active Surround grid's known-valid mode).
 /// Returns `Ok(true)` if Surround was active and disabled.
 pub fn disable_surround() -> Result<bool> {
     let nv = NvApiSession::open()?;
@@ -652,24 +783,69 @@ pub fn disable_surround() -> Result<bool> {
         return Ok(false);
     }
 
-    let make_single = |display_id: u32, settings: NvMosaicDisplaySettingV1| -> NvMosaicGridTopoV2 {
-        let valid_settings = if settings.width > 0 && settings.height > 0 && settings.freq > 0 {
-            NvMosaicDisplaySettingV1 {
-                version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
-                width: settings.width,
-                height: settings.height,
-                bpp: if settings.bpp > 0 { settings.bpp } else { 32 },
-                freq: settings.freq,
+    let mut attempt_errors = Vec::new();
+
+    // Attempt 1 (preferred): disable the active Mosaic/Surround topology cleanly at the driver level.
+    if let Some(enable_topo) = nv.enable_current_topo {
+        let rc = unsafe { enable_topo(0) };
+        if rc == NVAPI_OK {
+            // Confirm Surround actually tore down before returning.
+            if nv.poll_surround_inactive(std::time::Duration::from_secs(4)) {
+                return Ok(true);
             }
+            attempt_errors.push(
+                "NvAPI_Mosaic_EnableCurrentTopo(0) returned OK but Surround stayed active"
+                    .to_string(),
+            );
         } else {
-            NvMosaicDisplaySettingV1 {
-                version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
-                width: 1920,
-                height: 1080,
-                bpp: 32,
-                freq: 60,
-            }
-        };
+            attempt_errors.push(format!(
+                "NvAPI_Mosaic_EnableCurrentTopo(0) failed (rc={rc})"
+            ));
+        }
+    } else {
+        attempt_errors.push("NvAPI_Mosaic_EnableCurrentTopo unavailable".to_string());
+    }
+
+    let saved_modes = saved_modes_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let make_single = |display_id: u32,
+                       fallback: NvMosaicDisplaySettingV1,
+                       use_saved: bool|
+     -> NvMosaicGridTopoV2 {
+        // Prefer the display's own pre-Surround native mode (e.g. 2560x1440 @ 300 Hz for a 1440p
+        // center) when requested, otherwise use the known-valid active Surround grid setting.
+        let saved = use_saved
+            .then(|| saved_modes.iter().find(|m| m.display_id == display_id))
+            .flatten();
+        let valid_settings =
+            if let Some(m) = saved.filter(|m| m.width > 0 && m.height > 0 && m.freq > 0) {
+                NvMosaicDisplaySettingV1 {
+                    version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
+                    width: m.width,
+                    height: m.height,
+                    bpp: 32,
+                    freq: m.freq,
+                }
+            } else if fallback.width > 0 && fallback.height > 0 && fallback.freq > 0 {
+                NvMosaicDisplaySettingV1 {
+                    version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
+                    width: fallback.width,
+                    height: fallback.height,
+                    bpp: if fallback.bpp > 0 { fallback.bpp } else { 32 },
+                    freq: fallback.freq,
+                }
+            } else {
+                NvMosaicDisplaySettingV1 {
+                    version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
+                    width: 1920,
+                    height: 1080,
+                    bpp: 32,
+                    freq: 60,
+                }
+            };
         let mut single = NvMosaicGridTopoV2 {
             rows: 1,
             columns: 1,
@@ -685,52 +861,65 @@ pub fn disable_surround() -> Result<bool> {
         single
     };
 
-    let mut split_grids = Vec::new();
-    for g in &active_grids {
-        let n = (g.display_count as usize).min(NV_MOSAIC_MAX_DISPLAYS);
-        for d in &g.displays[..n] {
-            if d.display_id == 0 {
-                continue;
+    let build_split_grids = |use_saved: bool| -> Vec<NvMosaicGridTopoV2> {
+        let mut split_grids = Vec::new();
+        for g in &active_grids {
+            let n = (g.display_count as usize).min(NV_MOSAIC_MAX_DISPLAYS);
+            for d in &g.displays[..n] {
+                if d.display_id == 0 {
+                    continue;
+                }
+                split_grids.push(make_single(d.display_id, g.display_settings, use_saved));
             }
-            split_grids.push(make_single(d.display_id, g.display_settings));
         }
-    }
 
-    if split_grids.is_empty() {
+        // Place the saved primary display (or center display for 3-monitor grids) first so
+        // NVIDIA brings up the user's main monitor as primary immediately on Surround exit.
+        let saved_primary = LAST_PRIMARY_DISPLAY_ID.load(Ordering::Relaxed);
+        if saved_primary != 0 {
+            if let Some(pos) = split_grids
+                .iter()
+                .position(|g| g.displays[0].display_id == saved_primary)
+            {
+                if pos != 0 {
+                    split_grids.swap(0, pos);
+                }
+            }
+        } else if split_grids.len() == 3 {
+            split_grids.swap(0, 1);
+        }
+        split_grids
+    };
+
+    let split_saved = build_split_grids(true);
+    if split_saved.is_empty() {
         return Ok(false);
     }
 
-    // Place the saved primary display (or center display for 3-monitor grids) first so
-    // NVIDIA brings up the user's main monitor as primary immediately on Surround exit.
-    let saved_primary = LAST_PRIMARY_DISPLAY_ID.load(Ordering::Relaxed);
-    if saved_primary != 0 {
-        if let Some(pos) = split_grids
-            .iter()
-            .position(|g| g.displays[0].display_id == saved_primary)
-        {
-            if pos != 0 {
-                split_grids.swap(0, pos);
-            }
-        }
-    } else if split_grids.len() == 3 {
-        split_grids.swap(0, 1);
+    // Attempt 2: split all displays into independent 1x1 grids at their saved native modes.
+    match nv.set_grids(&split_saved) {
+        Ok(()) => return Ok(true),
+        Err(e) => attempt_errors.push(format!("native-mode 1x1 split failed: {e:#}")),
     }
 
-    // Attempt 1: split all displays into independent 1x1 grids with valid display settings.
-    if nv.set_grids(&split_grids).is_ok() {
-        return Ok(true);
+    // Attempt 3: split using the active Surround grid's settings (known-valid for Mosaic API).
+    let split_active = build_split_grids(false);
+    match nv.set_grids(&split_active) {
+        Ok(()) => return Ok(true),
+        Err(e) => attempt_errors.push(format!("active-mode 1x1 split failed: {e:#}")),
     }
 
-    // Attempt 2: disable active Mosaic/Surround topology directly via EnableCurrentTopo(0).
-    if let Some(enable_topo) = nv.enable_current_topo {
-        if unsafe { enable_topo(0) } == NVAPI_OK {
-            return Ok(true);
-        }
+    // Attempt 4: revert to a single 1x1 primary display at the active grid's settings
+    // (subsequent DisplayConfig restore re-enables all monitors).
+    match nv.set_grids(&split_active[..1]) {
+        Ok(()) => return Ok(true),
+        Err(e) => attempt_errors.push(format!("single-display 1x1 reset failed: {e:#}")),
     }
 
-    // Attempt 3: revert to a single 1x1 primary display (subsequent DisplayConfig restore re-enables all monitors).
-    nv.set_grids(&split_grids[..1])?;
-    Ok(true)
+    bail!(
+        "could not disable NVIDIA Surround ({})",
+        attempt_errors.join("; ")
+    )
 }
 
 /// Wait up to `timeout` using a single NVAPI session until Surround reports inactive
@@ -754,84 +943,221 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) {
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
 /// instead of GPU scaling that NVIDIA Surround flips on). Returns `Ok(true)` if any display was updated.
 pub fn restore_display_scaling() -> Result<bool> {
-    let saved = saved_scaling_store()
+    let mut saved = saved_modes_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     if saved.is_empty() {
+        // Recover the pre-Surround snapshot written by an earlier process (crash recovery).
+        saved = load_saved_modes_from_disk();
+        if saved.is_empty() {
+            return Ok(false);
+        }
+        *saved_modes_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved.clone();
+    }
+
+    // NV_SCALING_DEFAULT (0) means "No change" and cannot be written back; every real scaling
+    // choice (Display/Balanced 1/6/7, GPU 2/3/5, Integer 8) is a non-zero enum value.
+    let wanted: Vec<(u32, u32)> = saved
+        .iter()
+        .filter(|m| m.scaling != 0)
+        .map(|m| (m.display_id, m.scaling))
+        .collect();
+    if wanted.is_empty() {
+        clear_saved_modes();
         return Ok(false);
     }
-    let nv = NvApiSession::open()?;
+
+    let nv = match NvApiSession::open() {
+        Ok(nv) => nv,
+        Err(e) => {
+            LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
+    };
     let Some(set_cfg) = nv.set_display_config else {
         return Ok(false);
     };
-    let mut cfg = nv.read_display_config()?;
-    let mut changed = false;
-    for (targets, details) in cfg.target_vecs.iter().zip(cfg.detail_vecs.iter_mut()) {
-        for (t, d) in targets.iter().zip(details.iter_mut()) {
-            // Clear output-only / custom timing fields returned by GetDisplayConfig so
-            // SetDisplayConfig keeps current DSC/DisplayID timings untouched instead of returning -1.
-            d.connector = 0;
-            d.tv_format = 0;
-            d.timing_override = 0;
-            d.timing = NvTiming::default();
-            if let Some(&(_, wanted_scaling)) = saved.iter().find(|&&(id, _)| id == t.display_id) {
-                if wanted_scaling != 0 && d.scaling != wanted_scaling {
-                    d.scaling = wanted_scaling;
-                    changed = true;
+
+    let verify = |label: &str| -> Result<()> {
+        let after = nv.read_display_config()?;
+        let mut mismatches = Vec::new();
+        for &(display_id, expected) in &wanted {
+            let actual = after
+                .target_vecs
+                .iter()
+                .zip(after.detail_vecs.iter())
+                .flat_map(|(targets, details)| targets.iter().zip(details.iter()))
+                .find(|(t, _)| t.display_id == display_id)
+                .map(|(_, d)| d.scaling);
+            match actual {
+                Some(actual) if actual == expected => {}
+                Some(actual) => mismatches.push(format!(
+                    "display {display_id}: wanted {expected}, got {actual}"
+                )),
+                None => mismatches.push(format!("display {display_id}: missing")),
+            }
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "{label} scaling read-back mismatch ({})",
+                mismatches.join(", ")
+            )
+        }
+    };
+
+    let try_write = |sanitize: bool, zero_source: bool, strip_source_mode: bool| -> Result<bool> {
+        let mut cfg = nv.read_display_config()?;
+        let mut changed = false;
+        for (targets, details) in cfg.target_vecs.iter_mut().zip(cfg.detail_vecs.iter_mut()) {
+            for (t, d) in targets.iter_mut().zip(details.iter_mut()) {
+                if sanitize {
+                    // Clear output-only / driver-internal fields per NVAPI spec so
+                    // SetDisplayConfig can update scaling without rejecting DSC/DisplayID
+                    // timings with NVAPI_ERROR (-1).
+                    t.target_id = 0;
+                    d.refresh_rate_1k = 0;
+                    d.raw_reserved &= 0x3; // keep only interlaced + clone-primary bits
+                    d.connector = 0;
+                    d.tv_format = 0;
+                    d.timing_override = 0;
+                    d.timing = NvTiming::default();
+                }
+                if let Some(&(_, expected)) = wanted.iter().find(|(id, _)| *id == t.display_id) {
+                    if d.scaling != expected {
+                        d.scaling = expected;
+                        changed = true;
+                    }
                 }
             }
         }
-    }
-    if !changed {
-        LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
-        return Ok(false);
-    }
-    // Per NVAPI spec, source_mode_info.color_format must be Unknown (0) and os_adapter_luid
-    // must be NULL for NVIDIA adapters on SetDisplayConfig.
-    for sm in &mut cfg._source_modes {
-        sm.color_format = 0;
-    }
-    for path in &mut cfg.paths {
-        path.os_adapter_luid = std::ptr::null_mut();
-    }
-
-    // Validate with the driver first before committing so an unsupported driver path
-    // can never disturb live display modes or NVIDIA App scaling options.
-    let mut rc = unsafe {
-        set_cfg(
-            cfg.paths.len() as u32,
-            cfg.paths.as_mut_ptr(),
-            NV_DISPLAYCONFIG_VALIDATE_ONLY,
-        )
-    };
-    if rc != NVAPI_OK {
-        // Fallback: clear source_mode_info so NVAPI validates target scaling only.
-        for path in &mut cfg.paths {
-            path.source_mode_info = std::ptr::null_mut();
+        if !changed {
+            return Ok(false);
         }
-        rc = unsafe {
+        if sanitize {
+            // Per NVAPI spec: color_format must be Unknown (0), spanning is XP-only, reserved
+            // bits must be 0, and os_adapter_luid is only for non-NVIDIA adapters.
+            for sm in &mut cfg._source_modes {
+                sm.color_format = 0;
+                sm.spanning_orientation = 0;
+                sm.raw_reserved &= 0x3; // keep only bGDIPrimary + bSLIFocus
+            }
+            for path in &mut cfg.paths {
+                if zero_source {
+                    path.source_id = 0;
+                }
+                path.raw_reserved &= 0x1; // keep only IsNonNVIDIAAdapter
+                path.os_adapter_luid = std::ptr::null_mut();
+            }
+        }
+        if strip_source_mode {
+            for path in &mut cfg.paths {
+                path.source_mode_info = std::ptr::null_mut();
+            }
+        }
+
+        // Validate with the driver first before committing so an unsupported driver path
+        // can never disturb live display modes or NVIDIA App scaling options.
+        let mut rc = unsafe {
             set_cfg(
                 cfg.paths.len() as u32,
                 cfg.paths.as_mut_ptr(),
                 NV_DISPLAYCONFIG_VALIDATE_ONLY,
             )
         };
+        if rc == NVAPI_OK {
+            rc = unsafe {
+                set_cfg(
+                    cfg.paths.len() as u32,
+                    cfg.paths.as_mut_ptr(),
+                    NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
+                )
+            };
+        }
+        drop(cfg);
+        if rc != NVAPI_OK {
+            bail!("NvAPI_DISP_SetDisplayConfig failed ({rc})");
+        }
+        Ok(true)
+    };
+
+    // Prefer replaying the live config with only `scaling` changed (the same form NVIDIA's own
+    // tools use); if the driver rejects those fields, fall back to sanitized and target-only
+    // variants until one validates, commits, and reads back with the pre-Surround scaling.
+    let mut attempt_errors = Vec::new();
+    for (name, sanitize, zero_source, strip_source_mode) in [
+        ("direct", false, false, false),
+        ("sanitized", true, false, false),
+        ("sanitized-zero-source", true, true, false),
+        ("target-only", true, true, true),
+    ] {
+        match try_write(sanitize, zero_source, strip_source_mode) {
+            Ok(true) => match verify(name) {
+                Ok(()) => {
+                    LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
+                    clear_saved_modes();
+                    return Ok(true);
+                }
+                Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
+            },
+            Ok(false) => {
+                LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
+                clear_saved_modes();
+                return Ok(false);
+            }
+            Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
+        }
     }
-    if rc == NVAPI_OK {
-        rc = unsafe {
-            set_cfg(
-                cfg.paths.len() as u32,
-                cfg.paths.as_mut_ptr(),
-                NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
-            )
-        };
+    LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
+    bail!(
+        "NvAPI_DISP_SetDisplayConfig(restore scaling) failed ({})",
+        attempt_errors.join("; ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_display_modes_round_trip() {
+        let modes = vec![
+            SavedDisplayMode {
+                display_id: 0x1234,
+                width: 2560,
+                height: 1440,
+                freq: 300,
+                scaling: 1,
+            },
+            SavedDisplayMode {
+                display_id: 0x5678,
+                width: 1920,
+                height: 1080,
+                freq: 240,
+                scaling: 6,
+            },
+        ];
+        let text = serialize_saved_modes(&modes);
+        let parsed = parse_saved_modes(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].display_id, 0x1234);
+        assert_eq!(parsed[0].width, 2560);
+        assert_eq!(parsed[0].height, 1440);
+        assert_eq!(parsed[0].freq, 300);
+        assert_eq!(parsed[0].scaling, 1);
+        assert_eq!(parsed[1].display_id, 0x5678);
+        assert_eq!(parsed[1].scaling, 6);
     }
-    drop(cfg);
-    if rc != NVAPI_OK {
-        LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
-        bail!("NvAPI_DISP_SetDisplayConfig(restore scaling) failed ({rc})");
+
+    #[test]
+    fn parse_saved_modes_ignores_malformed_lines() {
+        let parsed = parse_saved_modes("garbage\n1 2 3\n42 1920 1080 60 7\nextra fields\n");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_id, 42);
+        assert_eq!(parsed[0].scaling, 7);
     }
-    LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
-    Ok(true)
 }

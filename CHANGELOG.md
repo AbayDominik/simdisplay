@@ -1,3 +1,11 @@
+## [1.1.5] - 2026-12-15
+
+### Reliable Surround Exit & Automatic NVIDIA Display Scaling Restore
+
+- **Fixed Wrong `NvAPI_Mosaic_EnableCurrentTopo` Interface ID (`src/nvapi.rs`):** Earlier v1.1.5 builds resolved `0x5B1EE971` instead of NVIDIA's official `0x5F1AA66C`, so the native Control Panel disable path was never called and Surround exit always fell back to `SetDisplayGrids`, failing with `-149` (`NVAPI_TOPO_NOT_POSSIBLE`) and leaving desktop restore stuck on `SetDisplayConfig(extend) failed: 31`. The correct ID is now resolved and invoked first, polling up to 4 seconds for Surround to become inactive before falling back.
+- **Layered Surround Exit Fallbacks (`src/nvapi.rs`):** If the native disable call fails or does not tear down Surround, `disable_surround()` now tries a `1×1` split with each monitor's saved native mode, then the active Surround grid's known-valid mode, then a single-display `1×1` reset, reporting every attempt's exact status if all fail.
+- **Automatic Restoration of Display (Megjelenítő) Scaling (`src/nvapi.rs`, `src/engine.rs`):** Before enabling Surround, Sim Display snapshots each monitor's native mode and `NV_SCALING` value (`NvAPI_DISP_GetDisplayConfig`, using the documented three-pass protocol) and never overwrites that snapshot with an already-active Surround topology. After exiting Surround and restoring the desktop layout, `restore_display_scaling()` replays the scaling choice (e.g. Display/Balanced instead of GPU scaling forced by Surround) through `NvAPI_DISP_SetDisplayConfig` with `NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE`, validates first, verifies the read-back value, retries with sanitized/target-only fallbacks if the driver rejects fields, and retries after transient driver busy states. It now runs even if `revert.json` is missing/expired or layout restore fails, is also invoked by the CLI `restore` command, and the snapshot is persisted next to `revert.json` so crash recovery restores scaling as well.
+
 ## [1.1.4] - 2026-12-15
 
 ### Fixed NVIDIA Display Scaling Restore (`NVAPI_ERROR -1`)

@@ -706,6 +706,28 @@ pub fn has_valid_revert() -> bool {
     matches!(read_revert_state(false), RevertRead::Valid(_))
 }
 
+fn restore_nvapi_scaling(sh: &SharedRef) {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match crate::nvapi::restore_display_scaling() {
+            Ok(true) => {
+                log(sh, "restored NVIDIA display scaling mode");
+                return;
+            }
+            Ok(false) => return,
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(350));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
+    }
+}
+
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
 pub fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
     revert(sh);
@@ -729,6 +751,9 @@ pub fn revert(sh: &SharedRef) {
         }
     }
     let Ok(path) = config::revert_path() else {
+        if exited_surround {
+            restore_nvapi_scaling(sh);
+        }
         return;
     };
     match read_revert_state(false) {
@@ -737,13 +762,7 @@ pub fn revert(sh: &SharedRef) {
             match display::apply_best_effort(&rf.profile) {
                 Ok(_) => {
                     if exited_surround {
-                        match crate::nvapi::restore_display_scaling() {
-                            Ok(true) => log(sh, "restored NVIDIA display scaling mode"),
-                            Ok(false) => {}
-                            Err(e) => {
-                                log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"))
-                            }
-                        }
+                        restore_nvapi_scaling(sh);
                     }
                     if !rf.windows.is_empty() {
                         if exited_surround {
@@ -765,7 +784,12 @@ pub fn revert(sh: &SharedRef) {
                         log(sh, format!("could not remove recovery file: {e:#}"));
                     }
                 }
-                Err(e) => log(sh, format!("restore failed: {e:#} (revert.json kept)")),
+                Err(e) => {
+                    log(sh, format!("restore failed: {e:#} (revert.json kept)"));
+                    if exited_surround {
+                        restore_nvapi_scaling(sh);
+                    }
+                }
             }
         }
         RevertRead::OwnedByOther(pid) => {
@@ -773,9 +797,21 @@ pub fn revert(sh: &SharedRef) {
                 sh,
                 format!("revert.json is owned by another running Sim Display process (pid {pid})"),
             );
+            if exited_surround {
+                restore_nvapi_scaling(sh);
+            }
         }
-        RevertRead::Expired | RevertRead::Missing => {}
-        RevertRead::Unreadable => log(sh, "revert.json unreadable"),
+        RevertRead::Expired | RevertRead::Missing => {
+            if exited_surround {
+                restore_nvapi_scaling(sh);
+            }
+        }
+        RevertRead::Unreadable => {
+            log(sh, "revert.json unreadable");
+            if exited_surround {
+                restore_nvapi_scaling(sh);
+            }
+        }
     }
 }
 
