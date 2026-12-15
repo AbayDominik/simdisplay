@@ -78,6 +78,36 @@ pub struct WindowRule {
     pub enforce_for_s: u32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurroundRule {
+    pub enabled: bool,
+    /// Ordered monitor device paths from left to right; empty auto-sorts active monitors left-to-right.
+    #[serde(default)]
+    pub monitors: Vec<String>,
+    /// Per-monitor width in pixels (e.g. 1920 -> 5760 total across 3 displays).
+    #[serde(default = "default_surround_width")]
+    pub width: u32,
+    /// Per-monitor height in pixels (e.g. 1080).
+    #[serde(default = "default_surround_height")]
+    pub height: u32,
+    /// Target refresh rate in Hz (e.g. 240).
+    #[serde(default = "default_surround_refresh")]
+    pub refresh: u32,
+    /// Optional bezel correction in pixels between adjacent displays (0 = none).
+    #[serde(default)]
+    pub bezel_px: i32,
+}
+
+fn default_surround_width() -> u32 {
+    1920
+}
+fn default_surround_height() -> u32 {
+    1080
+}
+fn default_surround_refresh() -> u32 {
+    240
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Rule {
     #[serde(default)]
@@ -111,11 +141,17 @@ pub struct Rule {
     pub keep_monitor: Option<String>,
     #[serde(default)]
     pub restore_on_alt_tab: bool,
+    #[serde(default)]
+    pub surround: Option<SurroundRule>,
 }
 
 impl Rule {
+    pub fn surround_enabled(&self) -> bool {
+        self.surround.as_ref().is_some_and(|s| s.enabled)
+    }
+
     pub fn wants_revert(&self) -> bool {
-        self.revert_on_exit || self.isolate || self.restore_on_alt_tab
+        self.revert_on_exit || self.isolate || self.restore_on_alt_tab || self.surround_enabled()
     }
 }
 
@@ -546,7 +582,31 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
         changed |= normalize_opt_string(&mut rule.post_exit);
         changed |= normalize_opt_string(&mut rule.keep_monitor);
 
-        if (rule.isolate || rule.restore_on_alt_tab) && !rule.revert_on_exit {
+        if let Some(sr) = &mut rule.surround {
+            let clamped_w = sr.width.clamp(640, 7680);
+            let clamped_h = sr.height.clamp(480, 4320);
+            let clamped_hz = sr.refresh.clamp(24, 1000);
+            let clamped_bezel = sr.bezel_px.clamp(0, 500);
+            if sr.width != clamped_w
+                || sr.height != clamped_h
+                || sr.refresh != clamped_hz
+                || sr.bezel_px != clamped_bezel
+            {
+                sr.width = clamped_w;
+                sr.height = clamped_h;
+                sr.refresh = clamped_hz;
+                sr.bezel_px = clamped_bezel;
+                changed = true;
+            }
+            if sr.enabled && rule.restore_on_alt_tab {
+                rule.restore_on_alt_tab = false;
+                changed = true;
+            }
+        }
+
+        if (rule.isolate || rule.restore_on_alt_tab || rule.surround_enabled())
+            && !rule.revert_on_exit
+        {
             rule.revert_on_exit = true;
             changed = true;
         }
@@ -883,6 +943,7 @@ mod tests {
             isolate: true,
             keep_monitor: None,
             restore_on_alt_tab: false,
+            surround: None,
         });
         cfg.fullscreen.include.push("lmu.exe".into());
 
@@ -952,5 +1013,28 @@ mod tests {
         assert!(parse_hotkey("Ctrl+Alt+").is_none());
         assert!(parse_hotkey("++").is_none());
         assert!(parse_hotkey("Numpad+").is_none());
+    }
+
+    #[test]
+    fn surround_rule_disables_alt_tab_and_forces_revert() {
+        let mut cfg = Config::default();
+        cfg.rules.push(Rule {
+            exe: "Le Mans Ultimate.exe".into(),
+            revert_on_exit: false,
+            restore_on_alt_tab: true,
+            surround: Some(SurroundRule {
+                enabled: true,
+                monitors: Vec::new(),
+                width: 1920,
+                height: 1080,
+                refresh: 240,
+                bezel_px: 0,
+            }),
+            ..Default::default()
+        });
+        assert!(cfg.normalize());
+        assert!(!cfg.rules[0].restore_on_alt_tab);
+        assert!(cfg.rules[0].revert_on_exit);
+        assert!(cfg.rules[0].surround_enabled());
     }
 }

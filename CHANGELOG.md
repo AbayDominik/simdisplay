@@ -1,3 +1,12 @@
+## [1.1.0] - 2026-12-15
+
+### NVIDIA Surround Automation & EDID Timing Matcher
+
+- **Direct NVIDIA Surround Control (`src/nvapi.rs`):** Dynamically loads `nvapi64.dll` (zero impact on AMD/Intel systems) and controls NVIDIA Surround/Mosaic topologies directly via `NvAPI_Mosaic_SetDisplayGrids` / `NvAPI_Mosaic_EnumDisplayGrids` so Windows sees a single logical display (`5760x1080 @ 240 Hz`, etc.) and **G-Sync remains active across all three monitors**.
+- **Built-In Surround EDID Timing Matcher (`src/edid.rs`):** Parses live monitor EDID 1.4 / CTA-861 Detailed Timing Descriptors, automatically detects sync polarity and pixel-clock mismatches across mixed monitors (such as `1440p 300 Hz` center + `1080p 240 Hz` side monitors where NVIDIA Surround would otherwise cap to `120 Hz`), writes reversible Windows `EDID_OVERRIDE` entries while preserving native `1440p 300 Hz` and DisplayID/VRR blocks verbatim, restarts the GPU display adapter via `pnputil.exe`, and provides 1-click **Reset EDID overrides**.
+- **Per-Game Surround Rules:** Added **"Use NVIDIA Surround (enables G-Sync across triples)"** to Game Rules (`SurroundRule` with per-monitor resolution, refresh rate, and optional bezel correction). Automatically disables Alt-Tab restore during Surround mode, saves your normal desktop layout before switching, and exits Surround + restores your exact desktop layout (including DPI and window positions) when the game closes or via the emergency restore hotkey.
+- **Layouts Surround Panel & Localization:** Added the **NVIDIA Surround & EDID Timing Matcher** card under **Layouts** with live per-monitor compatibility diagnostics, one-click **Match EDID timings**, **Reset EDID overrides**, **Enable Surround now**, and **Exit Surround / Restore** controls—fully localized in English and Hungarian and backed by real-hardware EDID unit tests.
+
 ## [1.0.0] - 2026-12-15
 
 ### First Stable Release — Sim Display v1.0.0

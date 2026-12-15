@@ -79,6 +79,10 @@ pub enum Cmd {
     ApplyWindow(String),
     /// Test: switch every monitor off except this one (None = primary).
     Isolate(Option<String>),
+    /// Manually enable NVIDIA Surround (saves revert layout first).
+    EnableSurround(crate::config::SurroundRule),
+    /// Exit NVIDIA Surround and restore the previous desktop layout if saved.
+    DisableSurround,
 }
 
 fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
@@ -462,7 +466,11 @@ fn active_focus_action(
     focused: bool,
     delay_elapsed: bool,
 ) -> Option<ActiveFocusAction> {
-    if !active.rule.restore_on_alt_tab || active.manually_reverted || !delay_elapsed {
+    if !active.rule.restore_on_alt_tab
+        || active.rule.surround_enabled()
+        || active.manually_reverted
+        || !delay_elapsed
+    {
         return None;
     }
     if active.entered && !focused && active.seen_focus {
@@ -705,6 +713,18 @@ pub fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
 }
 
 pub fn revert(sh: &SharedRef) {
+    if crate::nvapi::is_surround_active() {
+        log(sh, "exiting NVIDIA Surround...");
+        match crate::nvapi::disable_surround() {
+            Ok(true) => {
+                // Give Windows DisplayConfig a moment to re-enumerate independent monitors.
+                thread::sleep(Duration::from_millis(800));
+                log(sh, "NVIDIA Surround disabled");
+            }
+            Ok(false) => {}
+            Err(e) => log(sh, format!("could not exit NVIDIA Surround: {e:#}")),
+        }
+    }
     let Ok(path) = config::revert_path() else {
         return;
     };
@@ -1205,6 +1225,33 @@ impl Engine {
         };
         let mut unconfirmed = false;
         let mut layout_changed = false;
+        if let Some(sr) = rule.surround.as_ref().filter(|s| s.enabled) {
+            match display::gdi_names_for_device_paths(&sr.monitors).and_then(|gdi| {
+                crate::nvapi::enable_surround(&gdi, sr.width, sr.height, sr.refresh, sr.bezel_px)
+            }) {
+                Ok(()) => {
+                    log(
+                        &sh,
+                        format!(
+                            "enabled NVIDIA Surround ({}x{} @ {} Hz per monitor)",
+                            sr.width, sr.height, sr.refresh
+                        ),
+                    );
+                }
+                Err(e) => {
+                    if created_revert {
+                        remove_revert_file();
+                    }
+                    log(&sh, format!("NVIDIA Surround failed: {e:#}"));
+                    return false;
+                }
+            }
+            if let Some(want_hdr) = rule.hdr {
+                thread::sleep(Duration::from_millis(400));
+                let _ = display::set_hdr_for_all(want_hdr);
+            }
+            return true;
+        }
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
                 Some(p) => match display::apply(p) {
@@ -1447,7 +1494,7 @@ impl Engine {
                 }
             }
             Cmd::Revert => {
-                if has_valid_revert() {
+                if has_valid_revert() || crate::nvapi::is_surround_active() {
                     revert(&sh);
                 } else {
                     log(&sh, "no saved layout - switching all monitors on");
@@ -1600,6 +1647,40 @@ impl Engine {
                     return log(&sh, format!("{key} is not running"));
                 }
                 log(&sh, "no window found for that process yet");
+            }
+            Cmd::EnableSurround(sr) => {
+                if !has_valid_revert() {
+                    let _ = save_revert_detailed(&sh);
+                }
+                log(
+                    &sh,
+                    format!(
+                        "enabling NVIDIA Surround ({}x{} @ {} Hz per monitor)...",
+                        sr.width, sr.height, sr.refresh
+                    ),
+                );
+                match display::gdi_names_for_device_paths(&sr.monitors).and_then(|gdi| {
+                    crate::nvapi::enable_surround(
+                        &gdi,
+                        sr.width,
+                        sr.height,
+                        sr.refresh,
+                        sr.bezel_px,
+                    )
+                }) {
+                    Ok(()) => {
+                        log(&sh, "NVIDIA Surround enabled");
+                        set_status(&sh, "NVIDIA Surround active");
+                    }
+                    Err(e) => {
+                        log(&sh, format!("NVIDIA Surround failed: {e:#}"));
+                    }
+                }
+            }
+            Cmd::DisableSurround => {
+                self.set_pending_confirm(None);
+                revert(&sh);
+                set_status(&sh, "idle");
             }
         }
     }

@@ -34,6 +34,7 @@ Sim Display is a Windows utility for managing display configurations. Save your 
 |---|---|
 | Display profiles | Save and apply resolution, exact refresh rate, orientation, HDR, monitor position, and DPI scaling. |
 | Mixed-resolution triples | Create three-monitor layouts with different resolutions, such as a 1440p center and 1080p sides. |
+| NVIDIA Surround & EDID matcher | Automatically toggle NVIDIA Surround per game (so G-Sync stays active across triples) and match mismatched EDID sync polarities across mixed monitors via reversible Windows `EDID_OVERRIDE`. |
 | Automatic switching | Apply saved display profiles when configured games start. |
 | Monitor isolation | Turn off other monitors while a game is running. |
 | Fullscreen detection | Monitor all fullscreen applications or only selected executables. |
