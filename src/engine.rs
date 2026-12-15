@@ -717,8 +717,16 @@ pub fn revert(sh: &SharedRef) {
         log(sh, "exiting NVIDIA Surround...");
         match crate::nvapi::disable_surround() {
             Ok(true) => {
-                // Give Windows DisplayConfig a moment to re-enumerate independent monitors.
+                // Wait up to 4 seconds for NVIDIA driver & Windows DisplayConfig to finish
+                // rebuilding independent monitor paths before calling SetDisplayConfig.
+                let deadline = Instant::now() + Duration::from_secs(4);
                 thread::sleep(Duration::from_millis(800));
+                while Instant::now() < deadline {
+                    if !crate::nvapi::is_surround_active() && display::capture().is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
                 log(sh, "NVIDIA Surround disabled");
             }
             Ok(false) => {}
