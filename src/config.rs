@@ -24,7 +24,7 @@ fn default_schema_version() -> u32 {
     1
 }
 fn default_hotkey() -> String {
-    "Ctrl+Alt+Shift+R".into()
+    String::new()
 }
 
 pub fn generate_id() -> String {
