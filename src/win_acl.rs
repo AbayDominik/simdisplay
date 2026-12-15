@@ -3,21 +3,30 @@ const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, SET_ACCESS,
+    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows::Win32::Security::{
     AllocateAndInitializeSid, FreeSid, GetTokenInformation, InitializeSecurityDescriptor,
     IsWellKnownSid, SetSecurityDescriptorDacl, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid, ACL, NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER,
+    WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+fn encode_wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
 
 struct OwnedAcl(*mut ACL);
 
@@ -47,7 +56,7 @@ pub struct SecurityDescriptor {
     _sd: Box<SECURITY_DESCRIPTOR>,
     _acl: OwnedAcl,
     _sids: Vec<OwnedSid>,
-    _token_buf: Vec<u8>,
+    _token_buf: Vec<u64>,
     attrs: SECURITY_ATTRIBUTES,
 }
 impl SecurityDescriptor {
@@ -64,19 +73,20 @@ impl SecurityDescriptor {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
                 .context("OpenProcessToken failed")?;
         }
-        let token_buf = (|| -> Result<Vec<u8>> {
+        let token_buf = (|| -> Result<Vec<u64>> {
             let mut needed = 0u32;
             let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-            if needed == 0 {
-                bail!("GetTokenInformation(TokenUser) returned zero length");
+            if (needed as usize) < size_of::<TOKEN_USER>() {
+                bail!("GetTokenInformation(TokenUser) returned invalid length");
             }
-            let mut buf = vec![0u8; needed as usize];
+            let words = (needed as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
             unsafe {
                 GetTokenInformation(
                     token,
                     TokenUser,
                     Some(buf.as_mut_ptr().cast::<c_void>()),
-                    needed,
+                    (words * size_of::<u64>()) as u32,
                     &mut needed,
                 )
                 .context("GetTokenInformation(TokenUser) failed")?;
@@ -178,12 +188,7 @@ impl SecurityDescriptor {
     }
 
     pub fn verify_admins_or_system_owner(path: &Path) -> Result<()> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = encode_wide_path(path);
         let mut owner_sid = PSID::default();
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let err = unsafe {
@@ -224,10 +229,37 @@ impl SecurityDescriptor {
         Ok(())
     }
 
+    /// Verify that `path` is owned by Administrators or SYSTEM and enforce a protected
+    /// DACL granting `access_mask` exclusively to Administrators and SYSTEM.
+    pub fn enforce_admins_and_system_dir(path: &Path, access_mask: u32) -> Result<()> {
+        Self::verify_admins_or_system_owner(path)?;
+        let sd = Self::admins_and_system_only(access_mask)?;
+        let wide = encode_wide_path(path);
+        let err = unsafe {
+            SetNamedSecurityInfoW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(sd._acl.0),
+                None,
+            )
+        };
+        if err.0 != 0 {
+            bail!(
+                "SetNamedSecurityInfoW failed for {} ({})",
+                path.display(),
+                err.0
+            );
+        }
+        Ok(())
+    }
+
     fn from_entries(
         entries: &[EXPLICIT_ACCESS_W],
         sids: Vec<OwnedSid>,
-        token_buf: Vec<u8>,
+        token_buf: Vec<u64>,
     ) -> Result<Self> {
         let mut raw_acl: *mut ACL = std::ptr::null_mut();
         let err = unsafe { SetEntriesInAclW(Some(entries), None, &mut raw_acl) };

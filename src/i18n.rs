@@ -422,7 +422,17 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Unchanged" => "Változatlan",
         "Force On" => "Bekapcsolva",
         "Force Off" => "Kikapcsolva",
-        "Update check failed" => "A frissítés ellenőrzése sikertelen",        "Update failed" => "A frissítés sikertelen",
+        "Could not reach background engine." => "A háttérmotor nem érhető el.",
+        "Reconnecting to background engine..." => "Újracsatlakozás a háttérmotorhoz...",
+        "Confirm layout" => "Elrendezés megerősítése",
+        "Revert now" => "Visszaállítás most",
+        "Profile unconfirmed — confirm to keep this layout:" => {
+            "Nem megerősített profil – erősítsd meg az elrendezés megtartásához:"
+        }
+        "Update check failed" => "A frissítés ellenőrzése sikertelen",
+        "Update failed" => "A frissítés sikertelen",
+        "Update failed: " => "A frissítés sikertelen: ",
+        "Update check failed: " => "A frissítés ellenőrzése sikertelen: ",
         _ => english,
     }
 }

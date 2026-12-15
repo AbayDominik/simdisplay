@@ -2,6 +2,7 @@
 use crate::engine::{self, Cmd, SharedRef};
 use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
+use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -26,18 +27,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, LookupIconIdFromDirectoryEx, PeekMessageW, PostMessageW,
-    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_REMOVE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetCursorPos, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
+    EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, MSGFLT_ALLOW, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
-const TRAY_DISPATCH_MESSAGE: u32 = WM_APP + 2;
-const TRAY_RESTORE_MESSAGE: u32 = WM_APP + 3;
+const TRAY_DRAIN_MESSAGE: u32 = WM_APP + 2;
 pub const TRAY_OPEN_GUI_MESSAGE: u32 = WM_APP + 4;
 pub const TRAY_SYNC_CONFIG_MESSAGE: u32 = WM_APP + 5;
 const TRAY_RELOAD_HOTKEY_MESSAGE: u32 = WM_APP + 6;
@@ -52,8 +51,48 @@ const ICON_SIZE: i32 = 32;
 static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static REVERT_ON_QUIT: AtomicBool = AtomicBool::new(true);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 static SHUTDOWN_DONE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static TRAY_READY: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static TRAY_EVENTS: OnceLock<Mutex<VecDeque<TrayEvent>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug)]
+enum TrayEvent {
+    Callback(u32),
+    OpenGui,
+    SyncConfig,
+    ReloadHotkey,
+    Quit,
+    RestoreIcon,
+}
+
+fn push_tray_event(event: TrayEvent) {
+    let queue = TRAY_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()));
+    queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(event);
+    let raw_hwnd = TRAY_HWND.load(Ordering::Relaxed);
+    if raw_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                TRAY_DRAIN_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn pop_tray_event() -> Option<TrayEvent> {
+    TRAY_EVENTS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
+}
 
 fn post_to_tray(msg: u32) {
     let raw_hwnd = TRAY_HWND.load(Ordering::Relaxed);
@@ -81,7 +120,35 @@ pub fn reload_hotkey() {
 }
 
 pub fn request_quit() {
+    REVERT_ON_QUIT.store(true, Ordering::Release);
     post_to_tray(TRAY_QUIT_MESSAGE);
+}
+
+pub fn request_quit_without_revert() {
+    REVERT_ON_QUIT.store(false, Ordering::Release);
+    post_to_tray(TRAY_QUIT_MESSAGE);
+}
+
+pub fn wait_ready(timeout: Duration) {
+    let (lock, cvar) = TRAY_READY.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    let deadline = Instant::now() + timeout;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*ready {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (next, _) = cvar
+            .wait_timeout(ready, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        ready = next;
+    }
+}
+
+fn mark_ready() {
+    let (lock, cvar) = TRAY_READY.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cvar.notify_all();
 }
 
 pub fn wait_for_shutdown(timeout: Duration) {
@@ -115,9 +182,11 @@ unsafe extern "system" fn foreground_event_proc(
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if let Some(sh) = ENGINE_SHARED.get() {
-        engine::notify_changed(sh);
-    }
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_foreground_changed(sh);
+        }
+    });
 }
 
 unsafe extern "system" fn tray_window_proc(
@@ -126,52 +195,64 @@ unsafe extern "system" fn tray_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let thread_id = TRAY_THREAD_ID.load(Ordering::Relaxed);
-    if message == TRAY_CALLBACK_MESSAGE {
-        let _ = PostThreadMessageW(thread_id, TRAY_DISPATCH_MESSAGE, wparam, lparam);
-        return LRESULT(0);
-    }
-    if message == TRAY_OPEN_GUI_MESSAGE {
-        let _ = PostThreadMessageW(thread_id, TRAY_OPEN_GUI_MESSAGE, WPARAM(0), LPARAM(0));
-        return LRESULT(0);
-    }
-    if message == TRAY_SYNC_CONFIG_MESSAGE {
-        let _ = PostThreadMessageW(thread_id, TRAY_SYNC_CONFIG_MESSAGE, WPARAM(0), LPARAM(0));
-        return LRESULT(0);
-    }
-    if message == TRAY_RELOAD_HOTKEY_MESSAGE {
-        let _ = PostThreadMessageW(thread_id, TRAY_RELOAD_HOTKEY_MESSAGE, WPARAM(0), LPARAM(0));
-        return LRESULT(0);
-    }
-    if message == TRAY_QUIT_MESSAGE {
-        let _ = PostThreadMessageW(thread_id, TRAY_QUIT_MESSAGE, WPARAM(0), LPARAM(0));
-        return LRESULT(0);
-    }
-    if message == WM_DISPLAYCHANGE {
-        if let Some(sh) = ENGINE_SHARED.get() {
-            engine::notify_display_changed(sh);
+    let handled = std::panic::catch_unwind(|| {
+        if message == TRAY_CALLBACK_MESSAGE {
+            push_tray_event(TrayEvent::Callback(lparam.0 as u32));
+            return Some(LRESULT(0));
         }
-        return LRESULT(0);
-    }
-    if message == WM_ENDSESSION && wparam.0 != 0 {
-        if let Some(sh) = ENGINE_SHARED.get() {
-            engine::revert(sh);
+        if message == TRAY_DRAIN_MESSAGE {
+            return Some(LRESULT(0));
         }
-        return LRESULT(0);
-    }
-    if message == WM_HOTKEY && wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
-        if let Some(sh) = ENGINE_SHARED.get() {
-            engine::log(sh, "emergency restore hotkey pressed");
-            engine::send(sh, Cmd::Revert);
+        if message == TRAY_OPEN_GUI_MESSAGE {
+            push_tray_event(TrayEvent::OpenGui);
+            return Some(LRESULT(0));
         }
-        return LRESULT(0);
+        if message == TRAY_SYNC_CONFIG_MESSAGE {
+            push_tray_event(TrayEvent::SyncConfig);
+            return Some(LRESULT(0));
+        }
+        if message == TRAY_RELOAD_HOTKEY_MESSAGE {
+            push_tray_event(TrayEvent::ReloadHotkey);
+            return Some(LRESULT(0));
+        }
+        if message == TRAY_QUIT_MESSAGE {
+            push_tray_event(TrayEvent::Quit);
+            return Some(LRESULT(0));
+        }
+        if message == WM_DISPLAYCHANGE {
+            if let Some(sh) = ENGINE_SHARED.get() {
+                engine::notify_display_changed(sh);
+            }
+            return Some(LRESULT(0));
+        }
+        if message == WM_ENDSESSION && wparam.0 != 0 {
+            engine::request_stop();
+            if let Some(sh) = ENGINE_SHARED.get() {
+                engine::notify_changed(sh);
+                if engine::has_valid_revert() {
+                    engine::revert(sh);
+                }
+            }
+            return Some(LRESULT(0));
+        }
+        if message == WM_HOTKEY && wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
+            if let Some(sh) = ENGINE_SHARED.get() {
+                engine::log(sh, "emergency restore hotkey pressed");
+                engine::send(sh, Cmd::Revert);
+            }
+            return Some(LRESULT(0));
+        }
+        let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+        if taskbar_created != 0 && message == taskbar_created {
+            push_tray_event(TrayEvent::RestoreIcon);
+            return Some(LRESULT(0));
+        }
+        None
+    });
+    match handled {
+        Ok(Some(res)) => res,
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
-    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
-    if taskbar_created != 0 && message == taskbar_created {
-        let _ = PostThreadMessageW(thread_id, TRAY_RESTORE_MESSAGE, WPARAM(0), LPARAM(0));
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
 }
 
 fn apply_emergency_hotkey(hwnd: HWND, sh: &SharedRef, registered: &mut bool) {
@@ -211,29 +292,72 @@ fn lock_hotkey(sh: &SharedRef) -> String {
     engine::lock(sh).cfg.restore_hotkey.clone()
 }
 
+/// Parse an `.ico` file's ICONDIR header and return the image slice closest to `desired_px`.
+fn select_ico_image(ico: &[u8], desired_px: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+    let mut best: Option<(u32, u16, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > ico.len() {
+            break;
+        }
+        let w = match ico[base] {
+            0 => 256u32,
+            n => u32::from(n),
+        };
+        let bpp = u16::from_le_bytes([ico[base + 6], ico[base + 7]]);
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
+        let offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(size) else {
+            continue;
+        };
+        if size == 0 || end > ico.len() {
+            continue;
+        }
+        let dist = w.abs_diff(desired_px);
+        let better = match best {
+            None => true,
+            Some((best_dist, best_bpp, _, _)) => {
+                dist < best_dist || (dist == best_dist && bpp > best_bpp)
+            }
+        };
+        if better {
+            best = Some((dist, bpp, offset, end));
+        }
+    }
+    best.map(|(_, _, off, end)| &ico[off..end])
+}
+
 fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
     const ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
-    unsafe {
-        let offset = LookupIconIdFromDirectoryEx(
-            ICO_BYTES.as_ptr(),
-            true,
-            ICON_SIZE,
-            ICON_SIZE,
-            LR_DEFAULTCOLOR,
-        );
-        if offset > 0 && (offset as usize) < ICO_BYTES.len() {
-            let slice = &ICO_BYTES[offset as usize..];
-            if let Ok(icon) = CreateIconFromResourceEx(
+    if let Some(slice) = select_ico_image(ICO_BYTES, ICON_SIZE as u32) {
+        if let Ok(icon) = unsafe {
+            CreateIconFromResourceEx(
                 slice,
                 true,
                 0x0003_0000,
                 ICON_SIZE,
                 ICON_SIZE,
                 LR_DEFAULTCOLOR,
-            ) {
-                if !icon.is_invalid() {
-                    return Ok(icon);
-                }
+            )
+        } {
+            if !icon.is_invalid() {
+                return Ok(icon);
             }
         }
     }
@@ -544,6 +668,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
             Ok(hwnd) => hwnd,
             Err(error) => {
                 engine::log(&sh, format!("tray: {error:#}"));
+                mark_ready();
                 return;
             }
         };
@@ -559,6 +684,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
+                mark_ready();
                 return;
             }
         };
@@ -575,9 +701,11 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                 let _ = DestroyIcon(icon);
                 let _ = DestroyWindow(hwnd);
             }
+            mark_ready();
             return;
         }
-        ok.store(true, Ordering::Relaxed);
+        ok.store(true, Ordering::Release);
+        mark_ready();
 
         let mut hotkey_registered = false;
         apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
@@ -602,6 +730,64 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
         let mut running = true;
 
         while running {
+            while let Some(event) = pop_tray_event() {
+                match event {
+                    TrayEvent::Callback(code) => match code {
+                        WM_MOUSEMOVE => {
+                            refresh_tooltip(
+                                &mut data,
+                                &sh,
+                                &mut last_status,
+                                &mut last_language,
+                                &mut tooltip_update_failed,
+                            );
+                        }
+                        WM_LBUTTONDBLCLK => sys::open_ui_window(&ui_pipe, None),
+                        WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                            Ok(Some(OPEN_ITEM)) => sys::open_ui_window(&ui_pipe, None),
+                            Ok(Some(command)) => running = !handle_menu_command(command, &sh),
+                            Ok(None) => {}
+                            Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
+                        },
+                        _ => {}
+                    },
+                    TrayEvent::OpenGui => sys::open_ui_window(&ui_pipe, None),
+                    TrayEvent::SyncConfig => {
+                        engine::notify_changed(&sh);
+                        apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+                        refresh_tooltip(
+                            &mut data,
+                            &sh,
+                            &mut last_status,
+                            &mut last_language,
+                            &mut tooltip_update_failed,
+                        );
+                    }
+                    TrayEvent::ReloadHotkey => {
+                        apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+                    }
+                    TrayEvent::Quit => {
+                        running = false;
+                    }
+                    TrayEvent::RestoreIcon => {
+                        if let Err(error) = add_icon(&mut data) {
+                            engine::log(
+                                &sh,
+                                format!(
+                                    "tray: could not restore icon after Explorer restart: {error:#}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !running {
+                    break;
+                }
+            }
+            if !running {
+                break;
+            }
+
             let mut msg: MSG = unsafe { zeroed() };
             let message_result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if message_result.0 <= 0 {
@@ -617,48 +803,14 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                 break;
             }
 
-            if msg.message == TRAY_DISPATCH_MESSAGE {
-                match msg.lParam.0 as u32 {
-                    WM_MOUSEMOVE => {
-                        refresh_tooltip(
-                            &mut data,
-                            &sh,
-                            &mut last_status,
-                            &mut last_language,
-                            &mut tooltip_update_failed,
-                        );
-                    }
-                    WM_LBUTTONDBLCLK => sys::open_ui_window(&ui_pipe, None),
-                    WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                        Ok(Some(OPEN_ITEM)) => sys::open_ui_window(&ui_pipe, None),
-                        Ok(Some(command)) => running = !handle_menu_command(command, &sh),
-                        Ok(None) => {}
-                        Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
-                    },
-                    _ => {}
-                }
-            } else if msg.message == TRAY_OPEN_GUI_MESSAGE {
-                sys::open_ui_window(&ui_pipe, None);
+            if msg.message == TRAY_OPEN_GUI_MESSAGE {
+                push_tray_event(TrayEvent::OpenGui);
             } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
-                engine::notify_changed(&sh);
-                refresh_tooltip(
-                    &mut data,
-                    &sh,
-                    &mut last_status,
-                    &mut last_language,
-                    &mut tooltip_update_failed,
-                );
+                push_tray_event(TrayEvent::SyncConfig);
             } else if msg.message == TRAY_RELOAD_HOTKEY_MESSAGE {
-                apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+                push_tray_event(TrayEvent::ReloadHotkey);
             } else if msg.message == TRAY_QUIT_MESSAGE {
-                running = false;
-            } else if msg.message == TRAY_RESTORE_MESSAGE {
-                if let Err(error) = add_icon(&mut data) {
-                    engine::log(
-                        &sh,
-                        format!("tray: could not restore icon after Explorer restart: {error:#}"),
-                    );
-                }
+                push_tray_event(TrayEvent::Quit);
             } else {
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -669,7 +821,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
 
         TRAY_HWND.store(0, Ordering::Relaxed);
         sys::close_ui_window();
-        if engine::has_valid_revert() {
+        if REVERT_ON_QUIT.load(Ordering::Acquire) && engine::has_valid_revert() {
             engine::revert(&sh);
         }
         if !fg_hook.is_invalid() {

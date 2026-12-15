@@ -3,10 +3,20 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WS_CHILD, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_CHILD,
+    WS_EX_TOOLWINDOW,
 };
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
 
 pub fn capture_all() -> Vec<SavedWindow> {
     let mut list = Vec::new();
@@ -48,6 +58,8 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if r.right > r.left && r.bottom > r.top {
             list.push(SavedWindow {
                 hwnd: hwnd.0 as isize,
+                pid,
+                class_name: window_class_name(hwnd),
                 show_cmd: wp.showCmd,
                 normal_rect: [r.left, r.top, r.right, r.bottom],
                 min_pos: [wp.ptMinPosition.x, wp.ptMinPosition.y],
@@ -66,6 +78,16 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 continue;
             }
+            if item.pid != 0 {
+                let mut cur_pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut cur_pid));
+                if cur_pid != item.pid {
+                    continue;
+                }
+            }
+            if !item.class_name.is_empty() && window_class_name(hwnd) != item.class_name {
+                continue;
+            }
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -73,6 +95,7 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             if GetWindowPlacement(hwnd, &mut wp).is_err() {
                 continue;
             }
+            wp.flags = WINDOWPLACEMENT_FLAGS(0);
             wp.rcNormalPosition = RECT {
                 left: item.normal_rect[0],
                 top: item.normal_rect[1],

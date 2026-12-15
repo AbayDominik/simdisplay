@@ -19,10 +19,10 @@ fn parse_res(s: &str) -> Result<(u32, u32)> {
     Ok((w.parse()?, h.parse()?))
 }
 
-fn save_revert_if_missing() -> Result<()> {
+fn save_revert_if_missing() -> Result<bool> {
     let path = config::revert_path()?;
     if path.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let prev = Profile {
         name: "previous".into(),
@@ -30,7 +30,16 @@ fn save_revert_if_missing() -> Result<()> {
         confirmed: true,
     };
     let windows = win_placement::capture_all();
-    config::write_revert(&path, std::process::id(), "cli", prev, windows)
+    config::write_revert(&path, std::process::id(), "cli", prev, windows)?;
+    Ok(true)
+}
+
+fn remove_revert_if_created(created: bool) {
+    if created {
+        if let Ok(path) = config::revert_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -95,16 +104,25 @@ fn main() -> Result<()> {
                 .profiles
                 .get(*name)
                 .with_context(|| format!("no profile '{name}'"))?;
-            save_revert_if_missing()?;
-            if display::apply(p)? {
-                println!("applied '{name}'");
-            } else {
-                println!("'{name}' was already active");
+            let created_revert = save_revert_if_missing()?;
+            match display::apply(p) {
+                Ok(true) => println!("applied '{name}'"),
+                Ok(false) => {
+                    remove_revert_if_created(created_revert);
+                    println!("'{name}' was already active");
+                }
+                Err(e) => {
+                    remove_revert_if_created(created_revert);
+                    return Err(e);
+                }
             }
         }
         ["isolate"] => {
-            save_revert_if_missing()?;
-            display::isolate(&display::primary_device_path()?)?;
+            let created_revert = save_revert_if_missing()?;
+            if let Err(e) = display::isolate(&display::primary_device_path()?) {
+                remove_revert_if_created(created_revert);
+                return Err(e);
+            }
         }
         ["isolate", needle] => {
             let n = needle.to_lowercase();
@@ -114,8 +132,11 @@ fn main() -> Result<()> {
                     m.friendly.to_lowercase().contains(&n) || m.gdi.to_lowercase().contains(&n)
                 })
                 .with_context(|| format!("no active monitor matches '{needle}'"))?;
-            save_revert_if_missing()?;
-            display::isolate(&m.device_path)?;
+            let created_revert = save_revert_if_missing()?;
+            if let Err(e) = display::isolate(&m.device_path) {
+                remove_revert_if_created(created_revert);
+                return Err(e);
+            }
             println!("kept {}", m.friendly);
         }
         ["restore"] => {

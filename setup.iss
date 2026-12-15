@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "0.9.3"
+#define AppVersion "0.9.4"
 #endif
 
 #define AppName "Sim Display"
@@ -66,13 +66,13 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplay', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    if FileExists(ExpandConstant('{win}\System32\Tasks\SimDisplay')) or (Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplay', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then
       ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplay /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end
   else if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{userappdata}\sim-display');
-    if DirExists(DataDir) then
+    if (not UninstallSilent()) and DirExists(DataDir) then
     begin
       if MsgBox('Do you also want to delete your Sim Display profiles, rules, and logs in ' + DataDir + '?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin

@@ -1,3 +1,27 @@
+## [0.9.4] - 2026-12-15
+
+### Security & Memory Safety
+
+- **Hardened Elevated Startup Task Staging:** Elevated "Start with Windows" task registration now stages its temporary task XML inside a protected Administrators/SYSTEM-only directory (`%ProgramData%\sim-display`) with random filenames and `create_new` instead of `%TEMP%`.
+- **Hardened Batch Hook Validation:** `.bat`/`.cmd` pre-launch and post-exit hooks now reject shell metacharacters across all arguments in addition to the program path.
+- **No Silent Elevated Fallback:** De-elevated game and hook launching no longer falls back to launching child processes as Administrator if Explorer token duplication fails, and strips internal IPC tokens from child environments.
+- **Updater Host Pinning & Hardening:** Pinned update downloads to official GitHub HTTPS hosts with `https_only` redirects, enforced protected Admins+SYSTEM DACLs on elevated staging directories, guarded stale stage cleanup against reparse points, and fixed batch script invocation for usernames containing spaces or special characters.
+- **Win32 ACL Alignment Fix:** Fixed `TOKEN_USER` buffer alignment in `win_acl::SecurityDescriptor::current_user_only` using an 8-byte aligned buffer and native wide-path encoding.
+
+### Display, Tray & Engine Reliability
+
+- **Eliminated Double Display Flicker:** `display::apply` now verifies mode/position commit independently of DPI scale, exact refresh rational, and HDR before retrying, aligns `same_layout` refresh tolerance (`0.1 Hz`) with `display.rs`, removes a redundant exact-refresh pass, and stops synthesizing artificial exact rationals.
+- **High-Bandwidth & DisplayConfig Robustness:** Added an `ERROR_INSUFFICIENT_BUFFER` retry loop to `QueryDisplayConfig`, fixed `synth_target_mode` `u32` overflow on >4.29 GHz pixel clocks (e.g., 8K@120Hz / 4K@240Hz), avoided 600ms HDR stalls on SDR displays, and flushed pending registry changes on `legacy_detach` errors.
+- **Native `.ico` Parsing & Reliable Tray Events:** Replaced `LookupIconIdFromDirectoryEx` misuse on raw `.ico` bytes with a proper `ICONDIR` parser selecting the crisp 32x32 icon, replaced `PostThreadMessageW` forwarding with an event queue so tray messages are never dropped while the popup menu is open, added FFI panic guards, reloaded hotkeys on external config sync, and preserved active display layouts during "Restart as administrator".
+- **Window Matching & Placement Safety:** Title-filtered game window rules no longer fall back to resizing an unrelated window when the target window hasn't opened yet; window placement restoration now verifies PID and window class name to prevent recycled `HWND` teleportation; added `CoreWindow`/`DesktopShellWindow` to fullscreen shell exclusions.
+- **Engine & Recovery Fixes:** Fixed the 15-second unconfirmed-profile rollback timer when the watcher is idle/off and added an in-app **Confirm layout / Revert now** banner; prevented 12h `revert.json` expiry from deleting active recovery files during long sessions; cleaned up stale `revert.json` on no-op/failed applies; made WinEvent foreground notifications run immediately; fixed multi-rule disambiguation by `exe_path`/`window_title` and `rule.id`; ran `pre_launch` hooks asynchronously so emergency restore hotkeys stay responsive; stopped repeated window-rule failure log spam; synchronized log rotation; and acquired `config.lock` during `config::load()`.
+- **Hotkey & Installer Fixes:** Fixed parsing of `+` and `Numpad+` hotkeys (e.g. `Ctrl+Alt++`, `Ctrl+Alt+Numpad+`), improved non-elevated detection of elevated scheduled tasks during startup disable and uninstall, and guarded the uninstall data-deletion prompt during silent uninstalls.
+
+### Performance, GUI & Maintainability
+
+- **Dramatically Lower GUI Idle & Interaction Overhead:** Throttled daemon IPC polling from every mouse/UI frame to 500ms (with instant refresh on mutations), switched Activity log fetching to incremental deltas, added a 30s idle timeout to Named Pipe IPC client threads, eliminated per-drag-frame DisplayConfig queries while adjusting refresh rates, replaced `display::capture()` in window span checks with lightweight GDI `EnumDisplayMonitors`, and stack-buffered `process_full_path()`.
+- **UI Polish & Localization:** Added startup synchronization for tray initialization, replaced silent exit on transient IPC errors with an auto-reconnecting banner, guarded DPI-change resizing while minimized, refreshed `hotkey_draft` on external config reload, fixed dynamic localization of update status messages and untranslated labels, properly gated the `cpu-diag` Cargo feature and truthy env var parsing, and modularized `sim-display-gui` into focused `ipc`, `update_worker`, `monitor_map`, and `main` modules.
+
 ## [0.9.3] - 2026-12-14
 
 ### Exact Refresh Rate Selection (300 Hz vs. 299.95 Hz)

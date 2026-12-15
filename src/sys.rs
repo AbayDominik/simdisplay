@@ -369,21 +369,26 @@ pub fn spawn_de_elevated(
     wait_timeout: Option<std::time::Duration>,
 ) -> Result<()> {
     if is_elevated() {
-        if let Ok(child) = spawn_with_shell_token(program, args, dir, wait_timeout.is_some()) {
-            if let Some(timeout) = wait_timeout {
-                let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
-                unsafe {
-                    let _ = WaitForSingleObject(child, ms);
-                }
-            }
+        let child =
+            spawn_with_shell_token(program, args, dir, wait_timeout.is_some()).map_err(|e| {
+                anyhow!("refusing to launch '{program}' elevated after de-elevation failed: {e:#}")
+            })?;
+        if let Some(timeout) = wait_timeout {
+            let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
             unsafe {
-                let _ = CloseHandle(child);
+                let _ = WaitForSingleObject(child, ms);
             }
-            return Ok(());
         }
+        unsafe {
+            let _ = CloseHandle(child);
+        }
+        return Ok(());
     }
     let mut cmd = Command::new(program);
-    cmd.args(args).creation_flags(0x0800_0000);
+    cmd.args(args).env_remove(IPC_TOKEN_ENV);
+    if wait_timeout.is_some() {
+        cmd.creation_flags(0x0800_0000);
+    }
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -631,6 +636,92 @@ fn xml_escape(s: &str) -> String {
 
 /// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
 /// Not elevated: normal per-user Run entry.
+fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
+    use crate::win_acl::SecurityDescriptor;
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("ProgramData environment variable is not set"))?;
+    let is_reparse = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| {
+                m.file_type().is_symlink()
+                    || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            })
+            .unwrap_or(false)
+    };
+    if is_reparse(&base) {
+        bail!("refusing to stage task XML under reparse point");
+    }
+    let parent = base.join("sim-display");
+    if is_reparse(&parent) {
+        bail!("refusing to stage task XML under reparse point");
+    }
+    let sd = SecurityDescriptor::admins_and_system_only(FILE_ALL_ACCESS.0)?;
+    let wide_parent: Vec<u16> = parent
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = CreateDirectoryW(
+            PCWSTR(wide_parent.as_ptr()),
+            Some(sd.as_security_attributes()),
+        );
+    }
+    if is_reparse(&parent) {
+        bail!("staging parent became a reparse point");
+    }
+    SecurityDescriptor::enforce_admins_and_system_dir(&parent, FILE_ALL_ACCESS.0)?;
+
+    let mut rand = [0u8; 8];
+    unsafe {
+        BCryptGenRandom(None, &mut rand, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .map_err(|e| anyhow!("BCryptGenRandom failed: {e}"))?;
+    }
+    let mut suffix = String::with_capacity(16);
+    for b in rand {
+        let _ = write!(suffix, "{b:02x}");
+    }
+    let xml_path = parent.join(format!(
+        "sim-display-task-{}-{suffix}.xml",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&xml_path)?;
+    file.write_all(utf16_bytes)?;
+    file.flush()?;
+    Ok(xml_path)
+}
+
+fn task_query_state() -> Result<bool> {
+    let out = run_quiet("schtasks", &["/Query", "/TN", TASK])?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if stderr.contains("access is denied") {
+        bail!(
+            "cannot remove the administrator startup task without elevation - restart as administrator and untick again"
+        );
+    }
+    Ok(false)
+}
+
+/// Toggle "start with Windows" cleanly (elevated scheduled task if admin, HKCU Run otherwise).
 pub fn set_startup(enable: bool) -> Result<String> {
     let exe_path = std::env::current_exe()?;
     let exe = exe_path
@@ -685,13 +776,11 @@ pub fn set_startup(enable: bool) -> Result<String> {
 </Task>\r\n",
                 xml_escape(exe)
             );
-            let xml_path =
-                std::env::temp_dir().join(format!("sim-display-task-{}.xml", std::process::id()));
             let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
                 .chain(xml.encode_utf16())
                 .flat_map(|u| u.to_le_bytes())
                 .collect();
-            std::fs::write(&xml_path, utf16_bytes)?;
+            let xml_path = write_elevated_task_xml(&utf16_bytes)?;
             let xml_str = xml_path.to_string_lossy().into_owned();
             let o = run_quiet(
                 "schtasks",
@@ -712,7 +801,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
             Ok("will start with Windows (normal user; restart as admin and re-tick for admin start)".into())
         }
     } else {
-        let had_task = ok("schtasks", &["/Query", "/TN", TASK]);
+        let had_task = task_query_state()?;
         let task_gone = !had_task || ok("schtasks", &["/Delete", "/TN", TASK, "/F"]);
         if !task_gone {
             bail!(
@@ -730,20 +819,38 @@ pub fn process_full_path(pid: u32) -> Option<String> {
     }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 32768];
-        let mut len = buf.len() as u32;
+        let mut stack = [0u16; 512];
+        let mut len = stack.len() as u32;
         let res = QueryFullProcessImageNameW(
             h,
             PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
+            PWSTR(stack.as_mut_ptr()),
             &mut len,
         );
+        if res.is_ok() {
+            let _ = CloseHandle(h);
+            if len == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&stack[..len as usize])
+                .trim()
+                .to_ascii_lowercase();
+            return (!full.is_empty()).then_some(full);
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut big_len = buf.len() as u32;
+        let res2 = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut big_len,
+        );
         let _ = CloseHandle(h);
-        res.ok()?;
-        if len == 0 {
+        res2.ok()?;
+        if big_len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize])
+        let full = String::from_utf16_lossy(&buf[..big_len as usize])
             .trim()
             .to_ascii_lowercase();
         (!full.is_empty()).then_some(full)

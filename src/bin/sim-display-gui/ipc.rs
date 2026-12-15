@@ -1,0 +1,605 @@
+use crate::update_worker::UpdateHandle;
+use serde::{Deserialize, Serialize};
+use sim_display::config::{self, Config};
+use sim_display::engine::{self, Cmd, SharedRef};
+use sim_display::tray;
+use sim_display::win_acl::SecurityDescriptor;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read as _, Write};
+use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+
+const IPC_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Serialize, Deserialize)]
+pub enum IpcCmd {
+    Revert,
+    Isolate(Option<String>),
+    Apply(String),
+    ConfirmProfile(String),
+    ApplyWindow(String),
+    Launch(String),
+}
+
+const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
+
+#[derive(Serialize, Deserialize)]
+pub enum IpcRequest {
+    GetState {
+        include_logs: bool,
+        #[serde(default)]
+        since_log_count: u64,
+    },
+    ModifyConfig(Config),
+    SendCmd(IpcCmd),
+    Log(String),
+    CaptureWindowRect(String),
+    CheckUpdates,
+    InstallUpdate,
+    DismissUpdate,
+    Quit,
+    QuitWithoutRevert,
+}
+
+#[derive(Deserialize)]
+struct AuthenticatedIpcRequest {
+    token: String,
+    req: IpcRequest,
+}
+
+#[derive(Serialize)]
+struct OutgoingIpcRequest<'a> {
+    token: &'a str,
+    req: &'a IpcRequest,
+}
+
+fn generate_ipc_token() -> String {
+    let mut raw = [0u8; 32];
+    unsafe {
+        BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .expect("BCryptGenRandom failed");
+    }
+    let mut token = String::with_capacity(64);
+    for b in raw {
+        let _ = write!(token, "{b:02x}");
+    }
+    token
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn looks_like_http_request(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("GET ")
+        || trimmed.starts_with("POST ")
+        || trimmed.starts_with("HEAD ")
+        || trimmed.starts_with("PUT ")
+        || trimmed.starts_with("DELETE ")
+        || trimmed.starts_with("OPTIONS ")
+        || trimmed.starts_with("PATCH ")
+        || trimmed.starts_with("CONNECT ")
+        || trimmed.starts_with("TRACE ")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub cfg: Config,
+    pub config_saved_revision: u64,
+    pub status: String,
+    pub elevated: bool,
+    pub tray_ok: bool,
+    #[serde(default)]
+    pub pending_confirm: Option<(String, u64)>,
+    pub logs: Option<Vec<String>>,
+    #[serde(default)]
+    pub logs_incremental: bool,
+    pub log_count: u64,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_available_version: Option<String>,
+    pub update_status: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum IpcResponse {
+    State(Box<UiSnapshot>),
+    WindowRect(Result<Option<[i32; 4]>, String>),
+    Ack,
+}
+
+fn build_snapshot(
+    shared: &SharedRef,
+    tray_ok: &AtomicBool,
+    updates: &UpdateHandle,
+    include_logs: bool,
+    since_log_count: u64,
+) -> UiSnapshot {
+    let (
+        cfg,
+        config_saved_revision,
+        status,
+        elevated,
+        pending_confirm,
+        logs,
+        logs_incremental,
+        log_count,
+    ) = {
+        let g = engine::lock(shared);
+        let (logs, logs_incremental) = if include_logs {
+            if since_log_count > 0 && since_log_count <= g.log_count {
+                let delta = (g.log_count - since_log_count) as usize;
+                if delta == 0 {
+                    (Some(Vec::new()), true)
+                } else if delta <= g.log.len() {
+                    let skip = g.log.len() - delta;
+                    (Some(g.log.iter().skip(skip).cloned().collect()), true)
+                } else {
+                    (Some(g.log.iter().cloned().collect()), false)
+                }
+            } else {
+                (Some(g.log.iter().cloned().collect()), false)
+            }
+        } else {
+            (None, false)
+        };
+        let pending_confirm = g.pending_confirm.as_ref().map(|(name, deadline)| {
+            let secs = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            (name.clone(), secs)
+        });
+        (
+            g.cfg.clone(),
+            g.config_saved_revision,
+            g.status.clone(),
+            g.elevated,
+            pending_confirm,
+            logs,
+            logs_incremental,
+            g.log_count,
+        )
+    };
+    let (update_checking, update_installing, update_available_version, update_status) = {
+        let st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.checking,
+            st.installing,
+            st.available.as_ref().map(|r| r.version.clone()),
+            st.status.clone(),
+        )
+    };
+    UiSnapshot {
+        cfg,
+        config_saved_revision,
+        status,
+        elevated,
+        tray_ok: tray_ok.load(Ordering::Acquire),
+        pending_confirm,
+        logs,
+        logs_incremental,
+        log_count,
+        update_checking,
+        update_installing,
+        update_available_version,
+        update_status,
+    }
+}
+
+fn handle_ipc_request(
+    req: IpcRequest,
+    shared: &SharedRef,
+    tray_ok: &Arc<AtomicBool>,
+    updates: &UpdateHandle,
+) -> IpcResponse {
+    match req {
+        IpcRequest::GetState {
+            include_logs,
+            since_log_count,
+        } => IpcResponse::State(Box::new(build_snapshot(
+            shared,
+            tray_ok,
+            updates,
+            include_logs,
+            since_log_count,
+        ))),
+        IpcRequest::ModifyConfig(mut new_cfg) => {
+            new_cfg.normalize();
+            let (cfg_to_save, hotkey_changed, check_enabled, auto_enabled) = {
+                let mut g = engine::lock(shared);
+                let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
+                let check_enabled = !g.cfg.check_updates && new_cfg.check_updates;
+                let auto_enabled = !g.cfg.auto_update && new_cfg.auto_update;
+                g.cfg = new_cfg;
+                g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
+                (g.cfg.clone(), hotkey_changed, check_enabled, auto_enabled)
+            };
+            let save_res = config::save(&cfg_to_save);
+            engine::notify_changed(shared);
+            if let Err(e) = save_res {
+                engine::log(shared, format!("save failed: {e:#}"));
+            }
+            if hotkey_changed {
+                tray::reload_hotkey();
+            }
+            if check_enabled {
+                let (lock, cvar) = &**updates;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.startup_checked = false;
+                cvar.notify_all();
+            } else if auto_enabled {
+                updates.1.notify_all();
+            }
+            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+        }
+        IpcRequest::SendCmd(cmd) => {
+            let engine_cmd = match cmd {
+                IpcCmd::Revert => Cmd::Revert,
+                IpcCmd::Isolate(path) => Cmd::Isolate(path),
+                IpcCmd::Apply(name) => Cmd::Apply(name),
+                IpcCmd::ConfirmProfile(name) => Cmd::ConfirmProfile(name),
+                IpcCmd::ApplyWindow(key) => Cmd::ApplyWindow(key),
+                IpcCmd::Launch(key) => Cmd::Launch(key),
+            };
+            engine::send(shared, engine_cmd);
+            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+        }
+        IpcRequest::Log(msg) => {
+            let sanitized: String = msg
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .collect();
+            engine::log(shared, sanitized);
+            IpcResponse::Ack
+        }
+        IpcRequest::CaptureWindowRect(exe) => {
+            let res = engine::capture_exe_window_rect(&exe).map_err(|e| format!("{e:#}"));
+            IpcResponse::WindowRect(res)
+        }
+        IpcRequest::CheckUpdates => {
+            let (lock, cvar) = &**updates;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.checking && !st.installing {
+                st.check_now = true;
+                cvar.notify_all();
+            }
+            drop(st);
+            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+        }
+        IpcRequest::InstallUpdate => {
+            let (lock, cvar) = &**updates;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.installing {
+                if let Some(rel) = st.available.clone() {
+                    st.install_req = Some((rel, true));
+                    cvar.notify_all();
+                }
+            }
+            drop(st);
+            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+        }
+        IpcRequest::DismissUpdate => {
+            {
+                let mut st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.available = None;
+            }
+            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+        }
+        IpcRequest::Quit => {
+            if tray_ok.load(Ordering::Acquire) {
+                tray::request_quit();
+            } else {
+                engine::revert(shared);
+                std::process::exit(0);
+            }
+            IpcResponse::Ack
+        }
+        IpcRequest::QuitWithoutRevert => {
+            if tray_ok.load(Ordering::Acquire) {
+                tray::request_quit_without_revert();
+            } else {
+                std::process::exit(0);
+            }
+            IpcResponse::Ack
+        }
+    }
+}
+
+fn create_pipe_instance(
+    wide_name: &[u16],
+    sd: &SecurityDescriptor,
+    first: bool,
+) -> Result<HANDLE, u32> {
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide_name.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65536,
+            65536,
+            0,
+            Some(sd.as_security_attributes()),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        Err(unsafe { GetLastError().0 })
+    } else {
+        Ok(handle)
+    }
+}
+
+pub fn start_ipc_server(
+    shared: SharedRef,
+    tray_ok: Arc<AtomicBool>,
+    updates: UpdateHandle,
+) -> anyhow::Result<(String, String)> {
+    let token = generate_ipc_token();
+    let pipe_name = format!(
+        r"\\.\pipe\sim-display-{}-{}",
+        std::process::id(),
+        &token[..16]
+    );
+    let wide_name: Arc<Vec<u16>> =
+        Arc::new(pipe_name.encode_utf16().chain(std::iter::once(0)).collect());
+    let sd = Arc::new(SecurityDescriptor::current_user_only(
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+    )?);
+    let first_pipe = create_pipe_instance(&wide_name, &sd, true)
+        .map_err(|code| anyhow::anyhow!("CreateNamedPipeW failed ({code})"))?;
+    let server_token = Arc::new(token.clone());
+    let active_clients = Arc::new(AtomicUsize::new(0));
+
+    let first_pipe_raw = first_pipe.0 as usize;
+    std::thread::spawn(move || {
+        sim_display::cpu_diag::register_current_thread("ipc-accept");
+        let mut next_pipe = Some(windows::Win32::Foundation::HANDLE(first_pipe_raw as *mut _));
+        loop {
+            let pipe = match next_pipe.take() {
+                Some(h) => h,
+                None => match create_pipe_instance(&wide_name, &sd, false) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                },
+            };
+
+            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                Ok(()) => true,
+                Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
+            };
+            if !connected {
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                continue;
+            }
+
+            let shared = shared.clone();
+            let tray_ok = tray_ok.clone();
+            let updates = updates.clone();
+            if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_IPC_CLIENTS {
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                continue;
+            }
+            active_clients.fetch_add(1, Ordering::AcqRel);
+            let active_clients_guard = active_clients.clone();
+            let expected_token = server_token.clone();
+            let pipe_raw = pipe.0 as usize;
+            std::thread::spawn(move || {
+                struct ClientSlot(Arc<AtomicUsize>);
+                impl Drop for ClientSlot {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _slot = ClientSlot(active_clients_guard);
+                let pipe_handle = HANDLE(pipe_raw as *mut std::ffi::c_void);
+                let file = unsafe { File::from_raw_handle(pipe_raw as RawHandle) };
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                loop {
+                    if reader.buffer().is_empty() {
+                        let idle_deadline = Instant::now() + IPC_CLIENT_IDLE_TIMEOUT;
+                        let mut has_data = false;
+                        while Instant::now() < idle_deadline {
+                            let mut avail = 0u32;
+                            let ok = unsafe {
+                                PeekNamedPipe(pipe_handle, None, 0, None, Some(&mut avail), None)
+                            }
+                            .is_ok();
+                            if !ok {
+                                break;
+                            }
+                            if avail > 0 {
+                                has_data = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        if !has_data {
+                            break;
+                        }
+                    }
+                    line.clear();
+                    let read_res = (&mut reader)
+                        .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                        .read_line(&mut line);
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if looks_like_http_request(trimmed) {
+                        break;
+                    }
+                    let Ok(envelope) = serde_json::from_str::<AuthenticatedIpcRequest>(trimmed)
+                    else {
+                        break;
+                    };
+                    if !constant_time_eq(envelope.token.as_bytes(), expected_token.as_bytes()) {
+                        break;
+                    }
+                    let resp = handle_ipc_request(envelope.req, &shared, &tray_ok, &updates);
+                    let Ok(mut encoded) = serde_json::to_string(&resp) else {
+                        break;
+                    };
+                    encoded.push('\n');
+                    let writer = reader.get_mut();
+                    if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((pipe_name, token))
+}
+
+pub struct IpcClientInner {
+    wide_pipe: Vec<u16>,
+    token: String,
+    conn: Mutex<Option<BufReader<File>>>,
+    pub latest_cfg: Mutex<Config>,
+    pub dirty: AtomicBool,
+}
+
+pub type IpcClient = Arc<IpcClientInner>;
+
+pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
+    let wide_pipe = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    Arc::new(IpcClientInner {
+        wide_pipe,
+        token,
+        conn: Mutex::new(None),
+        latest_cfg: Mutex::new(Config::default()),
+        dirty: AtomicBool::new(false),
+    })
+}
+
+fn connect_pipe_client(wide_pipe: &[u16]) -> Option<BufReader<File>> {
+    if !unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 2000) }.as_bool() {
+        return None;
+    }
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_pipe.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()?;
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        return None;
+    }
+    let file = unsafe { File::from_raw_handle(handle.0 as RawHandle) };
+    Some(BufReader::new(file))
+}
+
+pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
+    let envelope = OutgoingIpcRequest {
+        token: &client.token,
+        req,
+    };
+    let mut encoded = serde_json::to_string(&envelope).ok()?;
+    encoded.push('\n');
+    let mut guard = client.conn.lock().unwrap_or_else(|e| e.into_inner());
+    for _attempt in 0..2 {
+        if guard.is_none() {
+            *guard = connect_pipe_client(&client.wide_pipe);
+        }
+        let reader = guard.as_mut()?;
+        {
+            let writer = reader.get_mut();
+            if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
+                *guard = None;
+                continue;
+            }
+        }
+        let mut line = String::new();
+        let read_res = reader
+            .take((MAX_IPC_LINE_BYTES + 1) as u64)
+            .read_line(&mut line);
+        match read_res {
+            Ok(0) | Err(_) => {
+                *guard = None;
+                continue;
+            }
+            Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => {
+                *guard = None;
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if let Ok(resp) = serde_json::from_str::<IpcResponse>(line.trim()) {
+            return Some(resp);
+        }
+        *guard = None;
+    }
+    None
+}
+
+pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
+    let next_cfg = {
+        let mut cfg = ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut cfg);
+        cfg.clone()
+    };
+    if let Some(IpcResponse::State(snap)) = ipc_call(ipc, &IpcRequest::ModifyConfig(next_cfg)) {
+        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = snap.cfg;
+    }
+    ipc.dirty.store(true, Ordering::Release);
+}
+
+pub fn send_cmd(ipc: &IpcClient, cmd: IpcCmd) {
+    let _ = ipc_call(ipc, &IpcRequest::SendCmd(cmd));
+    ipc.dirty.store(true, Ordering::Release);
+}
+
+pub fn log_msg(ipc: &IpcClient, msg: String) {
+    let _ = ipc_call(ipc, &IpcRequest::Log(msg));
+    ipc.dirty.store(true, Ordering::Release);
+}

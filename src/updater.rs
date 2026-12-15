@@ -242,6 +242,7 @@ mod win {
     use std::fmt::Write as _;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -257,8 +258,27 @@ mod win {
     const NO_WIN: u32 = 0x0800_0000;
 
     fn ensure_https(url: &str) -> Result<()> {
-        if !url.starts_with("https://") {
+        let Some(rest) = url.strip_prefix("https://") else {
             bail!("refusing non-HTTPS update URL");
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            bail!("invalid update URL authority");
+        }
+        let host = authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let allowed = matches!(
+            host.as_str(),
+            "api.github.com"
+                | "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+        ) || host.ends_with(".githubusercontent.com");
+        if !allowed {
+            bail!("refusing update URL for untrusted host '{host}'");
         }
         Ok(())
     }
@@ -288,7 +308,7 @@ mod win {
         Ok(out)
     }
 
-    fn is_reparse_point(path: &Path) -> bool {
+    pub fn is_reparse_point(path: &Path) -> bool {
         std::fs::symlink_metadata(path)
             .map(|m| {
                 m.file_type().is_symlink()
@@ -316,6 +336,7 @@ mod win {
             .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
             .header("Accept", "application/vnd.github+json")
             .config()
+            .https_only(true)
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .call()
@@ -332,6 +353,7 @@ mod win {
             .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
             .header("Accept", "application/vnd.github+json")
             .config()
+            .https_only(true)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         if let Some(tag) = etag {
@@ -357,6 +379,7 @@ mod win {
         let mut resp = ureq::get(url)
             .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
             .config()
+            .https_only(true)
             .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .call()
@@ -443,8 +466,7 @@ mod win {
         };
         let wide_parent: Vec<u16> = parent
             .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
+            .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         unsafe {
@@ -457,7 +479,7 @@ mod win {
             bail!("staging parent became a reparse point {}", parent.display());
         }
         if elevated {
-            SecurityDescriptor::verify_admins_or_system_owner(&parent)?;
+            SecurityDescriptor::enforce_admins_and_system_dir(&parent, FILE_ALL_ACCESS.0)?;
         }
         let suffix = random_hex_suffix()?;
         let stage = parent.join(format!(
@@ -466,8 +488,7 @@ mod win {
         ));
         let wide_stage: Vec<u16> = stage
             .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
+            .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         unsafe {
@@ -504,13 +525,14 @@ mod win {
              \"%UPD_FILE%\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
              goto cleanup\r\n\
              :timeout_err\r\n\
-             echo Timed out waiting for Sim Display to exit before update.>>\"%LOCALAPPDATA%\\sim-display\\log.txt\"\r\n\
+             echo Timed out waiting for Sim Display to exit before update.>>\"%APPDATA%\\sim-display\\log.txt\"\r\n\
              :cleanup\r\n\
              if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
-             rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
+             start /B \"\" cmd.exe /C \"ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"\"%UPD_STAGE%\"\" >NUL 2>&1\"\r\n";
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
-            .args(["/C", &cmd.to_string_lossy()])
+            .args(["/C", "call \"%UPD_SCRIPT%\""])
+            .env("UPD_SCRIPT", &cmd)
             .env("UPD_FILE", setup)
             .env("UPD_SHA", expected_sha)
             .env("UPD_EXE", &exe)
@@ -565,13 +587,14 @@ mod win {
          for %%F in (sim-display-gui.exe sim-display.exe README.md LICENSE) do if exist \"%UPD_BACKUP%\\%%F\" move /Y \"%UPD_BACKUP%\\%%F\" \"%UPD_DEST%\\%%F\" >NUL 2>&1\r\n\
          goto abort\r\n\
          :timeout_err\r\n\
-         echo Timed out waiting for Sim Display to exit before portable update.>>\"%LOCALAPPDATA%\\sim-display\\log.txt\"\r\n\
+         echo Timed out waiting for Sim Display to exit before portable update.>>\"%APPDATA%\\sim-display\\log.txt\"\r\n\
          :abort\r\n\
          if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
-         rmdir /S /Q \"%UPD_STAGE%\" >NUL 2>&1\r\n";
+         start /B \"\" cmd.exe /C \"ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"\"%UPD_STAGE%\"\" >NUL 2>&1\"\r\n";
         std::fs::write(&cmd, script)?;
         Command::new("cmd.exe")
-            .args(["/C", &cmd.to_string_lossy()])
+            .args(["/C", "call \"%UPD_SCRIPT%\""])
+            .env("UPD_SCRIPT", &cmd)
             .env("UPD_FILE", zip)
             .env("UPD_SHA", expected_sha)
             .env("UPD_EXT", &ext)
@@ -598,10 +621,19 @@ pub fn cleanup_stale_stage_dirs() {
         roots.push(PathBuf::from(pd).join("sim-display"));
     }
     for root in roots {
+        #[cfg(windows)]
+        if win::is_reparse_point(&root) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
         for entry in entries.flatten() {
+            let path = entry.path();
+            #[cfg(windows)]
+            if win::is_reparse_point(&path) {
+                continue;
+            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.starts_with("update-") && !name_str.contains(&current_pid_tag) {
@@ -612,7 +644,7 @@ pub fn cleanup_stale_stage_dirs() {
                     .and_then(|t| t.elapsed().ok())
                     .is_none_or(|age| age > std::time::Duration::from_secs(600));
                 if old_enough {
-                    let _ = std::fs::remove_dir_all(entry.path());
+                    let _ = std::fs::remove_dir_all(&path);
                 }
             }
         }

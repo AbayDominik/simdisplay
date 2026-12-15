@@ -68,6 +68,10 @@ jobs:
           if ($manifest -notmatch "version=`"$([regex]::Escape($version))\.0`"") {
             throw "assets/app.manifest assemblyIdentity version must match $version.0"
           }
+          $iss = Get-Content "setup.iss" -Raw
+          if ($iss -notmatch "#define AppVersion `"$([regex]::Escape($version))`"") {
+            throw "setup.iss AppVersion must match $version"
+          }
       - run: cargo deny check
       - run: cargo fmt --all -- --check
       - run: cargo test --all-features

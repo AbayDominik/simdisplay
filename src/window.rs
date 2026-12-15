@@ -1,10 +1,12 @@
 //! Game window selection and resizing helpers.
 use crate::config::{Rule, WindowRule};
-use crate::{display, layout};
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct Search<'a> {
@@ -20,7 +22,7 @@ fn window_title_matches(hwnd: HWND, needle_lower: &str) -> bool {
     if n <= 0 {
         return false;
     }
-    let title = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+    let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
     title.contains(needle_lower)
 }
 
@@ -83,7 +85,7 @@ pub fn process_has_window_title(pid: u32, needle: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let needle_lower = trimmed.to_ascii_lowercase();
+    let needle_lower = trimmed.to_lowercase();
     let mut probe = TitleProbe {
         pid,
         needle_lower: &needle_lower,
@@ -102,7 +104,7 @@ pub fn find_main_window_matching(pid: u32, title_filter: Option<&str>) -> Option
     let normalized = title_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
     let mut s = Search {
         pid,
         title_filter: normalized.as_deref(),
@@ -112,7 +114,11 @@ pub fn find_main_window_matching(pid: u32, title_filter: Option<&str>) -> Option
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut s as *mut Search<'_> as isize));
     }
-    s.best_matching.or(s.best_any).map(|(h, _)| h)
+    if normalized.is_some() {
+        s.best_matching.map(|(h, _)| h)
+    } else {
+        s.best_any.map(|(h, _)| h)
+    }
 }
 
 pub fn find_main_window(pid: u32) -> Option<HWND> {
@@ -131,9 +137,51 @@ pub fn capture_window_rect(pid: u32) -> Option<[i32; 4]> {
     Some([r.left, r.top, w, h])
 }
 
-/// Bounding box of all monitors, as (x, y, w, h).
+unsafe extern "system" fn monitor_bounds_cb(
+    hmon: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let bounds = &mut *(lparam.0 as *mut Option<(i64, i64, i64, i64)>);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let r = mi.rcMonitor;
+        let (l, t, ri, b) = (
+            i64::from(r.left),
+            i64::from(r.top),
+            i64::from(r.right),
+            i64::from(r.bottom),
+        );
+        *bounds = Some(match *bounds {
+            Some((x0, y0, x1, y1)) => (x0.min(l), y0.min(t), x1.max(ri), y1.max(b)),
+            None => (l, t, ri, b),
+        });
+    }
+    TRUE
+}
+
+/// Lightweight GDI bounding box of all active monitors, as (x, y, w, h).
 fn span_all() -> Result<(i32, i32, i32, i32)> {
-    layout::bounding_box(&display::capture()?).context("no monitors")
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_bounds_cb),
+            LPARAM(&mut bounds as *mut Option<(i64, i64, i64, i64)> as isize),
+        );
+    }
+    let (x0, y0, x1, y1) = bounds.context("no monitors")?;
+    Ok((
+        i32::try_from(x0).context("monitor left coordinate overflows")?,
+        i32::try_from(y0).context("monitor top coordinate overflows")?,
+        i32::try_from(x1 - x0).context("monitor span width overflows")?,
+        i32::try_from(y1 - y0).context("monitor span height overflows")?,
+    ))
 }
 
 unsafe fn restore_window_frame(hwnd: HWND, style: isize, ex_style: isize) -> Result<()> {
@@ -215,6 +263,9 @@ fn apply_with_title(pid: u32, rule: &WindowRule, title_filter: Option<&str>) -> 
             .context("could not read the original game window placement")?;
         let original_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let original_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         if rule.borderless {
             let strip = (WS_CAPTION.0
                 | WS_THICKFRAME.0
@@ -249,9 +300,6 @@ fn apply_with_title(pid: u32, rule: &WindowRule, title_filter: Option<&str>) -> 
                 }
                 bail!("could not remove the game window frame");
             }
-        }
-        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         if let Err(position_error) = SetWindowPos(
             hwnd,
