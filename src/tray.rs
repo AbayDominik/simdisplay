@@ -938,7 +938,21 @@ mod tests {
     fn select_ico_image_picks_32x32_entry_and_handles_invalid_bytes() {
         const ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
         let slice = select_ico_image(ICO_BYTES, 32).expect("32x32 entry should exist");
-        assert_eq!(slice.len(), 1349);
+        // 40-byte BITMAPINFOHEADER + 32*32*4 XOR BGRA + 32*4 AND mask = 4264 bytes
+        assert_eq!(slice.len(), 4264);
+        assert_eq!(
+            u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+            40
+        );
+        assert_eq!(
+            i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+            32
+        );
+        assert_eq!(
+            i32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+            64
+        );
+        assert_eq!(u16::from_le_bytes([slice[14], slice[15]]), 32);
         assert!(select_ico_image(&[], 32).is_none());
         assert!(select_ico_image(&[0, 0, 2, 0, 1, 0], 32).is_none());
     }

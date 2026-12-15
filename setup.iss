@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "0.9.6"
+#define AppVersion "0.9.7"
 #endif
 
 #define AppName "Sim Display"
@@ -7,11 +7,23 @@
 
 [Setup]
 SetupIconFile=assets\icon.ico
+WizardImageFile=assets\wizard-sidebar.bmp
+WizardSmallImageFile=assets\wizard-small.bmp
+WizardImageStretch=yes
+DisableWelcomePage=no
 AppId={{F30E6179-5A4D-44B7-ACDF-4F180E8C33CB}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL=https://github.com/AbayDominik/simdisplay
+AppSupportURL=https://github.com/AbayDominik/simdisplay/issues
+AppUpdatesURL=https://github.com/AbayDominik/simdisplay/releases
+VersionInfoVersion={#AppVersion}.0
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription=Sim Display Setup
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCopyright=Copyright (C) 2026 AbayDominik (GPL-3.0-only)
 AppMutex=Local\SimDisplayGui
 DefaultDirName={localappdata}\Programs\Sim Display
 DefaultGroupName={#AppName}
@@ -28,7 +40,7 @@ OutputBaseFilename=sim-display-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\sim-display-gui.exe
+UninstallDisplayIcon={app}\sim-display-gui.exe,0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -45,8 +57,8 @@ Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Sim Display"; Filename: "{app}\sim-display-gui.exe"
-Name: "{autodesktop}\Sim Display"; Filename: "{app}\sim-display-gui.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Sim Display"; Filename: "{app}\sim-display-gui.exe"; IconFilename: "{app}\sim-display-gui.exe"; IconIndex: 0
+Name: "{autodesktop}\Sim Display"; Filename: "{app}\sim-display-gui.exe"; IconFilename: "{app}\sim-display-gui.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SimDisplay"; ValueData: """{app}\sim-display-gui.exe"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
