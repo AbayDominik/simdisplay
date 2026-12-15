@@ -126,6 +126,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                     st.install_req = Some((rel, sys::has_ui_window()));
                     continue;
                 }
+                let _ = sys::trim_working_set();
             }
 
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());

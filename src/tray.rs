@@ -637,7 +637,8 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
         WATCH_ITEM => {
             let result = {
                 let mut shared = engine::lock(sh);
-                shared.cfg.watcher_enabled = !shared.cfg.watcher_enabled;
+                let cfg = Arc::make_mut(&mut shared.cfg);
+                cfg.watcher_enabled = !cfg.watcher_enabled;
                 shared.config_saved_revision = shared.config_saved_revision.wrapping_add(1);
                 config::save(&shared.cfg)
             };
@@ -753,7 +754,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                     },
                     TrayEvent::OpenGui => sys::open_ui_window(&ui_pipe, None),
                     TrayEvent::SyncConfig => {
-                        engine::notify_changed(&sh);
+                        engine::request_config_sync(&sh);
                         apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
                         refresh_tooltip(
                             &mut data,

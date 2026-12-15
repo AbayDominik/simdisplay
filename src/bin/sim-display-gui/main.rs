@@ -174,16 +174,17 @@ impl App {
             }
         };
         let rect = default_window_rect(&monitors);
-        let hotkey_draft = initial.cfg.restore_hotkey.clone();
+        let initial_cfg = initial.cfg.unwrap_or_default();
+        let hotkey_draft = initial_cfg.restore_hotkey.clone();
         let last_synced_hotkey = hotkey_draft.clone();
-        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = initial.cfg.clone();
+        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = initial_cfg.clone();
         App {
             ipc_failures: 0,
             last_sync: Instant::now(),
             last_page: Page::Overview,
             ipc,
             tray_ok: initial.tray_ok,
-            cached_cfg: initial.cfg,
+            cached_cfg: initial_cfg,
             cached_cfg_rev: initial.config_saved_revision,
             cached_status: initial.status,
             elevated: initial.elevated,
@@ -246,20 +247,22 @@ impl App {
         self.tray_ok = snap.tray_ok;
         self.elevated = snap.elevated;
         self.pending_confirm = snap.pending_confirm;
-        if snap.config_saved_revision != self.cached_cfg_rev {
-            if snap.cfg.restore_hotkey != self.last_synced_hotkey
-                && self.hotkey_draft == self.last_synced_hotkey
-            {
-                self.hotkey_draft = snap.cfg.restore_hotkey.clone();
+        if let Some(cfg) = snap.cfg {
+            if snap.config_saved_revision != self.cached_cfg_rev {
+                if cfg.restore_hotkey != self.last_synced_hotkey
+                    && self.hotkey_draft == self.last_synced_hotkey
+                {
+                    self.hotkey_draft = cfg.restore_hotkey.clone();
+                }
+                self.last_synced_hotkey = cfg.restore_hotkey.clone();
+                self.cached_cfg = cfg.clone();
+                self.cached_cfg_rev = snap.config_saved_revision;
+                *self
+                    .ipc
+                    .latest_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = cfg;
             }
-            self.last_synced_hotkey = snap.cfg.restore_hotkey.clone();
-            self.cached_cfg = snap.cfg.clone();
-            self.cached_cfg_rev = snap.config_saved_revision;
-            *self
-                .ipc
-                .latest_cfg
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = snap.cfg;
         }
         if self.cached_status != snap.status {
             self.cached_status = snap.status;
@@ -294,6 +297,7 @@ impl App {
             &IpcRequest::GetState {
                 include_logs,
                 since_log_count,
+                since_cfg_rev: Some(self.cached_cfg_rev),
             },
         ) {
             Some(IpcResponse::State(snap)) => {
@@ -2649,6 +2653,7 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
         &IpcRequest::GetState {
             include_logs: false,
             since_log_count: 0,
+            since_cfg_rev: None,
         },
     ) else {
         return Ok(());

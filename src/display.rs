@@ -289,18 +289,19 @@ struct ExactDriverTarget {
 /// Finds a driver-provided timing at exactly w x h whose refresh is within 0.01 Hz of
 /// `target_hz`. Never returns a timing from a different resolution (that is what made
 /// 1080p get sent as a 1440p signal and GPU-upscaled).
-fn find_driver_target_for_hz(
+fn find_driver_target_in_all(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
     target_adapter: LUID,
     target_id: u32,
     w: u32,
     h: u32,
     target_hz: u32,
 ) -> Option<ExactDriverTarget> {
-    let (paths, modes) = query_all_paths().ok()?;
     let target_f = f64::from(target_hz);
     let mut best: Option<(ExactDriverTarget, f64)> = None;
 
-    for p in &paths {
+    for p in paths {
         if !same_target(p, target_adapter, target_id) {
             continue;
         }
@@ -335,6 +336,17 @@ fn find_driver_target_for_hz(
     }
 
     best.map(|(c, _)| c)
+}
+
+fn find_driver_target_for_hz(
+    target_adapter: LUID,
+    target_id: u32,
+    w: u32,
+    h: u32,
+    target_hz: u32,
+) -> Option<ExactDriverTarget> {
+    let (paths, modes) = query_all_paths().ok()?;
+    find_driver_target_in_all(&paths, &modes, target_adapter, target_id, w, h, target_hz)
 }
 
 /// Tries to get the monitor onto (about) `hz` while keeping the signal at its real
@@ -418,6 +430,110 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
     false
 }
 
+/// Batch exact-refresh retiming for all monitors in `plan` into a single `SetDisplayConfig`
+/// call, falling back per-monitor only for any display that did not settle.
+fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
+    let Ok((base_paths, base_modes)) = query_paths() else {
+        return;
+    };
+    let mut needing: Vec<(&Active, &MonitorState, u32, f64)> = Vec::new();
+    for &(m, t, _, hz) in plan {
+        if hz == 0 {
+            continue;
+        }
+        let min_hz = f64::from(hz) - HZ_TOLERANCE;
+        let already_exact =
+            active_target_hz(&base_paths, &base_modes, m.target_adapter, m.target_id) >= min_hz
+                && active_target_size(&base_paths, &base_modes, m.target_adapter, m.target_id)
+                    .is_some_and(|(w, h)| mode_dimensions_match(w, h, t.width, t.height));
+        if !already_exact {
+            needing.push((m, t, hz, min_hz));
+        }
+    }
+    if needing.is_empty() {
+        return;
+    }
+
+    let all_cached = query_all_paths().ok();
+    let mut batched_modes: Vec<(&Active, &MonitorState, u32, f64, DISPLAYCONFIG_TARGET_MODE)> =
+        Vec::new();
+    for &(m, t, hz, min_hz) in &needing {
+        let supported = supported_refresh(&m.gdi, t.width, t.height);
+        if !supported.iter().any(|&r| r.abs_diff(hz) <= 1) {
+            continue;
+        }
+        let driver_tm = all_cached.as_ref().and_then(|(ap, am)| {
+            find_driver_target_in_all(ap, am, m.target_adapter, m.target_id, t.width, t.height, hz)
+                .map(|dt| dt.target_mode)
+        });
+        let tm = driver_tm.or_else(|| {
+            base_paths
+                .iter()
+                .find(|p| same_target(p, m.target_adapter, m.target_id))
+                .and_then(target_mode_index)
+                .and_then(|i| base_modes.get(i))
+                .filter(|x| x.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+                .map(|x| synth_target_mode(unsafe { x.Anonymous.targetMode }, hz, 1))
+        });
+        if let Some(tm) = tm {
+            batched_modes.push((m, t, hz, min_hz, tm));
+        }
+    }
+
+    if !batched_modes.is_empty() {
+        let virt = sdc_virtual_flags(&base_paths);
+        for extra in [
+            SDC_SAVE_TO_DATABASE,
+            SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES,
+        ] {
+            let flags = SET_DISPLAY_CONFIG_FLAGS(
+                SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | extra.0 | virt,
+            );
+            let mut paths = base_paths.clone();
+            let mut modes = base_modes.clone();
+            let mut touched_any = false;
+            for &(m, _, _, _, tm) in &batched_modes {
+                let rate = tm.targetVideoSignalInfo.vSyncFreq;
+                for p in &mut paths {
+                    if !same_target(p, m.target_adapter, m.target_id) {
+                        continue;
+                    }
+                    p.targetInfo.refreshRate = rate;
+                    if let Some(mode) = target_mode_index(p).and_then(|i| modes.get_mut(i)) {
+                        if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+                            mode.Anonymous.targetMode = tm;
+                            touched_any = true;
+                        }
+                    }
+                }
+            }
+            if !touched_any {
+                continue;
+            }
+            let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+            if r == 0 {
+                if let Ok((live_p, live_m)) = query_paths() {
+                    let all_ok = batched_modes.iter().all(|&(m, t, _, min_hz, _)| {
+                        active_target_hz(&live_p, &live_m, m.target_adapter, m.target_id) >= min_hz
+                            && active_target_size(&live_p, &live_m, m.target_adapter, m.target_id)
+                                .is_some_and(|(w, h)| {
+                                    mode_dimensions_match(w, h, t.width, t.height)
+                                })
+                    });
+                    if all_ok {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback per monitor only for displays that still haven't settled.
+    for &(m, t, hz, _) in &needing {
+        force_exact_rate(m, t, hz);
+    }
+}
+
 /// (gdi name, stable monitor device path, friendly name) for a path.
 fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
     unsafe {
@@ -449,7 +565,8 @@ fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
     }
 }
 
-fn get_hdr_state(adapter_id: LUID, target_id: u32) -> Option<bool> {
+/// Returns `(advanced_color_supported, advanced_color_enabled)` in a single Win32 call.
+fn get_hdr_info(adapter_id: LUID, target_id: u32) -> Option<(bool, bool)> {
     unsafe {
         let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -461,33 +578,20 @@ fn get_hdr_state(adapter_id: LUID, target_id: u32) -> Option<bool> {
             ..zeroed()
         };
         if DisplayConfigGetDeviceInfo(&mut info.header) == 0 {
+            let supported = (info.Anonymous.value & 0x1) != 0;
             let enabled = (info.Anonymous.value & 0x2) != 0;
-            Some(enabled)
+            Some((supported, enabled))
         } else {
             None
         }
     }
 }
 
-fn hdr_is_supported(adapter_id: LUID, target_id: u32) -> bool {
-    unsafe {
-        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-                adapterId: adapter_id,
-                id: target_id,
-            },
-            ..zeroed()
-        };
-        DisplayConfigGetDeviceInfo(&mut info.header) == 0 && (info.Anonymous.value & 0x1) != 0
-    }
+fn get_hdr_state(adapter_id: LUID, target_id: u32) -> Option<bool> {
+    get_hdr_info(adapter_id, target_id).map(|(_, enabled)| enabled)
 }
 
-fn set_hdr_state(adapter_id: LUID, target_id: u32, enable: bool) -> bool {
-    if !hdr_is_supported(adapter_id, target_id) {
-        return false;
-    }
+fn set_hdr_state_unchecked(adapter_id: LUID, target_id: u32, enable: bool) -> bool {
     unsafe {
         let mut req = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -505,26 +609,37 @@ fn set_hdr_state(adapter_id: LUID, target_id: u32, enable: bool) -> bool {
     }
 }
 
-pub fn set_hdr_for_all(enable: bool) -> Result<()> {
-    let (paths, _) = query_paths()?;
-    for p in &paths {
-        if get_hdr_state(p.targetInfo.adapterId, p.targetInfo.id) != Some(enable)
-            && set_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable)
-        {
-            wait_for_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable);
-        }
+fn wait_for_hdr_states(pending: &[(LUID, u32, bool)]) {
+    if pending.is_empty() {
+        return;
     }
-    Ok(())
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        if pending.iter().all(|&(adapter, target_id, expected)| {
+            get_hdr_state(adapter, target_id) == Some(expected)
+        }) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
-fn wait_for_hdr_state(adapter: LUID, target_id: u32, expected: bool) -> bool {
-    for _ in 0..6 {
-        if get_hdr_state(adapter, target_id) == Some(expected) {
-            return true;
+pub fn set_hdr_for_all(enable: bool) -> Result<()> {
+    let (paths, _) = query_paths()?;
+    let mut toggled = Vec::new();
+    for p in &paths {
+        let (adapter, target_id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        if let Some((true, cur_enabled)) = get_hdr_info(adapter, target_id) {
+            if cur_enabled != enable && set_hdr_state_unchecked(adapter, target_id, enable) {
+                toggled.push((adapter, target_id, enable));
+            }
         }
-        thread::sleep(Duration::from_millis(100));
     }
-    get_hdr_state(adapter, target_id) == Some(expected)
+    wait_for_hdr_states(&toggled);
+    Ok(())
 }
 
 /// Active (non-clone) displays with their GDI name, stable device path and position.
@@ -579,10 +694,9 @@ pub fn enumerate() -> Result<Vec<Active>> {
     Ok(out)
 }
 
-/// Snapshot of the current layout, sorted left to right.
-pub fn capture() -> Result<Vec<MonitorState>> {
-    let mut v = Vec::new();
-    for m in enumerate()? {
+fn capture_from_active(active: &[Active], include_dpi_and_hdr: bool) -> Result<Vec<MonitorState>> {
+    let mut v = Vec::with_capacity(active.len());
+    for m in active {
         let mut dm: DEVMODEW = unsafe { zeroed() };
         dm.dmSize = size_of::<DEVMODEW>() as u16;
         let ok = with_wide(&m.gdi, |name| unsafe {
@@ -600,10 +714,18 @@ pub fn capture() -> Result<Vec<MonitorState>> {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
             refresh: dm.dmDisplayFrequency,
-            scale: dpi::try_get_scale(m.adapter, m.source_id).unwrap_or(0),
+            scale: if include_dpi_and_hdr {
+                dpi::try_get_scale(m.adapter, m.source_id).unwrap_or(0)
+            } else {
+                0
+            },
             refresh_exact: Some((m.refresh_numerator, m.refresh_denominator)),
             orientation: unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 },
-            hdr: get_hdr_state(m.target_adapter, m.target_id),
+            hdr: if include_dpi_and_hdr {
+                get_hdr_state(m.target_adapter, m.target_id)
+            } else {
+                None
+            },
         });
     }
     if v.is_empty() {
@@ -611,6 +733,12 @@ pub fn capture() -> Result<Vec<MonitorState>> {
     }
     v.sort_by_key(|m| m.x);
     Ok(v)
+}
+
+/// Snapshot of the current layout, sorted left to right.
+pub fn capture() -> Result<Vec<MonitorState>> {
+    let active = enumerate()?;
+    capture_from_active(&active, true)
 }
 
 fn mode_dimensions_match(mode_w: u32, mode_h: u32, target_w: u32, target_h: u32) -> bool {
@@ -749,10 +877,18 @@ fn queue_mode(m: &Active, t: &MonitorState, is_primary: bool, hz: u32) -> DISP_C
     })
 }
 
-fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> Result<()> {
+fn apply_inner(
+    profile: &Profile,
+    ignore_missing: bool,
+    force_commit: bool,
+    initial_active: Option<Vec<Active>>,
+) -> Result<()> {
     let (mut wanted_monitors, mut primary_idx) =
         layout::normalize_primary_origin(&profile.monitors)?;
-    let mut cur = enumerate()?;
+    let mut cur = match initial_active {
+        Some(active) => active,
+        None => enumerate()?,
+    };
     if resolve_monitors(&cur, &wanted_monitors)
         .iter()
         .any(Option::is_none)
@@ -894,66 +1030,69 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                     .all(Option::is_some)
         });
 
-        // Verify live resolution/position/orientation after commit (ignoring DPI scale,
-        // exact refresh rational, and HDR which are applied in steps 2b and 3); if an
-        // exclusive-fullscreen game finished releasing late and reset the mode, re-commit once.
-        if let Ok(live) = capture() {
-            if !layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
-                thread::sleep(Duration::from_millis(200));
-                for (m, t, is_primary, target_hz) in &plan {
-                    let _ = queue_mode(m, t, *is_primary, *target_hz);
+        // Verify live resolution/position/orientation after commit (skipping DPI & HDR
+        // queries which are applied in step 3); if an exclusive-fullscreen game finished
+        // releasing late and reset the mode, re-commit once.
+        if let Ok(live_active) = enumerate() {
+            if let Ok(live) = capture_from_active(&live_active, false) {
+                if !layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
+                    thread::sleep(Duration::from_millis(200));
+                    for (m, t, is_primary, target_hz) in &plan {
+                        let _ = queue_mode(m, t, *is_primary, *target_hz);
+                    }
+                    let _ = unsafe {
+                        ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
+                    };
+                    wait_until_displays(Duration::from_millis(2000), |active| {
+                        active.len() == wanted_monitors.len()
+                            && resolve_monitors(active, &wanted_monitors)
+                                .iter()
+                                .all(Option::is_some)
+                    });
                 }
-                let _ = unsafe {
-                    ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
-                };
-                wait_until_displays(Duration::from_millis(2000), |active| {
-                    active.len() == wanted_monitors.len()
-                        && resolve_monitors(active, &wanted_monitors)
-                            .iter()
-                            .all(Option::is_some)
-                });
             }
         }
     }
 
-    // 2b) get as close to the exact refresh (e.g. 300.00 Hz vs 299.95 Hz) as the driver
-    // allows, without ever switching the monitor to a timing from another resolution.
-    for (m, t, _, target_hz) in &plan {
-        force_exact_rate(m, t, *target_hz);
-    }
+    // 2b) Batch exact refresh-rate retiming across all monitors into one SetDisplayConfig call.
+    force_exact_rates_batched(&plan);
 
-    // 3) best-effort DPI scaling & HDR state after resolutions are live
-    if let Ok(cur) = enumerate() {
-        let resolved_after = resolve_monitors(&cur, &wanted_monitors);
+    // 3) best-effort DPI scaling & parallel HDR state settlement after resolutions are live
+    if let Ok(cur_after) = enumerate() {
+        let resolved_after = resolve_monitors(&cur_after, &wanted_monitors);
+        let mut toggled_hdr = Vec::new();
         for (t, slot) in wanted_monitors.iter().zip(resolved_after.iter()) {
             if let Some(mi) = *slot {
-                let m = &cur[mi];
+                let m = &cur_after[mi];
                 if t.scale > 0 {
                     if let Err(e) = dpi::set_scale(m.adapter, m.source_id, t.scale) {
                         eprintln!("DPI scale {}% failed for {}: {e:#}", t.scale, t.name);
                     }
                 }
                 if let Some(want_hdr) = t.hdr {
-                    if get_hdr_state(m.target_adapter, m.target_id) != Some(want_hdr)
-                        && set_hdr_state(m.target_adapter, m.target_id, want_hdr)
-                        && !wait_for_hdr_state(m.target_adapter, m.target_id, want_hdr)
-                    {
-                        eprintln!("HDR change to {want_hdr} did not settle for {}", t.name);
+                    if let Some((true, cur_hdr)) = get_hdr_info(m.target_adapter, m.target_id) {
+                        if cur_hdr != want_hdr
+                            && set_hdr_state_unchecked(m.target_adapter, m.target_id, want_hdr)
+                        {
+                            toggled_hdr.push((m.target_adapter, m.target_id, want_hdr));
+                        }
                     }
                 }
             }
         }
+        wait_for_hdr_states(&toggled_hdr);
     }
     Ok(())
 }
 
 fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
-    let before = capture()?;
+    let before_active = enumerate()?;
+    let before = capture_from_active(&before_active, true)?;
     let (normalized, _) = layout::normalize_primary_origin(&profile.monitors)?;
     if layout::same_layout(&before, &normalized) {
         return Ok(false);
     }
-    match apply_inner(profile, ignore_missing, false) {
+    match apply_inner(profile, ignore_missing, false, Some(before_active)) {
         Ok(()) => Ok(true),
         Err(e) => {
             if let Err(rollback) = apply_inner(
@@ -964,6 +1103,7 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
                 },
                 true,
                 true,
+                None,
             ) {
                 let _ = enable_all();
                 return Err(e.context(format!("rollback also failed: {rollback:#}")));

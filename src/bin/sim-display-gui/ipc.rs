@@ -2,8 +2,8 @@ use crate::update_worker::UpdateHandle;
 use serde::{Deserialize, Serialize};
 use sim_display::config::{self, Config};
 use sim_display::engine::{self, Cmd, SharedRef};
-use sim_display::tray;
 use sim_display::win_acl::SecurityDescriptor;
+use sim_display::{sys, tray};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Write};
@@ -13,20 +13,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const IPC_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 pub enum IpcCmd {
@@ -47,6 +50,8 @@ pub enum IpcRequest {
         include_logs: bool,
         #[serde(default)]
         since_log_count: u64,
+        #[serde(default)]
+        since_cfg_rev: Option<u64>,
     },
     ModifyConfig(Config),
     SendCmd(IpcCmd),
@@ -111,7 +116,8 @@ fn looks_like_http_request(line: &str) -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UiSnapshot {
-    pub cfg: Config,
+    #[serde(default)]
+    pub cfg: Option<Config>,
     pub config_saved_revision: u64,
     pub status: String,
     pub elevated: bool,
@@ -141,6 +147,7 @@ fn build_snapshot(
     updates: &UpdateHandle,
     include_logs: bool,
     since_log_count: u64,
+    since_cfg_rev: Option<u64>,
 ) -> UiSnapshot {
     let (
         cfg,
@@ -153,6 +160,11 @@ fn build_snapshot(
         log_count,
     ) = {
         let g = engine::lock(shared);
+        let cfg = if since_cfg_rev == Some(g.config_saved_revision) {
+            None
+        } else {
+            Some((*g.cfg).clone())
+        };
         let (logs, logs_incremental) = if include_logs {
             if since_log_count > 0 && since_log_count <= g.log_count {
                 let delta = (g.log_count - since_log_count) as usize;
@@ -178,7 +190,7 @@ fn build_snapshot(
             (name.clone(), secs)
         });
         (
-            g.cfg.clone(),
+            cfg,
             g.config_saved_revision,
             g.status.clone(),
             g.elevated,
@@ -224,12 +236,14 @@ fn handle_ipc_request(
         IpcRequest::GetState {
             include_logs,
             since_log_count,
+            since_cfg_rev,
         } => IpcResponse::State(Box::new(build_snapshot(
             shared,
             tray_ok,
             updates,
             include_logs,
             since_log_count,
+            since_cfg_rev,
         ))),
         IpcRequest::ModifyConfig(mut new_cfg) => {
             new_cfg.normalize();
@@ -238,9 +252,10 @@ fn handle_ipc_request(
                 let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
                 let check_enabled = !g.cfg.check_updates && new_cfg.check_updates;
                 let auto_enabled = !g.cfg.auto_update && new_cfg.auto_update;
-                g.cfg = new_cfg;
+                let arc_cfg = Arc::new(new_cfg);
+                g.cfg = Arc::clone(&arc_cfg);
                 g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                (g.cfg.clone(), hotkey_changed, check_enabled, auto_enabled)
+                (arc_cfg, hotkey_changed, check_enabled, auto_enabled)
             };
             let save_res = config::save(&cfg_to_save);
             engine::notify_changed(shared);
@@ -258,7 +273,9 @@ fn handle_ipc_request(
             } else if auto_enabled {
                 updates.1.notify_all();
             }
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+            IpcResponse::State(Box::new(build_snapshot(
+                shared, tray_ok, updates, false, 0, None,
+            )))
         }
         IpcRequest::SendCmd(cmd) => {
             let engine_cmd = match cmd {
@@ -270,7 +287,9 @@ fn handle_ipc_request(
                 IpcCmd::Launch(key) => Cmd::Launch(key),
             };
             engine::send(shared, engine_cmd);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+            IpcResponse::State(Box::new(build_snapshot(
+                shared, tray_ok, updates, false, 0, None,
+            )))
         }
         IpcRequest::Log(msg) => {
             let sanitized: String = msg
@@ -293,7 +312,9 @@ fn handle_ipc_request(
                 cvar.notify_all();
             }
             drop(st);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+            IpcResponse::State(Box::new(build_snapshot(
+                shared, tray_ok, updates, false, 0, None,
+            )))
         }
         IpcRequest::InstallUpdate => {
             let (lock, cvar) = &**updates;
@@ -305,14 +326,18 @@ fn handle_ipc_request(
                 }
             }
             drop(st);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+            IpcResponse::State(Box::new(build_snapshot(
+                shared, tray_ok, updates, false, 0, None,
+            )))
         }
         IpcRequest::DismissUpdate => {
             {
                 let mut st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.available = None;
             }
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false, 0)))
+            IpcResponse::State(Box::new(build_snapshot(
+                shared, tray_ok, updates, false, 0, None,
+            )))
         }
         IpcRequest::Quit => {
             if tray_ok.load(Ordering::Acquire) {
@@ -339,7 +364,7 @@ fn create_pipe_instance(
     sd: &SecurityDescriptor,
     first: bool,
 ) -> Result<HANDLE, u32> {
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -359,6 +384,163 @@ fn create_pipe_instance(
         Err(unsafe { GetLastError().0 })
     } else {
         Ok(handle)
+    }
+}
+
+fn connect_pipe_overlapped(pipe: HANDLE) -> bool {
+    let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return false;
+    };
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let ok = match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => true,
+        Err(_) => match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => true,
+            ERROR_IO_PENDING => {
+                let wait = unsafe { WaitForSingleObject(event, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false) }.is_ok()
+                } else {
+                    let _ = unsafe { CancelIoEx(pipe, Some(&ov)) };
+                    let mut transferred = 0u32;
+                    let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, true) };
+                    false
+                }
+            }
+            _ => false,
+        },
+    };
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    ok
+}
+
+struct OverlappedServerConn {
+    pipe: HANDLE,
+    event: HANDLE,
+    buf: Vec<u8>,
+}
+
+impl OverlappedServerConn {
+    fn new(pipe: HANDLE) -> Option<Self> {
+        let event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        Some(Self {
+            pipe,
+            event,
+            buf: Vec::with_capacity(4096),
+        })
+    }
+
+    fn read_line_timeout(&mut self, max_bytes: usize, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if pos > max_bytes {
+                    return None;
+                }
+                let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+                return String::from_utf8(line_bytes).ok();
+            }
+            if self.buf.len() > max_bytes {
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            unsafe {
+                let _ = ResetEvent(self.event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: self.event,
+                ..Default::default()
+            };
+            let mut read_n = 0u32;
+            let res = unsafe { ReadFile(self.pipe, Some(&mut chunk), None, Some(&mut ov)) };
+            let ok = match res {
+                Ok(()) => {
+                    unsafe { GetOverlappedResult(self.pipe, &ov, &mut read_n, false) }.is_ok()
+                }
+                Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+                    let ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                    let wait = unsafe { WaitForSingleObject(self.event, ms.max(1)) };
+                    if wait == WAIT_OBJECT_0 {
+                        unsafe { GetOverlappedResult(self.pipe, &ov, &mut read_n, false) }.is_ok()
+                    } else {
+                        let _ = unsafe { CancelIoEx(self.pipe, Some(&ov)) };
+                        let mut dummy = 0u32;
+                        let _ = unsafe { GetOverlappedResult(self.pipe, &ov, &mut dummy, true) };
+                        return None;
+                    }
+                }
+                Err(_) => false,
+            };
+            if !ok || read_n == 0 {
+                return None;
+            }
+            self.buf.extend_from_slice(&chunk[..read_n as usize]);
+        }
+    }
+
+    fn write_all_timeout(&mut self, mut data: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !data.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            unsafe {
+                let _ = ResetEvent(self.event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: self.event,
+                ..Default::default()
+            };
+            let mut written = 0u32;
+            let res = unsafe { WriteFile(self.pipe, Some(data), None, Some(&mut ov)) };
+            let ok = match res {
+                Ok(()) => {
+                    unsafe { GetOverlappedResult(self.pipe, &ov, &mut written, false) }.is_ok()
+                }
+                Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+                    let ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                    let wait = unsafe { WaitForSingleObject(self.event, ms.max(1)) };
+                    if wait == WAIT_OBJECT_0 {
+                        unsafe { GetOverlappedResult(self.pipe, &ov, &mut written, false) }.is_ok()
+                    } else {
+                        let _ = unsafe { CancelIoEx(self.pipe, Some(&ov)) };
+                        let mut dummy = 0u32;
+                        let _ = unsafe { GetOverlappedResult(self.pipe, &ov, &mut dummy, true) };
+                        return false;
+                    }
+                }
+                Err(_) => false,
+            };
+            if !ok || written == 0 {
+                return false;
+            }
+            data = &data[written as usize..];
+        }
+        true
+    }
+}
+
+impl Drop for OverlappedServerConn {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.event.is_invalid() {
+                let _ = CloseHandle(self.event);
+            }
+            if !self.pipe.is_invalid() {
+                let _ = CloseHandle(self.pipe);
+            }
+        }
     }
 }
 
@@ -399,11 +581,7 @@ pub fn start_ipc_server(
                 },
             };
 
-            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
-                Ok(()) => true,
-                Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
-            };
-            if !connected {
+            if !connect_pipe_overlapped(pipe) {
                 unsafe {
                     let _ = CloseHandle(pipe);
                 }
@@ -424,49 +602,26 @@ pub fn start_ipc_server(
             let expected_token = server_token.clone();
             let pipe_raw = pipe.0 as usize;
             std::thread::spawn(move || {
+                sim_display::cpu_diag::register_current_thread("ipc-client");
                 struct ClientSlot(Arc<AtomicUsize>);
                 impl Drop for ClientSlot {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
+                        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let _ = sys::trim_working_set();
+                        }
                     }
                 }
                 let _slot = ClientSlot(active_clients_guard);
                 let pipe_handle = HANDLE(pipe_raw as *mut std::ffi::c_void);
-                let file = unsafe { File::from_raw_handle(pipe_raw as RawHandle) };
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-                loop {
-                    if reader.buffer().is_empty() {
-                        let idle_deadline = Instant::now() + IPC_CLIENT_IDLE_TIMEOUT;
-                        let mut has_data = false;
-                        while Instant::now() < idle_deadline {
-                            let mut avail = 0u32;
-                            let ok = unsafe {
-                                PeekNamedPipe(pipe_handle, None, 0, None, Some(&mut avail), None)
-                            }
-                            .is_ok();
-                            if !ok {
-                                break;
-                            }
-                            if avail > 0 {
-                                has_data = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                        if !has_data {
-                            break;
-                        }
+                let Some(mut conn) = OverlappedServerConn::new(pipe_handle) else {
+                    unsafe {
+                        let _ = CloseHandle(pipe_handle);
                     }
-                    line.clear();
-                    let read_res = (&mut reader)
-                        .take((MAX_IPC_LINE_BYTES + 1) as u64)
-                        .read_line(&mut line);
-                    match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => break,
-                        Ok(_) => {}
-                    }
+                    return;
+                };
+                while let Some(line) =
+                    conn.read_line_timeout(MAX_IPC_LINE_BYTES, IPC_CLIENT_IDLE_TIMEOUT)
+                {
                     let trimmed = line.trim();
                     if looks_like_http_request(trimmed) {
                         break;
@@ -483,8 +638,7 @@ pub fn start_ipc_server(
                         break;
                     };
                     encoded.push('\n');
-                    let writer = reader.get_mut();
-                    if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
+                    if !conn.write_all_timeout(encoded.as_bytes(), IPC_WRITE_TIMEOUT) {
                         break;
                     }
                 }
@@ -589,7 +743,9 @@ pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
         cfg.clone()
     };
     if let Some(IpcResponse::State(snap)) = ipc_call(ipc, &IpcRequest::ModifyConfig(next_cfg)) {
-        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = snap.cfg;
+        if let Some(cfg) = snap.cfg {
+            *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+        }
     }
     ipc.dirty.store(true, Ordering::Release);
 }
