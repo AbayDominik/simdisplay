@@ -16,6 +16,7 @@ const ID_UNLOAD: u32 = 0xD22B_DD7E;
 const ID_GET_DISPLAY_ID_BY_NAME: u32 = 0xAE45_7190;
 const ID_MOSAIC_ENUM_DISPLAY_GRIDS: u32 = 0xDF28_87AF;
 const ID_MOSAIC_SET_DISPLAY_GRIDS: u32 = 0x4D95_9A89;
+const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5B1E_E971;
 
 const NVAPI_OK: i32 = 0;
 const NV_MOSAIC_MAX_DISPLAYS: usize = 64;
@@ -115,6 +116,7 @@ type FnUnload = unsafe extern "C" fn() -> i32;
 type FnGetDisplayIdByName = unsafe extern "C" fn(*const c_char, *mut u32) -> i32;
 type FnEnumDisplayGrids = unsafe extern "C" fn(*mut NvMosaicGridTopoV2, *mut u32) -> i32;
 type FnSetDisplayGrids = unsafe extern "C" fn(*const NvMosaicGridTopoV2, u32, u32) -> i32;
+type FnEnableCurrentTopo = unsafe extern "C" fn(u32) -> i32;
 
 struct NvApiSession {
     module: HMODULE,
@@ -122,6 +124,7 @@ struct NvApiSession {
     get_display_id_by_name: FnGetDisplayIdByName,
     enum_display_grids: FnEnumDisplayGrids,
     set_display_grids: FnSetDisplayGrids,
+    enable_current_topo: Option<FnEnableCurrentTopo>,
 }
 
 impl NvApiSession {
@@ -186,12 +189,18 @@ impl NvApiSession {
                     "NvAPI_Mosaic_SetDisplayGrids",
                 )?)
             };
+            let enable_current_topo = {
+                let ptr = unsafe { query(ID_MOSAIC_ENABLE_CURRENT_TOPO) };
+                (!ptr.is_null())
+                    .then(|| unsafe { transmute::<*const c_void, FnEnableCurrentTopo>(ptr) })
+            };
             Ok(Self {
                 module,
                 unload,
                 get_display_id_by_name,
                 enum_display_grids,
                 set_display_grids,
+                enable_current_topo,
             })
         };
 
@@ -348,7 +357,9 @@ pub fn enable_surround(
 }
 
 /// Disable any active NVIDIA Surround / Mosaic grid by splitting all displays
-/// back into independent 1x1 grids. Returns `Ok(true)` if Surround was active and disabled.
+/// back into independent 1x1 grids (with valid non-zero display settings),
+/// falling back to `NvAPI_Mosaic_EnableCurrentTopo(0)` or a single-display 1x1 reset.
+/// Returns `Ok(true)` if Surround was active and disabled.
 pub fn disable_surround() -> Result<bool> {
     let nv = NvApiSession::open()?;
     let active_grids = nv.enum_grids()?;
@@ -357,6 +368,39 @@ pub fn disable_surround() -> Result<bool> {
         return Ok(false);
     }
 
+    let make_single = |display_id: u32, settings: NvMosaicDisplaySettingV1| -> NvMosaicGridTopoV2 {
+        let valid_settings = if settings.width > 0 && settings.height > 0 && settings.freq > 0 {
+            NvMosaicDisplaySettingV1 {
+                version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
+                width: settings.width,
+                height: settings.height,
+                bpp: if settings.bpp > 0 { settings.bpp } else { 32 },
+                freq: settings.freq,
+            }
+        } else {
+            NvMosaicDisplaySettingV1 {
+                version: make_nvapi_version::<NvMosaicDisplaySettingV1>(1),
+                width: 1920,
+                height: 1080,
+                bpp: 32,
+                freq: 60,
+            }
+        };
+        let mut single = NvMosaicGridTopoV2 {
+            rows: 1,
+            columns: 1,
+            display_count: 1,
+            flags: 0,
+            display_settings: valid_settings,
+            ..Default::default()
+        };
+        single.displays[0] = NvMosaicGridTopoDisplayV2 {
+            display_id,
+            ..Default::default()
+        };
+        single
+    };
+
     let mut split_grids = Vec::new();
     for g in &active_grids {
         let n = (g.display_count as usize).min(NV_MOSAIC_MAX_DISPLAYS);
@@ -364,25 +408,27 @@ pub fn disable_surround() -> Result<bool> {
             if d.display_id == 0 {
                 continue;
             }
-            let mut single = NvMosaicGridTopoV2 {
-                rows: 1,
-                columns: 1,
-                display_count: 1,
-                flags: 0,
-                display_settings: NvMosaicDisplaySettingV1::default(),
-                ..Default::default()
-            };
-            single.displays[0] = NvMosaicGridTopoDisplayV2 {
-                display_id: d.display_id,
-                ..Default::default()
-            };
-            split_grids.push(single);
+            split_grids.push(make_single(d.display_id, g.display_settings));
         }
     }
 
     if split_grids.is_empty() {
         return Ok(false);
     }
-    nv.set_grids(&split_grids)?;
+
+    // Attempt 1: split all displays into independent 1x1 grids with valid display settings.
+    if nv.set_grids(&split_grids).is_ok() {
+        return Ok(true);
+    }
+
+    // Attempt 2: disable active Mosaic/Surround topology directly via EnableCurrentTopo(0).
+    if let Some(enable_topo) = nv.enable_current_topo {
+        if unsafe { enable_topo(0) } == NVAPI_OK {
+            return Ok(true);
+        }
+    }
+
+    // Attempt 3: revert to a single 1x1 primary display (subsequent DisplayConfig restore re-enables all monitors).
+    nv.set_grids(&split_grids[..1])?;
     Ok(true)
 }

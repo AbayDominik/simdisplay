@@ -1,3 +1,10 @@
+## [1.1.1] - 2026-12-15
+
+### Hotfix — Exiting NVIDIA Surround
+
+- **Fixed `NVAPI_INVALID_ARGUMENT (-5)` When Exiting Surround (`src/nvapi.rs`):** `disable_surround()` previously passed zeroed `displaySettings` (`0x0 @ 0 Hz`) when splitting Surround back into `1×1` grids, which NVAPI rejects with `-5`. It now preserves valid non-zero `displaySettings` from the active Surround grid, and adds layered fallbacks to `NvAPI_Mosaic_EnableCurrentTopo(0)` and single-display `1×1` reset so exiting Surround always succeeds.
+- **DisplayConfig Settle Wait After Surround Exit (`src/engine.rs`):** After disabling Surround, `engine::revert` now waits up to 4 seconds until `QueryDisplayConfig` succeeds cleanly before applying `revert.json`, preventing transient `SetDisplayConfig` error `31` (`ERROR_GEN_FAILURE`) while the NVIDIA driver rebuilds independent display paths.
+
 ## [1.1.0] - 2026-12-15
 
 ### NVIDIA Surround Automation & EDID Timing Matcher
