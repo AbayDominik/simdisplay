@@ -6,14 +6,25 @@
 use anyhow::{anyhow, bail, Result};
 use std::ffi::{c_char, c_void, CString};
 use std::mem::{size_of, transmute};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
+static SAVED_DISPLAY_SCALING: OnceLock<Mutex<Vec<(u32, u32)>>> = OnceLock::new();
+
+fn saved_scaling_store() -> &'static Mutex<Vec<(u32, u32)>> {
+    SAVED_DISPLAY_SCALING.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 // Official NVAPI QueryInterface IDs (verified against NVAPI SDK / NvAPIWrapper).
 const ID_INITIALIZE: u32 = 0x0150_E828;
 const ID_UNLOAD: u32 = 0xD22B_DD7E;
 const ID_GET_DISPLAY_ID_BY_NAME: u32 = 0xAE45_7190;
+const ID_DISP_GET_DISPLAY_CONFIG: u32 = 0x11AB_CCF8;
+const ID_DISP_SET_DISPLAY_CONFIG: u32 = 0x5D8C_F8DE;
 const ID_MOSAIC_ENUM_DISPLAY_GRIDS: u32 = 0xDF28_87AF;
 const ID_MOSAIC_SET_DISPLAY_GRIDS: u32 = 0x4D95_9A89;
 const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5B1E_E971;
@@ -21,6 +32,7 @@ const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5B1E_E971;
 const NVAPI_OK: i32 = 0;
 const NV_MOSAIC_MAX_DISPLAYS: usize = 64;
 const NV_MOSAIC_SETDISPLAYTOPO_FLAG_CURRENT_GPU_TOPOLOGY: u32 = 1;
+const NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE: u32 = 0x0000_0002;
 
 // NV_MOSAIC_GRID_TOPO_V2 bitfield flags.
 const TOPO_FLAG_APPLY_BEZEL_CORRECT: u32 = 1 << 0;
@@ -110,10 +122,154 @@ const _: () = assert!(size_of::<NvMosaicGridTopoDisplayV2>() == 28);
 const _: () = assert!(size_of::<NvMosaicDisplaySettingV1>() == 20);
 const _: () = assert!(size_of::<NvMosaicGridTopoV2>() == 1832);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvTimingExtra {
+    hardware_flags: u32,
+    refresh_rate: u16,
+    frequency_in_millihertz: u32,
+    vertical_aspect: u16,
+    horizontal_aspect: u16,
+    horizontal_pixel_repetition: u16,
+    standard: u32,
+    name: [u8; 40],
+}
+
+impl Default for NvTimingExtra {
+    fn default() -> Self {
+        Self {
+            hardware_flags: 0,
+            refresh_rate: 0,
+            frequency_in_millihertz: 0,
+            vertical_aspect: 0,
+            horizontal_aspect: 0,
+            horizontal_pixel_repetition: 0,
+            standard: 0,
+            name: [0u8; 40],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvTiming {
+    h_visible: u16,
+    h_border: u16,
+    h_front_porch: u16,
+    h_sync_width: u16,
+    h_total: u16,
+    h_sync_polarity: u8,
+    v_visible: u16,
+    v_border: u16,
+    v_front_porch: u16,
+    v_sync_width: u16,
+    v_total: u16,
+    v_sync_polarity: u8,
+    scan_mode: u16,
+    pixel_clock_10khz: u32,
+    extra: NvTimingExtra,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvDisplayConfigPathAdvancedTargetInfoV1 {
+    version: u32,
+    rotation: u32,
+    scaling: u32,
+    refresh_rate_1k: u32,
+    raw_reserved: u32,
+    connector: u32,
+    tv_format: u32,
+    timing_override: u32,
+    timing: NvTiming,
+}
+
+impl Default for NvDisplayConfigPathAdvancedTargetInfoV1 {
+    fn default() -> Self {
+        Self {
+            version: make_nvapi_version::<Self>(1),
+            rotation: 0,
+            scaling: 0,
+            refresh_rate_1k: 0,
+            raw_reserved: 0,
+            connector: 0,
+            tv_format: 0,
+            timing_override: 0,
+            timing: NvTiming::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvDisplayConfigPathTargetInfoV2 {
+    display_id: u32,
+    details: *mut NvDisplayConfigPathAdvancedTargetInfoV1,
+    target_id: u32,
+}
+
+impl Default for NvDisplayConfigPathTargetInfoV2 {
+    fn default() -> Self {
+        Self {
+            display_id: 0,
+            details: std::ptr::null_mut(),
+            target_id: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvDisplayConfigSourceModeInfoV1 {
+    width: u32,
+    height: u32,
+    color_depth: u32,
+    color_format: u32,
+    pos_x: i32,
+    pos_y: i32,
+    spanning_orientation: u32,
+    raw_reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvDisplayConfigPathInfoV2 {
+    version: u32,
+    source_id: u32,
+    target_info_count: u32,
+    target_info: *mut NvDisplayConfigPathTargetInfoV2,
+    source_mode_info: *mut NvDisplayConfigSourceModeInfoV1,
+    raw_reserved: u32,
+    os_adapter_luid: *mut u64,
+}
+
+impl Default for NvDisplayConfigPathInfoV2 {
+    fn default() -> Self {
+        Self {
+            version: make_nvapi_version::<Self>(2),
+            source_id: 0,
+            target_info_count: 0,
+            target_info: std::ptr::null_mut(),
+            source_mode_info: std::ptr::null_mut(),
+            raw_reserved: 0,
+            os_adapter_luid: std::ptr::null_mut(),
+        }
+    }
+}
+
+const _: () = assert!(size_of::<NvTimingExtra>() == 64);
+const _: () = assert!(size_of::<NvTiming>() == 96);
+const _: () = assert!(size_of::<NvDisplayConfigPathAdvancedTargetInfoV1>() == 128);
+const _: () = assert!(size_of::<NvDisplayConfigPathTargetInfoV2>() == 24);
+const _: () = assert!(size_of::<NvDisplayConfigSourceModeInfoV1>() == 32);
+const _: () = assert!(size_of::<NvDisplayConfigPathInfoV2>() == 48);
+
 type FnQueryInterface = unsafe extern "C" fn(u32) -> *const c_void;
 type FnInitialize = unsafe extern "C" fn() -> i32;
 type FnUnload = unsafe extern "C" fn() -> i32;
 type FnGetDisplayIdByName = unsafe extern "C" fn(*const c_char, *mut u32) -> i32;
+type FnGetDisplayConfig = unsafe extern "C" fn(*mut u32, *mut NvDisplayConfigPathInfoV2) -> i32;
+type FnSetDisplayConfig = unsafe extern "C" fn(u32, *mut NvDisplayConfigPathInfoV2, u32) -> i32;
 type FnEnumDisplayGrids = unsafe extern "C" fn(*mut NvMosaicGridTopoV2, *mut u32) -> i32;
 type FnSetDisplayGrids = unsafe extern "C" fn(*const NvMosaicGridTopoV2, u32, u32) -> i32;
 type FnEnableCurrentTopo = unsafe extern "C" fn(u32) -> i32;
@@ -122,9 +278,19 @@ struct NvApiSession {
     module: HMODULE,
     unload: Option<FnUnload>,
     get_display_id_by_name: FnGetDisplayIdByName,
+    get_display_config: Option<FnGetDisplayConfig>,
+    set_display_config: Option<FnSetDisplayConfig>,
     enum_display_grids: FnEnumDisplayGrids,
     set_display_grids: FnSetDisplayGrids,
     enable_current_topo: Option<FnEnableCurrentTopo>,
+}
+
+struct OwnedDisplayConfig {
+    paths: Vec<NvDisplayConfigPathInfoV2>,
+    target_vecs: Vec<Vec<NvDisplayConfigPathTargetInfoV2>>,
+    detail_vecs: Vec<Vec<NvDisplayConfigPathAdvancedTargetInfoV1>>,
+    _source_modes: Vec<NvDisplayConfigSourceModeInfoV1>,
+    _luids: Vec<u64>,
 }
 
 impl NvApiSession {
@@ -189,6 +355,16 @@ impl NvApiSession {
                     "NvAPI_Mosaic_SetDisplayGrids",
                 )?)
             };
+            let get_display_config = {
+                let ptr = unsafe { query(ID_DISP_GET_DISPLAY_CONFIG) };
+                (!ptr.is_null())
+                    .then(|| unsafe { transmute::<*const c_void, FnGetDisplayConfig>(ptr) })
+            };
+            let set_display_config = {
+                let ptr = unsafe { query(ID_DISP_SET_DISPLAY_CONFIG) };
+                (!ptr.is_null())
+                    .then(|| unsafe { transmute::<*const c_void, FnSetDisplayConfig>(ptr) })
+            };
             let enable_current_topo = {
                 let ptr = unsafe { query(ID_MOSAIC_ENABLE_CURRENT_TOPO) };
                 (!ptr.is_null())
@@ -198,6 +374,8 @@ impl NvApiSession {
                 module,
                 unload,
                 get_display_id_by_name,
+                get_display_config,
+                set_display_config,
                 enum_display_grids,
                 set_display_grids,
                 enable_current_topo,
@@ -245,6 +423,80 @@ impl NvApiSession {
         }
         grids.truncate(count as usize);
         Ok(grids)
+    }
+
+    fn read_display_config(&self) -> Result<OwnedDisplayConfig> {
+        let Some(get_cfg) = self.get_display_config else {
+            bail!("NvAPI_DISP_GetDisplayConfig unavailable");
+        };
+        let mut path_count = 0u32;
+        let rc = unsafe { get_cfg(&mut path_count, std::ptr::null_mut()) };
+        if rc != NVAPI_OK || path_count == 0 {
+            bail!("NvAPI_DISP_GetDisplayConfig(count) failed ({rc})");
+        }
+        let mut paths = vec![NvDisplayConfigPathInfoV2::default(); path_count as usize];
+        let rc2 = unsafe { get_cfg(&mut path_count, paths.as_mut_ptr()) };
+        if rc2 != NVAPI_OK {
+            bail!("NvAPI_DISP_GetDisplayConfig(targets) failed ({rc2})");
+        }
+        paths.truncate(path_count as usize);
+
+        let mut source_modes = vec![NvDisplayConfigSourceModeInfoV1::default(); paths.len()];
+        let mut luids = vec![0u64; paths.len()];
+        let mut target_vecs: Vec<Vec<NvDisplayConfigPathTargetInfoV2>> =
+            Vec::with_capacity(paths.len());
+        let mut detail_vecs: Vec<Vec<NvDisplayConfigPathAdvancedTargetInfoV1>> =
+            Vec::with_capacity(paths.len());
+
+        for (i, path) in paths.iter_mut().enumerate() {
+            let tc = path.target_info_count as usize;
+            let mut details = vec![NvDisplayConfigPathAdvancedTargetInfoV1::default(); tc];
+            let mut targets = vec![NvDisplayConfigPathTargetInfoV2::default(); tc];
+            for (t, d) in targets.iter_mut().zip(details.iter_mut()) {
+                t.details = d as *mut _;
+            }
+            path.target_info = if targets.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                targets.as_mut_ptr()
+            };
+            path.source_mode_info = &mut source_modes[i] as *mut _;
+            path.os_adapter_luid = &mut luids[i] as *mut _;
+            target_vecs.push(targets);
+            detail_vecs.push(details);
+        }
+
+        let mut fill_count = paths.len() as u32;
+        let rc3 = unsafe { get_cfg(&mut fill_count, paths.as_mut_ptr()) };
+        if rc3 != NVAPI_OK {
+            bail!("NvAPI_DISP_GetDisplayConfig(fill) failed ({rc3})");
+        }
+        Ok(OwnedDisplayConfig {
+            paths,
+            target_vecs,
+            detail_vecs,
+            _source_modes: source_modes,
+            _luids: luids,
+        })
+    }
+
+    fn snapshot_display_scaling(&self) {
+        let Ok(cfg) = self.read_display_config() else {
+            return;
+        };
+        let mut entries = Vec::new();
+        for (targets, details) in cfg.target_vecs.iter().zip(cfg.detail_vecs.iter()) {
+            for (t, d) in targets.iter().zip(details.iter()) {
+                if t.display_id != 0 && d.scaling != 0 {
+                    entries.push((t.display_id, d.scaling));
+                }
+            }
+        }
+        if !entries.is_empty() {
+            *saved_scaling_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entries;
+        }
     }
 
     fn set_grids(&self, grids: &[NvMosaicGridTopoV2]) -> Result<()> {
@@ -320,6 +572,26 @@ pub fn enable_surround(
     for gdi in ordered_gdi_names {
         display_ids.push(nv.display_id_for_gdi(gdi)?);
     }
+
+    // Remember which physical NVAPI displayId is currently the Windows primary display
+    // (origin at 0,0) so exiting Surround brings up the user's primary display first.
+    if let Ok(live) = crate::display::capture() {
+        if let Some(primary) = live.iter().find(|m| m.x == 0 && m.y == 0) {
+            if let Ok(gdis) = crate::display::gdi_names_for_device_paths(std::slice::from_ref(
+                &primary.device_path,
+            )) {
+                if let Some(primary_gdi) = gdis.first() {
+                    if let Ok(primary_id) = nv.display_id_for_gdi(primary_gdi) {
+                        LAST_PRIMARY_DISPLAY_ID.store(primary_id, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    // Remember each monitor's pre-Surround NV_SCALING mode (Display vs GPU scaling)
+    // so exiting Surround restores Display scaling ("Megjelenítő") automatically.
+    nv.snapshot_display_scaling();
 
     let mut grid = NvMosaicGridTopoV2 {
         rows: 1,
@@ -416,6 +688,22 @@ pub fn disable_surround() -> Result<bool> {
         return Ok(false);
     }
 
+    // Place the saved primary display (or center display for 3-monitor grids) first so
+    // NVIDIA brings up the user's main monitor as primary immediately on Surround exit.
+    let saved_primary = LAST_PRIMARY_DISPLAY_ID.load(Ordering::Relaxed);
+    if saved_primary != 0 {
+        if let Some(pos) = split_grids
+            .iter()
+            .position(|g| g.displays[0].display_id == saved_primary)
+        {
+            if pos != 0 {
+                split_grids.swap(0, pos);
+            }
+        }
+    } else if split_grids.len() == 3 {
+        split_grids.swap(0, 1);
+    }
+
     // Attempt 1: split all displays into independent 1x1 grids with valid display settings.
     if nv.set_grids(&split_grids).is_ok() {
         return Ok(true);
@@ -430,5 +718,48 @@ pub fn disable_surround() -> Result<bool> {
 
     // Attempt 3: revert to a single 1x1 primary display (subsequent DisplayConfig restore re-enables all monitors).
     nv.set_grids(&split_grids[..1])?;
+    Ok(true)
+}
+
+/// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
+/// instead of GPU scaling that NVIDIA Surround flips on). Returns `Ok(true)` if any display was updated.
+pub fn restore_display_scaling() -> Result<bool> {
+    let saved = saved_scaling_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if saved.is_empty() {
+        return Ok(false);
+    }
+    let nv = NvApiSession::open()?;
+    let Some(set_cfg) = nv.set_display_config else {
+        return Ok(false);
+    };
+    let mut cfg = nv.read_display_config()?;
+    let mut changed = false;
+    for (targets, details) in cfg.target_vecs.iter().zip(cfg.detail_vecs.iter_mut()) {
+        for (t, d) in targets.iter().zip(details.iter_mut()) {
+            if let Some(&(_, wanted_scaling)) = saved.iter().find(|&&(id, _)| id == t.display_id) {
+                if wanted_scaling != 0 && d.scaling != wanted_scaling {
+                    d.scaling = wanted_scaling;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let rc = unsafe {
+        set_cfg(
+            cfg.paths.len() as u32,
+            cfg.paths.as_mut_ptr(),
+            NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
+        )
+    };
+    drop(cfg);
+    if rc != NVAPI_OK {
+        bail!("NvAPI_DISP_SetDisplayConfig(restore scaling) failed ({rc})");
+    }
     Ok(true)
 }

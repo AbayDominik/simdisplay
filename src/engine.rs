@@ -713,10 +713,12 @@ pub fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
 }
 
 pub fn revert(sh: &SharedRef) {
+    let mut exited_surround = false;
     if crate::nvapi::is_surround_active() {
         log(sh, "exiting NVIDIA Surround...");
         match crate::nvapi::disable_surround() {
             Ok(true) => {
+                exited_surround = true;
                 // Wait up to 4 seconds for NVIDIA driver & Windows DisplayConfig to finish
                 // rebuilding independent monitor paths before calling SetDisplayConfig.
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -741,8 +743,29 @@ pub fn revert(sh: &SharedRef) {
             log(sh, "restoring previous layout...");
             match display::apply_best_effort(&rf.profile) {
                 Ok(_) => {
+                    if exited_surround {
+                        match crate::nvapi::restore_display_scaling() {
+                            Ok(true) => log(sh, "restored NVIDIA display scaling mode"),
+                            Ok(false) => {}
+                            Err(e) => {
+                                log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"))
+                            }
+                        }
+                    }
                     if !rf.windows.is_empty() {
-                        let _ = win_placement::restore_all(&rf.windows);
+                        if exited_surround {
+                            // Give Explorer/DWM a moment to relocate the taskbar back to the
+                            // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
+                            thread::sleep(Duration::from_millis(600));
+                            let _ = win_placement::restore_all(&rf.windows);
+                            let saved_windows = rf.windows;
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(1200));
+                                let _ = win_placement::restore_all(&saved_windows);
+                            });
+                        } else {
+                            let _ = win_placement::restore_all(&rf.windows);
+                        }
                     }
                     log(sh, "previous layout restored");
                     if let Err(e) = std::fs::remove_file(&path) {

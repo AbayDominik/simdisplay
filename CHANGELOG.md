@@ -1,3 +1,12 @@
+## [1.1.2] - 2026-12-15
+
+### Surround Exit Primary Display & Window Placement Fix
+
+- **Automatic NVIDIA Display Scaling Restore (`src/nvapi.rs`, `src/engine.rs`):** Snapshots each monitor's `NV_SCALING` mode (`NvAPI_DISP_GetDisplayConfig`) before enabling Surround and automatically restores it (`NvAPI_DISP_SetDisplayConfig`) after exiting Surround so NVIDIA's scaling device (*Perform scaling on / Méretező eszköz*) automatically returns to **Display (Megjelenítő)** instead of staying stuck on **GPU**.
+- **Primary-First Surround Exit (`src/nvapi.rs`):** Remembers the Windows primary monitor's NVAPI `displayId` before enabling Surround and places it first in the `1×1` split grid array when disabling Surround, so NVIDIA brings up your main center monitor as primary immediately instead of temporarily dumping the taskbar and windows onto a side monitor.
+- **Cross-Monitor Maximized Window Restoration (`src/win_placement.rs`):** Fixed a Win32 `SetWindowPlacement` quirk where maximized windows stayed stranded on another monitor by restoring them in two steps (`SW_SHOWNORMAL` onto the saved monitor rect, then `SW_SHOWMAXIMIZED`).
+- **Post-Surround Window Re-Verification (`src/engine.rs`):** After exiting Surround and restoring your desktop layout, waits 600 ms for Windows Explorer to settle the taskbar before restoring desktop window placements, followed by a second background verification pass 1.2 s later to beat late `WM_DISPLAYCHANGE` clamping.
+
 ## [1.1.1] - 2026-12-15
 
 ### Hotfix — Exiting NVIDIA Surround
