@@ -435,7 +435,7 @@ pub fn patch_edid_for_timing(
 /// Parse a Windows display device path (`\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{...}`)
 /// into the registry subkey `SYSTEM\CurrentControlSet\Enum\DISPLAY\<hw>\<inst>\Device Parameters`.
 pub fn device_path_to_reg_subkey(device_path: &str) -> Option<String> {
-    let trimmed = device_path.trim_start_matches(r#"\\?\"#);
+    let trimmed = device_path.trim_start_matches(r"\\?\");
     let mut parts = trimmed.split('#');
     let bus = parts.next()?;
     let hw = parts.next()?;
@@ -446,6 +446,31 @@ pub fn device_path_to_reg_subkey(device_path: &str) -> Option<String> {
     Some(format!(
         r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{hw}\{inst}\Device Parameters"
     ))
+}
+
+/// Extract Display adapter PnP Instance IDs from `pnputil /enum-devices /class Display /connected`
+/// output in a 100% locale-independent way (works on English, Hungarian, German, etc.).
+pub fn parse_pnputil_display_instance_ids(output: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in output.lines() {
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        let val = value.trim();
+        let upper = val.to_ascii_uppercase();
+        if (upper.starts_with(r"PCI\")
+            || upper.starts_with(r"ACPI\")
+            || upper.starts_with(r"ROOT\"))
+            && val.contains('&')
+            && !val.contains(' ')
+            && !ids
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(val))
+        {
+            ids.push(val.to_string());
+        }
+    }
+    ids
 }
 
 #[cfg(windows)]
@@ -586,6 +611,8 @@ mod win {
             .ok_or_else(|| anyhow!("cannot map monitor path '{device_path}' to registry"))?;
         let ov_path = format!(r"{subkey}\EDID_OVERRIDE");
         let wov = wide(&ov_path);
+        // Clear any existing override tree first so stale higher-index blocks cannot linger.
+        let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
         let mut ov_key = HKEY::default();
         unsafe {
             RegCreateKeyExW(
@@ -737,18 +764,11 @@ mod win {
             .output()
             .context("run pnputil /enum-devices")?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let mut ids = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("Instance ID:") {
-                let id = rest.trim();
-                if !id.is_empty() {
-                    ids.push(id.to_string());
-                }
-            }
-        }
+        let ids = parse_pnputil_display_instance_ids(&text);
         if ids.is_empty() {
-            bail!("no connected Display adapter found to restart; reboot Windows to apply EDID_OVERRIDE");
+            bail!(
+                "no connected Display adapter found to restart; reboot Windows to apply EDID_OVERRIDE"
+            );
         }
         for id in ids {
             let status = Command::new(&exe)
@@ -811,19 +831,19 @@ mod tests {
         let monitors = vec![
             MonitorEdid {
                 name: "27G4ZR Left".into(),
-                device_path: r#"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4355#{e6f07b5f}"#.into(),
+                device_path: r"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4355#{e6f07b5f}".into(),
                 blocks: aoc.clone(),
                 has_override: false,
             },
             MonitorEdid {
                 name: "VG27AQML5A Center".into(),
-                device_path: r#"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f}"#.into(),
+                device_path: r"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f}".into(),
                 blocks: asus.clone(),
                 has_override: false,
             },
             MonitorEdid {
                 name: "27G4ZR Right".into(),
-                device_path: r#"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4357#{e6f07b5f}"#.into(),
+                device_path: r"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4357#{e6f07b5f}".into(),
                 blocks: aoc.clone(),
                 has_override: false,
             },
@@ -861,13 +881,37 @@ mod tests {
     fn device_path_maps_to_expected_registry_subkey() {
         assert_eq!(
             device_path_to_reg_subkey(
-                r#"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"#
+                r"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
             )
             .as_deref(),
             Some(
                 r"SYSTEM\CurrentControlSet\Enum\DISPLAY\AUS271D\5&5ede980&0&UID4353\Device Parameters"
             )
         );
-        assert_eq!(device_path_to_reg_subkey(r#"\\?\USB#VID_1234#1234"#), None);
+        assert_eq!(device_path_to_reg_subkey(r"\\?\USB#VID_1234#1234"), None);
+    }
+
+    #[test]
+    fn pnputil_parser_handles_english_and_hungarian_locales() {
+        let en = "\
+Instance ID:                PCI\\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\\4&1234&0&0008
+Device Description:         NVIDIA GeForce RTX 4080
+Class Name:                 Display
+Status:                     Started
+";
+        let hu = "\
+Példányazonosító:           PCI\\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\\4&1234&0&0008
+Eszköz leírása:             NVIDIA GeForce RTX 4080
+Osztály neve:               Display
+Állapot:                    Elindítva
+";
+        assert_eq!(
+            parse_pnputil_display_instance_ids(en),
+            vec![r"PCI\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\4&1234&0&0008"]
+        );
+        assert_eq!(
+            parse_pnputil_display_instance_ids(hu),
+            vec![r"PCI\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\4&1234&0&0008"]
+        );
     }
 }

@@ -1,3 +1,12 @@
+## [1.1.3] - 2026-12-15
+
+### Locale-Independent GPU Restart & NVAPI Polish
+
+- **Fixed Non-English Windows GPU Driver Restart (`src/edid.rs`):** `restart_display_adapters()` previously matched English `"Instance ID:"` in `pnputil.exe` output, which failed on Hungarian and other non-English Windows installations (`Példányazonosító:`). Added locale-independent PnP Instance ID parsing (`parse_pnputil_display_instance_ids`) backed by English and Hungarian unit tests.
+- **Clean Atomic `EDID_OVERRIDE` Writes (`src/edid.rs`):** Clears any pre-existing `EDID_OVERRIDE` tree before writing new blocks so stale higher-index blocks cannot linger after re-patching.
+- **Faster Single-Session NVAPI Settle & Scaling Retry (`src/nvapi.rs`, `src/engine.rs`):** Eliminated redundant `nvapi64.dll` load/unload cycles during `engine::revert()` and Surround exit settling (`wait_until_surround_inactive`), and added a `NV_DISPLAYCONFIG_DRIVER_RELOAD_ALLOWED` fallback retry in `restore_display_scaling()`.
+- **Minor Allocation Cleanups (`src/config.rs`):** Reused existing string buffers with `clone_from()` during config normalization.
+
 ## [1.1.2] - 2026-12-15
 
 ### Surround Exit Primary Display & Window Placement Fix
