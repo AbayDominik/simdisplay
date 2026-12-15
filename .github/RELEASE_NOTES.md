@@ -1,9 +1,9 @@
-## Sim Display v1.1.2
+## Sim Display v1.1.3
 
-### Surround Exit Scaling, Primary Display & Window Restoration Fix
+### Bug Fixes & Optimizations
 
-- **Automatic NVIDIA Display Scaling Restore (`src/nvapi.rs`, `src/engine.rs`):** Snapshots every monitor's `NV_SCALING` mode before enabling Surround and restores it automatically on exit so **Perform scaling on / Méretező eszköz** returns to **Display (Megjelenítő)** instead of staying stuck on **GPU**.
-- **Primary-First Surround Exit (`src/nvapi.rs`):** Records your Windows primary monitor's NVAPI `displayId` before entering Surround and puts it first when splitting back to independent displays, preventing NVIDIA from defaulting to a side monitor on exit.
-- **Fixed Maximized Windows Staying Stranded on Side Monitors (`src/win_placement.rs`, `src/engine.rs`):** Restores maximized windows using a two-step `SW_SHOWNORMAL` → `SW_SHOWMAXIMIZED` move so Win32 relocates them back to their exact original monitors, plus a settle pause and follow-up pass after Surround exit to beat late Explorer `WM_DISPLAYCHANGE` repositioning.
+- **Fixed Non-English Windows GPU Driver Restart (`src/edid.rs`):** `pnputil.exe` Display adapter discovery is now 100% locale-independent (fixes `"no connected Display adapter found"` on Hungarian and other non-English Windows installations when applying or resetting EDID overrides).
+- **Atomic `EDID_OVERRIDE` Cleanup (`src/edid.rs`):** Removes any prior `EDID_OVERRIDE` subkey before writing new blocks so stale block indices cannot linger.
+- **Single-Session NVAPI Settle & Scaling Retry (`src/nvapi.rs`, `src/engine.rs`):** Eliminated repeated `nvapi64.dll` load/unload cycles during Surround exit settling and added a `DRIVER_RELOAD_ALLOWED` fallback retry when restoring NVIDIA Display scaling.
 
-**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v1.1.1...v1.1.2
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v1.1.2...v1.1.3

@@ -33,6 +33,7 @@ const NVAPI_OK: i32 = 0;
 const NV_MOSAIC_MAX_DISPLAYS: usize = 64;
 const NV_MOSAIC_SETDISPLAYTOPO_FLAG_CURRENT_GPU_TOPOLOGY: u32 = 1;
 const NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE: u32 = 0x0000_0002;
+const NV_DISPLAYCONFIG_DRIVER_RELOAD_ALLOWED: u32 = 0x0000_0004;
 
 // NV_MOSAIC_GRID_TOPO_V2 bitfield flags.
 const TOPO_FLAG_APPLY_BEZEL_CORRECT: u32 = 1 << 0;
@@ -721,6 +722,24 @@ pub fn disable_surround() -> Result<bool> {
     Ok(true)
 }
 
+/// Wait up to `timeout` using a single NVAPI session until Surround reports inactive
+/// and Windows `QueryDisplayConfig` succeeds cleanly.
+pub fn wait_until_surround_inactive(timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let nv = NvApiSession::open().ok();
+    while std::time::Instant::now() < deadline {
+        let still_surround = nv
+            .as_ref()
+            .and_then(|s| s.enum_grids().ok())
+            .is_some_and(|grids| grids.iter().any(|g| g.display_count > 1));
+        if !still_surround && crate::display::capture().is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
 /// instead of GPU scaling that NVIDIA Surround flips on). Returns `Ok(true)` if any display was updated.
 pub fn restore_display_scaling() -> Result<bool> {
@@ -750,13 +769,22 @@ pub fn restore_display_scaling() -> Result<bool> {
     if !changed {
         return Ok(false);
     }
-    let rc = unsafe {
+    let mut rc = unsafe {
         set_cfg(
             cfg.paths.len() as u32,
             cfg.paths.as_mut_ptr(),
             NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
         )
     };
+    if rc != NVAPI_OK {
+        rc = unsafe {
+            set_cfg(
+                cfg.paths.len() as u32,
+                cfg.paths.as_mut_ptr(),
+                NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE | NV_DISPLAYCONFIG_DRIVER_RELOAD_ALLOWED,
+            )
+        };
+    }
     drop(cfg);
     if rc != NVAPI_OK {
         bail!("NvAPI_DISP_SetDisplayConfig(restore scaling) failed ({rc})");

@@ -224,7 +224,7 @@ impl Default for FullscreenCfg {
                 "zoom.exe",
             ]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| (*s).to_string())
             .collect(),
         }
     }
@@ -544,7 +544,7 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
 
     for (key, prof) in &mut config.profiles {
         if prof.name != *key {
-            prof.name = key.clone();
+            prof.name.clone_from(key);
             changed = true;
         }
     }

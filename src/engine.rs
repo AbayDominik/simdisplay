@@ -714,25 +714,18 @@ pub fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
 
 pub fn revert(sh: &SharedRef) {
     let mut exited_surround = false;
-    if crate::nvapi::is_surround_active() {
-        log(sh, "exiting NVIDIA Surround...");
-        match crate::nvapi::disable_surround() {
-            Ok(true) => {
-                exited_surround = true;
-                // Wait up to 4 seconds for NVIDIA driver & Windows DisplayConfig to finish
-                // rebuilding independent monitor paths before calling SetDisplayConfig.
-                let deadline = Instant::now() + Duration::from_secs(4);
-                thread::sleep(Duration::from_millis(800));
-                while Instant::now() < deadline {
-                    if !crate::nvapi::is_surround_active() && display::capture().is_ok() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                log(sh, "NVIDIA Surround disabled");
+    match crate::nvapi::disable_surround() {
+        Ok(true) => {
+            exited_surround = true;
+            log(sh, "exiting NVIDIA Surround...");
+            crate::nvapi::wait_until_surround_inactive(Duration::from_secs(4));
+            log(sh, "NVIDIA Surround disabled");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            if crate::nvapi::is_surround_active() {
+                log(sh, format!("could not exit NVIDIA Surround: {e:#}"));
             }
-            Ok(false) => {}
-            Err(e) => log(sh, format!("could not exit NVIDIA Surround: {e:#}")),
         }
     }
     let Ok(path) = config::revert_path() else {
