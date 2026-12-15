@@ -5,12 +5,15 @@ pub mod cpu_diag;
 pub mod display;
 #[cfg(windows)]
 pub mod dpi;
+pub mod edid;
 #[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]
 pub mod focus;
 pub mod i18n;
 pub mod layout;
+#[cfg(windows)]
+pub mod nvapi;
 #[cfg(windows)]
 pub mod sys;
 #[cfg(windows)]

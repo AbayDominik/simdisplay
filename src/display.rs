@@ -1427,6 +1427,29 @@ pub fn enable_all() -> Result<()> {
     Ok(())
 }
 
+/// Resolve ordered monitor `device_path`s into live Windows GDI display names (`\\.\DISPLAY1`, ...).
+/// If `ordered_paths` is empty, all currently active monitors are returned sorted left-to-right by `x`.
+pub fn gdi_names_for_device_paths(ordered_paths: &[String]) -> Result<Vec<String>> {
+    let mut live = enumerate()?;
+    if live.is_empty() {
+        bail!("no active displays found");
+    }
+    if ordered_paths.is_empty() {
+        live.sort_by_key(|m| (m.x, m.y));
+        return Ok(live.into_iter().map(|m| m.gdi).collect());
+    }
+    let mut out = Vec::with_capacity(ordered_paths.len());
+    for wanted in ordered_paths {
+        let Some(found) = live.iter().find(|m| m.device_path == *wanted) else {
+            bail!("Surround monitor '{wanted}' is not currently connected/active");
+        };
+        if !out.iter().any(|g| g == &found.gdi) {
+            out.push(found.gdi.clone());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

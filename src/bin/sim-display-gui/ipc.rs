@@ -1,6 +1,6 @@
 use crate::update_worker::UpdateHandle;
 use serde::{Deserialize, Serialize};
-use sim_display::config::{self, Config};
+use sim_display::config::{self, Config, SurroundRule};
 use sim_display::engine::{self, Cmd, SharedRef};
 use sim_display::win_acl::SecurityDescriptor;
 use sim_display::{sys, tray};
@@ -39,6 +39,8 @@ pub enum IpcCmd {
     ConfirmProfile(String),
     ApplyWindow(String),
     Launch(String),
+    EnableSurround(SurroundRule),
+    DisableSurround,
 }
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
@@ -287,6 +289,8 @@ fn handle_ipc_request(
                 IpcCmd::ConfirmProfile(name) => Cmd::ConfirmProfile(name),
                 IpcCmd::ApplyWindow(key) => Cmd::ApplyWindow(key),
                 IpcCmd::Launch(key) => Cmd::Launch(key),
+                IpcCmd::EnableSurround(sr) => Cmd::EnableSurround(sr),
+                IpcCmd::DisableSurround => Cmd::DisableSurround,
             };
             engine::send(shared, engine_cmd);
             let cur_rev = engine::lock(shared).config_saved_revision;

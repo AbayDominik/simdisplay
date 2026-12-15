@@ -9,10 +9,12 @@ use ipc::{
     IpcRequest, IpcResponse, UiSnapshot,
 };
 use monitor_map::monitor_map;
-use sim_display::config::{self, Config, FullscreenRule, Language, Rule, WindowRule};
+use sim_display::config::{self, Config, FullscreenRule, Language, Rule, SurroundRule, WindowRule};
 use sim_display::display::{self, MonitorState, Profile};
+use sim_display::edid;
 use sim_display::engine;
 use sim_display::layout;
+use sim_display::nvapi;
 use sim_display::updater;
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
@@ -153,6 +155,18 @@ struct App {
     last_ppp: f32,
     rule_isolate: bool,
     rule_keep: Option<String>,
+    rule_surround: bool,
+    rule_surround_w: u32,
+    rule_surround_h: u32,
+    rule_surround_hz: u32,
+    rule_surround_bezel: i32,
+    nvapi_available: bool,
+    surround_w: u32,
+    surround_h: u32,
+    surround_hz: u32,
+    surround_bezel: i32,
+    edid_report: Option<edid::SurroundEdidReport>,
+    surround_feedback: Option<(bool, String)>,
     win_mode: usize, // 0 none, 1 span all, 2 custom rect
     borderless: bool,
     delay_ms: u64,
@@ -303,6 +317,18 @@ impl App {
             last_ppp: 0.0,
             rule_isolate: false,
             rule_keep: None,
+            rule_surround: false,
+            rule_surround_w: 1920,
+            rule_surround_h: 1080,
+            rule_surround_hz: 240,
+            rule_surround_bezel: 0,
+            nvapi_available: nvapi::is_available(),
+            surround_w: 1920,
+            surround_h: 1080,
+            surround_hz: 240,
+            surround_bezel: 0,
+            edid_report: None,
+            surround_feedback: None,
             win_mode: 1,
             borderless: true,
             delay_ms: 0,
@@ -414,6 +440,19 @@ impl App {
         self.rule_alttab = rule.restore_on_alt_tab;
         self.rule_isolate = rule.isolate;
         self.rule_keep = rule.keep_monitor.clone();
+        if let Some(sr) = &rule.surround {
+            self.rule_surround = sr.enabled;
+            self.rule_surround_w = sr.width;
+            self.rule_surround_h = sr.height;
+            self.rule_surround_hz = sr.refresh;
+            self.rule_surround_bezel = sr.bezel_px;
+        } else {
+            self.rule_surround = false;
+            self.rule_surround_w = 1920;
+            self.rule_surround_h = 1080;
+            self.rule_surround_hz = 240;
+            self.rule_surround_bezel = 0;
+        }
         self.win_mode = match &rule.window {
             None => 0,
             Some(WindowRule { rect: None, .. }) => 1,
@@ -450,6 +489,11 @@ impl App {
         self.rule_alttab = false;
         self.rule_isolate = false;
         self.rule_keep = None;
+        self.rule_surround = false;
+        self.rule_surround_w = 1920;
+        self.rule_surround_h = 1080;
+        self.rule_surround_hz = 240;
+        self.rule_surround_bezel = 0;
         self.win_mode = 1;
         self.borderless = true;
         self.delay_ms = 0;
@@ -1963,6 +2007,313 @@ impl eframe::App for App {
                             language,
                             "Tip: capture 'desktop' first, while your normal layout is active, then create the triple.",
                         ));
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(i18n::text(
+                            language,
+                            "NVIDIA Surround & EDID Timing Matcher",
+                        ))
+                        .default_open(self.nvapi_available)
+                        .show(ui, |ui| {
+                            ui.small(i18n::text(
+                                language,
+                                "Matches EDID sync polarities across mixed monitors so NVIDIA Surround + G-Sync can run at full refresh rate (e.g. 5760x1080 @ 240 Hz).",
+                            ));
+                            if !self.nvapi_available {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(240, 185, 95),
+                                    i18n::text(
+                                        language,
+                                        "NVIDIA driver not detected (nvapi64.dll unavailable).",
+                                    ),
+                                );
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(i18n::text(language, "Per-monitor"));
+                                let mut params_changed = false;
+                                params_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.surround_w)
+                                            .range(640..=7680),
+                                    )
+                                    .changed();
+                                ui.label("x");
+                                params_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.surround_h)
+                                            .range(480..=4320),
+                                    )
+                                    .changed();
+                                ui.label("@");
+                                params_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.surround_hz)
+                                            .range(24..=1000)
+                                            .suffix(" Hz"),
+                                    )
+                                    .changed();
+                                ui.label(i18n::text(language, "Bezel"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.surround_bezel)
+                                        .range(0..=500)
+                                        .suffix(" px"),
+                                );
+                                if params_changed
+                                    || ui
+                                        .button(i18n::text(language, "Check EDID timings"))
+                                        .clicked()
+                                    || self.edid_report.is_none()
+                                {
+                                    let edids = edid::read_connected_edids(&self.monitors);
+                                    self.edid_report = Some(
+                                        edid::check_surround_timing_compatibility(
+                                            &edids,
+                                            self.surround_w,
+                                            self.surround_h,
+                                            self.surround_hz,
+                                        ),
+                                    );
+                                }
+                            });
+
+                            if let Some(report) = &self.edid_report {
+                                if report.all_matched() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(130, 224, 170),
+                                        i18n::text(
+                                            language,
+                                            "All monitors match — ready for NVIDIA Surround!",
+                                        ),
+                                    );
+                                } else if report.reference_timing.is_none() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(240, 185, 95),
+                                        i18n::text(
+                                            language,
+                                            "No connected monitor advertises this resolution & Hz in its EDID.",
+                                        ),
+                                    );
+                                }
+                                for m in &report.monitors {
+                                    let ov_tag = if m.has_override {
+                                        format!(" [{}]", i18n::text(language, "EDID override active"))
+                                    } else {
+                                        String::new()
+                                    };
+                                    match &m.status {
+                                        edid::MonitorMatchStatus::Matched => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(130, 224, 170),
+                                                format!(
+                                                    "  • {}: {}{}",
+                                                    m.name,
+                                                    i18n::text(language, "Matched"),
+                                                    ov_tag
+                                                ),
+                                            );
+                                        }
+                                        edid::MonitorMatchStatus::PolarityOrTimingMismatch {
+                                            current_polarity,
+                                            reference_polarity,
+                                            current_pclk_khz,
+                                            reference_pclk_khz,
+                                        } => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(240, 185, 95),
+                                                format!(
+                                                    "  • {}: {} ({:.2} MHz) vs {} ({:.2} MHz){}",
+                                                    m.name,
+                                                    current_polarity,
+                                                    f64::from(*current_pclk_khz) / 1000.0,
+                                                    reference_polarity,
+                                                    f64::from(*reference_pclk_khz) / 1000.0,
+                                                    ov_tag
+                                                ),
+                                            );
+                                        }
+                                        edid::MonitorMatchStatus::MissingTiming => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(240, 185, 95),
+                                                format!(
+                                                    "  • {}: {}{}",
+                                                    m.name,
+                                                    i18n::text(
+                                                        language,
+                                                        "Missing timing (can be added via EDID override)",
+                                                    ),
+                                                    ov_tag
+                                                ),
+                                            );
+                                        }
+                                        edid::MonitorMatchStatus::OutOfRange(reason) => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 130, 115),
+                                                format!("  • {}: {reason}{ov_tag}", m.name),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                let needs_patch =
+                                    self.edid_report.as_ref().is_some_and(|r| r.needs_patch());
+                                if ui
+                                    .add_enabled(
+                                        elevated && needs_patch,
+                                        egui::Button::new(i18n::text(
+                                            language,
+                                            "Match EDID timings",
+                                        )),
+                                    )
+                                    .on_hover_text(i18n::text(
+                                        language,
+                                        "Write reversible Windows EDID_OVERRIDE entries so all connected monitors advertise identical timing & sync polarity at the target resolution and Hz, then restart the display adapter.",
+                                    ))
+                                    .clicked()
+                                {
+                                    match edid::apply_surround_edid_match(
+                                        &self.monitors,
+                                        self.surround_w,
+                                        self.surround_h,
+                                        self.surround_hz,
+                                    ) {
+                                        Ok(n) if n > 0 => {
+                                            self.refresh_monitors();
+                                            let edids = edid::read_connected_edids(&self.monitors);
+                                            self.edid_report = Some(
+                                                edid::check_surround_timing_compatibility(
+                                                    &edids,
+                                                    self.surround_w,
+                                                    self.surround_h,
+                                                    self.surround_hz,
+                                                ),
+                                            );
+                                            self.surround_feedback = Some((
+                                                true,
+                                                i18n::text(
+                                                    language,
+                                                    "EDID timings matched and display adapter restarted.",
+                                                )
+                                                .to_string(),
+                                            ));
+                                        }
+                                        Ok(_) => {
+                                            self.surround_feedback = Some((
+                                                true,
+                                                i18n::text(
+                                                    language,
+                                                    "All monitors already had matching EDID timings.",
+                                                )
+                                                .to_string(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.surround_feedback =
+                                                Some((false, format!("{e:#}")));
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        elevated,
+                                        egui::Button::new(i18n::text(
+                                            language,
+                                            "Reset EDID overrides",
+                                        )),
+                                    )
+                                    .on_hover_text(i18n::text(
+                                        language,
+                                        "Remove all Windows EDID_OVERRIDE entries from connected monitors and restart the display adapter.",
+                                    ))
+                                    .clicked()
+                                {
+                                    match edid::clear_edid_overrides(&self.monitors) {
+                                        Ok(n) if n > 0 => {
+                                            self.refresh_monitors();
+                                            let edids = edid::read_connected_edids(&self.monitors);
+                                            self.edid_report = Some(
+                                                edid::check_surround_timing_compatibility(
+                                                    &edids,
+                                                    self.surround_w,
+                                                    self.surround_h,
+                                                    self.surround_hz,
+                                                ),
+                                            );
+                                            self.surround_feedback = Some((
+                                                true,
+                                                i18n::text(
+                                                    language,
+                                                    "EDID overrides removed and display adapter restarted.",
+                                                )
+                                                .to_string(),
+                                            ));
+                                        }
+                                        Ok(_) => {
+                                            self.surround_feedback = Some((
+                                                true,
+                                                i18n::text(
+                                                    language,
+                                                    "No EDID overrides were present.",
+                                                )
+                                                .to_string(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.surround_feedback =
+                                                Some((false, format!("{e:#}")));
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.nvapi_available && self.monitors.len() >= 2,
+                                        egui::Button::new(i18n::text(
+                                            language,
+                                            "Enable Surround now",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    send_cmd(
+                                        &ipc,
+                                        IpcCmd::EnableSurround(SurroundRule {
+                                            enabled: true,
+                                            monitors: Vec::new(),
+                                            width: self.surround_w,
+                                            height: self.surround_h,
+                                            refresh: self.surround_hz,
+                                            bezel_px: self.surround_bezel,
+                                        }),
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.nvapi_available,
+                                        egui::Button::new(i18n::text(
+                                            language,
+                                            "Exit Surround / Restore",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    send_cmd(&ipc, IpcCmd::DisableSurround);
+                                }
+                            });
+                            if !elevated {
+                                ui.small(i18n::text(
+                                    language,
+                                    "Run Sim Display as Administrator (in Settings) to write or reset EDID overrides.",
+                                ));
+                            }
+                            if let Some((ok, msg)) = &self.surround_feedback {
+                                let color = if *ok {
+                                    egui::Color32::from_rgb(130, 224, 170)
+                                } else {
+                                    egui::Color32::from_rgb(245, 130, 115)
+                                };
+                                ui.colored_label(color, msg);
+                            }
+                        });
                         ui.separator();
                     }
 
@@ -2253,15 +2604,26 @@ impl eframe::App for App {
                                 };
                                 let revert_label = yes_no(language, r.wants_revert());
                                 let alt_tab_label = yes_no(language, r.restore_on_alt_tab);
+                                let surround_tag = r
+                                    .surround
+                                    .as_ref()
+                                    .filter(|s| s.enabled)
+                                    .map(|s| {
+                                        format!(
+                                            " | NVIDIA Surround {}x{} @ {} Hz",
+                                            s.width, s.height, s.refresh
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 if language == Language::Hungarian {
                                     ui.label(format!(
-                                        "      {prof} | {iso} | visszaállítás kilépéskor: {} | visszaállítás Alt-Tabkor: {} | {win}",
+                                        "      {prof}{surround_tag} | {iso} | visszaállítás kilépéskor: {} | visszaállítás Alt-Tabkor: {} | {win}",
                                         revert_label,
                                         alt_tab_label
                                     ));
                                 } else {
                                     ui.label(format!(
-                                        "      {prof} | {iso} | revert: {} | restore on alt-tab: {} | {win}",
+                                        "      {prof}{surround_tag} | {iso} | revert: {} | restore on alt-tab: {} | {win}",
                                         revert_label,
                                         alt_tab_label
                                     ));
@@ -2353,16 +2715,71 @@ impl eframe::App for App {
                                     language,
                                     "Choose the game executable above; the launch target is only needed for the Launch button.",
                                 ));
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut self.rule_surround,
+                                            i18n::text(
+                                                language,
+                                                "Use NVIDIA Surround (enables G-Sync across triples)",
+                                            ),
+                                        )
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Merge connected monitors into one logical NVIDIA Surround display while this game runs so G-Sync stays active, then exit Surround and restore your desktop when the game closes.",
+                                        ))
+                                        .changed()
+                                        && self.rule_surround
+                                    {
+                                        self.rule_alttab = false;
+                                        self.rule_isolate = false;
+                                        self.rule_revert = true;
+                                        self.win_mode = 0;
+                                    }
+                                    if self.rule_surround {
+                                        ui.label(i18n::text(language, "Per-monitor"));
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.rule_surround_w)
+                                                .range(640..=7680),
+                                        );
+                                        ui.label("x");
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.rule_surround_h)
+                                                .range(480..=4320),
+                                        );
+                                        ui.label("@");
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.rule_surround_hz)
+                                                .range(24..=1000)
+                                                .suffix(" Hz"),
+                                        );
+                                        ui.label(i18n::text(language, "Bezel"));
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.rule_surround_bezel)
+                                                .range(0..=500)
+                                                .suffix(" px"),
+                                        );
+                                    }
+                                });
+                                if self.rule_surround {
+                                    ui.small(i18n::text(
+                                        language,
+                                        "Alt-Tab restore is disabled in NVIDIA Surround mode.",
+                                    ));
+                                }
                                 ui.horizontal(|ui| {
-                                    ui.checkbox(
-                                        &mut self.rule_isolate,
-                                        i18n::text(language, "switch other monitors off"),
+                                    ui.add_enabled(
+                                        !self.rule_surround,
+                                        egui::Checkbox::new(
+                                            &mut self.rule_isolate,
+                                            i18n::text(language, "switch other monitors off"),
+                                        ),
                                     )
                                     .on_hover_text(i18n::text(
                                         language,
                                         "Turn off every monitor except the selected one while this game is running.",
                                     ));
-                                    if self.rule_isolate {
+                                    if self.rule_isolate && !self.rule_surround {
                                         egui::ComboBox::from_label(i18n::text(language, "keep"))
                                             .selected_text(monitor_label(
                                                 &self.monitors,
@@ -2387,7 +2804,9 @@ impl eframe::App for App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    let forced_revert = self.rule_isolate || self.rule_alttab;
+                                    let forced_revert = self.rule_isolate
+                                        || self.rule_alttab
+                                        || self.rule_surround;
                                     let mut revert_checked = self.rule_revert || forced_revert;
                                     if ui
                                         .add_enabled(
@@ -2405,9 +2824,15 @@ impl eframe::App for App {
                                     {
                                         self.rule_revert = revert_checked;
                                     }
-                                    ui.checkbox(
-                                        &mut self.rule_alttab,
-                                        i18n::text(language, "restore when I alt-tab away"),
+                                    if self.rule_surround {
+                                        self.rule_alttab = false;
+                                    }
+                                    ui.add_enabled(
+                                        !self.rule_surround,
+                                        egui::Checkbox::new(
+                                            &mut self.rule_alttab,
+                                            i18n::text(language, "restore when I alt-tab away"),
+                                        ),
                                     )
                                     .on_hover_text(i18n::text(
                                         language,
@@ -2781,29 +3206,54 @@ impl eframe::App for App {
                                         } else {
                                             None
                                         };
+                                        let surround = if self.rule_surround {
+                                            Some(SurroundRule {
+                                                enabled: true,
+                                                monitors: Vec::new(),
+                                                width: self.rule_surround_w,
+                                                height: self.rule_surround_h,
+                                                refresh: self.rule_surround_hz,
+                                                bezel_px: self.rule_surround_bezel,
+                                            })
+                                        } else {
+                                            None
+                                        };
                                         let rule = Rule {
                                             id: self.rule_id.clone(),
                                             exe,
                                             exe_path,
                                             window_title,
-                                            profile: self.rule_profile.clone(),
+                                            profile: if self.rule_surround {
+                                                String::new()
+                                            } else {
+                                                self.rule_profile.clone()
+                                            },
                                             revert_on_exit: self.rule_revert
                                                 || self.rule_isolate
-                                                || self.rule_alttab,
+                                                || self.rule_alttab
+                                                || self.rule_surround,
                                             enabled: true,
-                                            window,
+                                            window: if self.rule_surround {
+                                                None
+                                            } else {
+                                                window
+                                            },
                                             launch,
                                             launch_args,
                                             pre_launch,
                                             post_exit,
                                             hdr: self.rule_hdr,
-                                            isolate: self.rule_isolate,
-                                            keep_monitor: if self.rule_isolate {
+                                            isolate: !self.rule_surround && self.rule_isolate,
+                                            keep_monitor: if !self.rule_surround
+                                                && self.rule_isolate
+                                            {
                                                 self.rule_keep.clone()
                                             } else {
                                                 None
                                             },
-                                            restore_on_alt_tab: self.rule_alttab,
+                                            restore_on_alt_tab: !self.rule_surround
+                                                && self.rule_alttab,
+                                            surround,
                                         };
                                         self.rule_error = None;
                                         let edit_rule_index = self.edit_rule_index;
@@ -3023,6 +3473,7 @@ mod tests {
                 isolate: false,
                 keep_monitor: None,
                 restore_on_alt_tab: false,
+                surround: None,
             }],
             ..Config::default()
         };

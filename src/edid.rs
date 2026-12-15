@@ -1,0 +1,873 @@
+//! EDID 1.4 / CTA-861 Detailed Timing Descriptor parser, Surround compatibility
+//! checker, and reversible Windows `EDID_OVERRIDE` patcher.
+
+use anyhow::{anyhow, bail, Result};
+
+/// Decoded 18-byte EDID Detailed Timing Descriptor (DTD).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedTiming {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_clock_hz: u64,
+    pub h_total: u32,
+    pub v_total: u32,
+    pub h_front_porch: u32,
+    pub h_sync_width: u32,
+    pub v_front_porch: u32,
+    pub v_sync_width: u32,
+    pub h_sync_positive: bool,
+    pub v_sync_positive: bool,
+    pub raw: [u8; 18],
+}
+
+impl DetailedTiming {
+    pub fn decode(d: &[u8; 18]) -> Option<Self> {
+        let pclk_10khz = u16::from_le_bytes([d[0], d[1]]);
+        if pclk_10khz == 0 {
+            return None;
+        }
+        let width = u32::from(d[2]) | (u32::from(d[4] & 0xF0) << 4);
+        let h_blank = u32::from(d[3]) | (u32::from(d[4] & 0x0F) << 8);
+        let height = u32::from(d[5]) | (u32::from(d[7] & 0xF0) << 4);
+        let v_blank = u32::from(d[6]) | (u32::from(d[7] & 0x0F) << 8);
+        if width == 0 || height == 0 || h_blank == 0 || v_blank == 0 {
+            return None;
+        }
+        let h_front_porch = u32::from(d[8]) | (u32::from(d[11] & 0xC0) << 2);
+        let h_sync_width = u32::from(d[9]) | (u32::from(d[11] & 0x30) << 4);
+        let v_front_porch = u32::from((d[10] & 0xF0) >> 4) | (u32::from(d[11] & 0x0C) << 2);
+        let v_sync_width = u32::from(d[10] & 0x0F) | (u32::from(d[11] & 0x03) << 4);
+        let flags = d[17];
+        // Digital separate sync uses bit 1 for H polarity and bit 2 for V polarity.
+        let h_sync_positive = (flags & 0x02) != 0;
+        let v_sync_positive = (flags & 0x04) != 0;
+        Some(Self {
+            width,
+            height,
+            pixel_clock_hz: u64::from(pclk_10khz) * 10_000,
+            h_total: width + h_blank,
+            v_total: height + v_blank,
+            h_front_porch,
+            h_sync_width,
+            v_front_porch,
+            v_sync_width,
+            h_sync_positive,
+            v_sync_positive,
+            raw: *d,
+        })
+    }
+
+    pub fn refresh_hz(&self) -> f64 {
+        let denom = u64::from(self.h_total) * u64::from(self.v_total);
+        if denom == 0 {
+            0.0
+        } else {
+            self.pixel_clock_hz as f64 / denom as f64
+        }
+    }
+
+    pub fn polarity_label(&self) -> &'static str {
+        match (self.h_sync_positive, self.v_sync_positive) {
+            (true, true) => "+/+",
+            (true, false) => "+/-",
+            (false, true) => "-/+",
+            (false, false) => "-/-",
+        }
+    }
+
+    /// Returns true if two DTDs share identical timing parameters (excluding physical mm size).
+    pub fn timing_matches(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.pixel_clock_hz == other.pixel_clock_hz
+            && self.h_total == other.h_total
+            && self.v_total == other.v_total
+            && self.h_front_porch == other.h_front_porch
+            && self.h_sync_width == other.h_sync_width
+            && self.v_front_porch == other.v_front_porch
+            && self.v_sync_width == other.v_sync_width
+            && self.h_sync_positive == other.h_sync_positive
+            && self.v_sync_positive == other.v_sync_positive
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeLimits {
+    pub v_min_hz: u32,
+    pub v_max_hz: u32,
+    pub max_pixel_clock_mhz: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DtdLocation {
+    pub block_index: usize,
+    pub offset: usize,
+    pub timing: DetailedTiming,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorEdid {
+    pub name: String,
+    pub device_path: String,
+    pub blocks: Vec<[u8; 128]>,
+    pub has_override: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorMatchStatus {
+    Matched,
+    PolarityOrTimingMismatch {
+        current_polarity: &'static str,
+        reference_polarity: &'static str,
+        current_pclk_khz: u32,
+        reference_pclk_khz: u32,
+    },
+    MissingTiming,
+    OutOfRange(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorEdidCheck {
+    pub name: String,
+    pub device_path: String,
+    pub status: MonitorMatchStatus,
+    pub has_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SurroundEdidReport {
+    pub target_width: u32,
+    pub target_height: u32,
+    pub target_hz: u32,
+    pub reference_monitor: Option<String>,
+    pub reference_timing: Option<DetailedTiming>,
+    pub monitors: Vec<MonitorEdidCheck>,
+}
+
+impl SurroundEdidReport {
+    pub fn all_matched(&self) -> bool {
+        self.reference_timing.is_some()
+            && !self.monitors.is_empty()
+            && self
+                .monitors
+                .iter()
+                .all(|m| m.status == MonitorMatchStatus::Matched)
+    }
+
+    pub fn needs_patch(&self) -> bool {
+        self.reference_timing.is_some()
+            && self.monitors.iter().any(|m| {
+                matches!(
+                    m.status,
+                    MonitorMatchStatus::PolarityOrTimingMismatch { .. }
+                        | MonitorMatchStatus::MissingTiming
+                )
+            })
+    }
+}
+
+pub fn parse_edid_blocks(raw: &[u8]) -> Result<Vec<[u8; 128]>> {
+    if raw.len() < 128 || !raw.len().is_multiple_of(128) {
+        bail!("EDID length {} is not a multiple of 128 bytes", raw.len());
+    }
+    if raw[..8] != [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
+        bail!("invalid EDID header");
+    }
+    let (chunks, _) = raw.as_chunks::<128>();
+    Ok(chunks.to_vec())
+}
+
+pub fn recompute_checksum(block: &mut [u8; 128]) {
+    let sum = block[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    block[127] = 0u8.wrapping_sub(sum);
+}
+
+pub fn checksum_valid(block: &[u8; 128]) -> bool {
+    block.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+pub fn parse_range_limits(blocks: &[[u8; 128]]) -> Option<RangeLimits> {
+    let blk = blocks.first()?;
+    for off in [54usize, 72, 90, 108] {
+        if blk[off..off + 4] == [0x00, 0x00, 0x00, 0xFD] {
+            let f4 = blk[off + 4];
+            let mut v_min = u32::from(blk[off + 5]);
+            let mut v_max = u32::from(blk[off + 6]);
+            if (f4 & 0x01) != 0 {
+                v_min += 255;
+            }
+            if (f4 & 0x02) != 0 {
+                v_max += 255;
+            }
+            let max_pclk = u32::from(blk[off + 9]) * 10;
+            return Some(RangeLimits {
+                v_min_hz: v_min,
+                v_max_hz: v_max,
+                max_pixel_clock_mhz: max_pclk,
+            });
+        }
+    }
+    None
+}
+
+pub fn find_dtds(blocks: &[[u8; 128]]) -> Vec<DtdLocation> {
+    let mut out = Vec::new();
+    if let Some(blk0) = blocks.first() {
+        for off in [54usize, 72, 90, 108] {
+            let mut raw = [0u8; 18];
+            raw.copy_from_slice(&blk0[off..off + 18]);
+            if let Some(timing) = DetailedTiming::decode(&raw) {
+                out.push(DtdLocation {
+                    block_index: 0,
+                    offset: off,
+                    timing,
+                });
+            }
+        }
+    }
+    for (bi, blk) in blocks.iter().enumerate().skip(1) {
+        if blk[0] != 0x02 {
+            continue;
+        }
+        let dtd_start = usize::from(blk[2]);
+        if !(4..=127).contains(&dtd_start) {
+            continue;
+        }
+        let mut off = dtd_start;
+        while off + 18 <= 127 {
+            let mut raw = [0u8; 18];
+            raw.copy_from_slice(&blk[off..off + 18]);
+            if let Some(timing) = DetailedTiming::decode(&raw) {
+                out.push(DtdLocation {
+                    block_index: bi,
+                    offset: off,
+                    timing,
+                });
+            } else {
+                break;
+            }
+            off += 18;
+        }
+    }
+    out
+}
+
+fn native_resolution(blocks: &[[u8; 128]]) -> Option<(u32, u32)> {
+    let blk0 = blocks.first()?;
+    let mut raw = [0u8; 18];
+    raw.copy_from_slice(&blk0[54..72]);
+    let t = DetailedTiming::decode(&raw)?;
+    Some((t.width, t.height))
+}
+
+fn find_matching_mode(
+    blocks: &[[u8; 128]],
+    target_w: u32,
+    target_h: u32,
+    target_hz: u32,
+) -> Option<DtdLocation> {
+    find_dtds(blocks).into_iter().find(|loc| {
+        loc.timing.width == target_w
+            && loc.timing.height == target_h
+            && (loc.timing.refresh_hz() - f64::from(target_hz)).abs() <= 1.25
+    })
+}
+
+fn validate_against_range(blocks: &[[u8; 128]], ref_timing: &DetailedTiming) -> Result<()> {
+    if let Some(limits) = parse_range_limits(blocks) {
+        let hz = ref_timing.refresh_hz();
+        if limits.v_max_hz > 0 && hz > f64::from(limits.v_max_hz) + 1.5 {
+            bail!(
+                "{:.1} Hz exceeds monitor max vertical rate ({} Hz)",
+                hz,
+                limits.v_max_hz
+            );
+        }
+        let pclk_mhz = (ref_timing.pixel_clock_hz as f64) / 1_000_000.0;
+        if limits.max_pixel_clock_mhz > 0 && pclk_mhz > f64::from(limits.max_pixel_clock_mhz) + 1.0
+        {
+            bail!(
+                "{:.1} MHz exceeds monitor max pixel clock ({} MHz)",
+                pclk_mhz,
+                limits.max_pixel_clock_mhz
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Analyze connected monitors' EDIDs to see whether NVIDIA Surround can run at
+/// `(target_w x target_h) @ target_hz` per display.
+pub fn check_surround_timing_compatibility(
+    monitors: &[MonitorEdid],
+    target_w: u32,
+    target_h: u32,
+    target_hz: u32,
+) -> SurroundEdidReport {
+    // Prefer a reference monitor whose native panel resolution matches target_w x target_h
+    // (for mixed triples like 1440p center + 1080p sides, the 1080p sides define the Surround timing).
+    let ref_candidate = monitors
+        .iter()
+        .filter_map(|m| {
+            let loc = find_matching_mode(&m.blocks, target_w, target_h, target_hz)?;
+            let is_native = native_resolution(&m.blocks) == Some((target_w, target_h));
+            Some((is_native, m, loc.timing))
+        })
+        .max_by_key(|(is_native, _, _)| u8::from(*is_native));
+
+    let Some((_, ref_mon, ref_timing)) = ref_candidate else {
+        let checks = monitors
+            .iter()
+            .map(|m| MonitorEdidCheck {
+                name: m.name.clone(),
+                device_path: m.device_path.clone(),
+                status: MonitorMatchStatus::MissingTiming,
+                has_override: m.has_override,
+            })
+            .collect();
+        return SurroundEdidReport {
+            target_width: target_w,
+            target_height: target_h,
+            target_hz,
+            reference_monitor: None,
+            reference_timing: None,
+            monitors: checks,
+        };
+    };
+
+    let mut checks = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let status = match find_matching_mode(&m.blocks, target_w, target_h, target_hz) {
+            Some(loc) if loc.timing.timing_matches(&ref_timing) => MonitorMatchStatus::Matched,
+            Some(loc) => match validate_against_range(&m.blocks, &ref_timing) {
+                Ok(()) => MonitorMatchStatus::PolarityOrTimingMismatch {
+                    current_polarity: loc.timing.polarity_label(),
+                    reference_polarity: ref_timing.polarity_label(),
+                    current_pclk_khz: (loc.timing.pixel_clock_hz / 1000) as u32,
+                    reference_pclk_khz: (ref_timing.pixel_clock_hz / 1000) as u32,
+                },
+                Err(e) => MonitorMatchStatus::OutOfRange(format!("{e:#}")),
+            },
+            None => match validate_against_range(&m.blocks, &ref_timing) {
+                Ok(()) => MonitorMatchStatus::MissingTiming,
+                Err(e) => MonitorMatchStatus::OutOfRange(format!("{e:#}")),
+            },
+        };
+        checks.push(MonitorEdidCheck {
+            name: m.name.clone(),
+            device_path: m.device_path.clone(),
+            status,
+            has_override: m.has_override,
+        });
+    }
+
+    SurroundEdidReport {
+        target_width: target_w,
+        target_height: target_h,
+        target_hz,
+        reference_monitor: Some(ref_mon.name.clone()),
+        reference_timing: Some(ref_timing),
+        monitors: checks,
+    }
+}
+
+/// Patch `target_blocks` so its CTA-861 extension block advertises the exact `ref_timing`
+/// (preserving physical image size bytes, Base Block native resolution, Range Limits/VRR,
+/// and DisplayID extension blocks verbatim).
+pub fn patch_edid_for_timing(
+    target_blocks: &[[u8; 128]],
+    ref_timing: &DetailedTiming,
+) -> Result<Vec<[u8; 128]>> {
+    if target_blocks.is_empty() {
+        bail!("target EDID has no blocks");
+    }
+    validate_against_range(target_blocks, ref_timing)?;
+
+    let mut patched = target_blocks.to_vec();
+    let mut dtd = ref_timing.raw;
+
+    // Preserve target monitor's physical dimensions (bytes 12..15) from its native DTD.
+    if let Some(first_dtd) = find_dtds(target_blocks).first() {
+        dtd[12..15].copy_from_slice(&first_dtd.timing.raw[12..15]);
+    }
+
+    // 1. If target already has a matching resolution+Hz DTD in a CTA-861 block, replace it
+    //    in-place so NVIDIA Surround sees one unambiguous timing with identical polarity.
+    if let Some(existing) = find_dtds(&patched).into_iter().find(|loc| {
+        loc.block_index > 0
+            && loc.timing.width == ref_timing.width
+            && loc.timing.height == ref_timing.height
+            && (loc.timing.refresh_hz() - ref_timing.refresh_hz()).abs() <= 1.25
+    }) {
+        patched[existing.block_index][existing.offset..existing.offset + 18].copy_from_slice(&dtd);
+        recompute_checksum(&mut patched[existing.block_index]);
+        return Ok(patched);
+    }
+
+    // 2. Otherwise append into the first free 18-byte zero slot in any CTA-861 extension block.
+    for blk in patched.iter_mut().skip(1) {
+        if blk[0] != 0x02 {
+            continue;
+        }
+        let dtd_start = usize::from(blk[2]);
+        if !(4..=127).contains(&dtd_start) {
+            continue;
+        }
+        let mut off = dtd_start;
+        while off + 18 <= 127 {
+            if blk[off..off + 18].iter().all(|&b| b == 0) {
+                blk[off..off + 18].copy_from_slice(&dtd);
+                recompute_checksum(blk);
+                return Ok(patched);
+            }
+            off += 18;
+        }
+    }
+
+    Err(anyhow!(
+        "target monitor EDID has no free CTA-861 DTD slot to insert {}x{} @ {:.0} Hz",
+        ref_timing.width,
+        ref_timing.height,
+        ref_timing.refresh_hz()
+    ))
+}
+
+/// Parse a Windows display device path (`\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{...}`)
+/// into the registry subkey `SYSTEM\CurrentControlSet\Enum\DISPLAY\<hw>\<inst>\Device Parameters`.
+pub fn device_path_to_reg_subkey(device_path: &str) -> Option<String> {
+    let trimmed = device_path.trim_start_matches(r#"\\?\"#);
+    let mut parts = trimmed.split('#');
+    let bus = parts.next()?;
+    let hw = parts.next()?;
+    let inst = parts.next()?;
+    if !bus.eq_ignore_ascii_case("DISPLAY") || hw.is_empty() || inst.is_empty() {
+        return None;
+    }
+    Some(format!(
+        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{hw}\{inst}\Device Parameters"
+    ))
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use crate::display::MonitorState;
+    use anyhow::Context;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+
+    const NO_WIN: u32 = 0x0800_0000;
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn read_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
+        let wname = wide(name);
+        let mut typ = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        unsafe {
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                Some(&mut typ),
+                None,
+                Some(&mut len),
+            )
+            .is_err()
+                || typ != REG_BINARY
+                || len == 0
+            {
+                return None;
+            }
+            let mut buf = vec![0u8; len as usize];
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                Some(&mut typ),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+            .ok()
+            .ok()?;
+            buf.truncate(len as usize);
+            Some(buf)
+        }
+    }
+
+    fn read_override_blocks(dev_params: HKEY) -> Option<Vec<[u8; 128]>> {
+        let sub = wide("EDID_OVERRIDE");
+        let mut ov_key = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                dev_params,
+                PCWSTR(sub.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut ov_key,
+            )
+            .is_err()
+            {
+                return None;
+            }
+        }
+        let mut blocks = Vec::new();
+        for idx in 0..8u32 {
+            let Some(data) = read_reg_binary(ov_key, &idx.to_string()) else {
+                break;
+            };
+            if data.len() != 128 {
+                break;
+            }
+            let mut blk = [0u8; 128];
+            blk.copy_from_slice(&data);
+            blocks.push(blk);
+        }
+        unsafe {
+            let _ = RegCloseKey(ov_key);
+        }
+        (!blocks.is_empty()).then_some(blocks)
+    }
+
+    /// Read live EDID blocks (preferring active `EDID_OVERRIDE` if present) for all connected monitors.
+    pub fn read_connected_edids(monitors: &[MonitorState]) -> Vec<MonitorEdid> {
+        let mut out = Vec::new();
+        for m in monitors {
+            let Some(subkey) = device_path_to_reg_subkey(&m.device_path) else {
+                continue;
+            };
+            let wsub = wide(&subkey);
+            let mut hkey = HKEY::default();
+            if unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(wsub.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut hkey,
+                )
+            }
+            .is_err()
+            {
+                continue;
+            }
+            let ov = read_override_blocks(hkey);
+            let blocks = if let Some(ov_blocks) = ov {
+                Some((ov_blocks, true))
+            } else {
+                read_reg_binary(hkey, "EDID")
+                    .and_then(|raw| parse_edid_blocks(&raw).ok())
+                    .map(|b| (b, false))
+            };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if let Some((blocks, has_override)) = blocks {
+                out.push(MonitorEdid {
+                    name: m.name.clone(),
+                    device_path: m.device_path.clone(),
+                    blocks,
+                    has_override,
+                });
+            }
+        }
+        out
+    }
+
+    fn write_override_blocks(device_path: &str, blocks: &[[u8; 128]]) -> Result<()> {
+        let subkey = device_path_to_reg_subkey(device_path)
+            .ok_or_else(|| anyhow!("cannot map monitor path '{device_path}' to registry"))?;
+        let ov_path = format!(r"{subkey}\EDID_OVERRIDE");
+        let wov = wide(&ov_path);
+        let mut ov_key = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wov.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut ov_key,
+                None,
+            )
+            .ok()
+            .context("failed to create EDID_OVERRIDE key (run Sim Display as Administrator)")?;
+        }
+        let res = (|| -> Result<()> {
+            for (idx, blk) in blocks.iter().enumerate() {
+                let wname = wide(&idx.to_string());
+                unsafe {
+                    RegSetValueExW(
+                        ov_key,
+                        PCWSTR(wname.as_ptr()),
+                        Some(0),
+                        REG_BINARY,
+                        Some(blk),
+                    )
+                    .ok()
+                    .with_context(|| format!("failed to write EDID_OVERRIDE block {idx}"))?;
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            let _ = RegCloseKey(ov_key);
+        }
+        res
+    }
+
+    /// Write `EDID_OVERRIDE` entries for any connected monitor whose `(target_w, target_h, target_hz)`
+    /// timing disagrees with the reference monitor, then restart the GPU display adapter.
+    /// Returns the number of monitors patched.
+    pub fn apply_surround_edid_match(
+        monitors: &[MonitorState],
+        target_w: u32,
+        target_h: u32,
+        target_hz: u32,
+    ) -> Result<usize> {
+        if !crate::sys::is_elevated() {
+            bail!("Administrator privileges are required to write Windows EDID_OVERRIDE entries");
+        }
+        let edids = read_connected_edids(monitors);
+        let report = check_surround_timing_compatibility(&edids, target_w, target_h, target_hz);
+        let ref_timing = report.reference_timing.as_ref().ok_or_else(|| {
+            anyhow!(
+                "no connected monitor advertises {}x{} @ {} Hz in its EDID",
+                target_w,
+                target_h,
+                target_hz
+            )
+        })?;
+
+        let mut patched_count = 0usize;
+        for (mon_edid, check) in edids.iter().zip(report.monitors.iter()) {
+            match &check.status {
+                MonitorMatchStatus::Matched => continue,
+                MonitorMatchStatus::OutOfRange(reason) => {
+                    bail!("{} cannot safely accept timing: {reason}", mon_edid.name);
+                }
+                MonitorMatchStatus::PolarityOrTimingMismatch { .. }
+                | MonitorMatchStatus::MissingTiming => {
+                    // Always patch from the original hardware EDID if available so repeated patches stay clean.
+                    let base_blocks = read_original_hardware_edid(&mon_edid.device_path)
+                        .unwrap_or_else(|| mon_edid.blocks.clone());
+                    let new_blocks = patch_edid_for_timing(&base_blocks, ref_timing)?;
+                    write_override_blocks(&mon_edid.device_path, &new_blocks)?;
+                    patched_count += 1;
+                }
+            }
+        }
+        if patched_count > 0 {
+            restart_display_adapters()?;
+        }
+        Ok(patched_count)
+    }
+
+    fn read_original_hardware_edid(device_path: &str) -> Option<Vec<[u8; 128]>> {
+        let subkey = device_path_to_reg_subkey(device_path)?;
+        let wsub = wide(&subkey);
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wsub.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+            .ok()
+            .ok()?;
+        }
+        let raw = read_reg_binary(hkey, "EDID");
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        raw.and_then(|r| parse_edid_blocks(&r).ok())
+    }
+
+    /// Delete any `EDID_OVERRIDE` keys created on connected monitors and restart display adapters.
+    pub fn clear_edid_overrides(monitors: &[MonitorState]) -> Result<usize> {
+        if !crate::sys::is_elevated() {
+            bail!("Administrator privileges are required to remove Windows EDID_OVERRIDE entries");
+        }
+        let mut removed = 0usize;
+        for m in monitors {
+            let Some(subkey) = device_path_to_reg_subkey(&m.device_path) else {
+                continue;
+            };
+            let ov_path = format!(r"{subkey}\EDID_OVERRIDE");
+            let wov = wide(&ov_path);
+            let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
+            if rc.is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            restart_display_adapters()?;
+        }
+        Ok(removed)
+    }
+
+    fn pnputil_exe() -> PathBuf {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root).join("System32").join("pnputil.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from("pnputil.exe")
+    }
+
+    /// Restart active Windows Display adapters via `pnputil.exe` so `EDID_OVERRIDE`
+    /// takes effect immediately without a full reboot (equivalent to CRU restart64).
+    pub fn restart_display_adapters() -> Result<()> {
+        let exe = pnputil_exe();
+        let out = Command::new(&exe)
+            .args(["/enum-devices", "/class", "Display", "/connected"])
+            .creation_flags(NO_WIN)
+            .output()
+            .context("run pnputil /enum-devices")?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ids = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Instance ID:") {
+                let id = rest.trim();
+                if !id.is_empty() {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        if ids.is_empty() {
+            bail!("no connected Display adapter found to restart; reboot Windows to apply EDID_OVERRIDE");
+        }
+        for id in ids {
+            let status = Command::new(&exe)
+                .args(["/restart-device", &id])
+                .creation_flags(NO_WIN)
+                .status()
+                .with_context(|| format!("restart display adapter {id}"))?;
+            if !status.success() {
+                bail!("pnputil /restart-device failed for {id}; reboot Windows to apply EDID_OVERRIDE");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use win::{
+    apply_surround_edid_match, clear_edid_overrides, read_connected_edids, restart_display_adapters,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_b64_fixture(s: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut val = 0u32;
+        let mut bits = 0u32;
+        let mut out = Vec::new();
+        for b in s.bytes() {
+            if b == b'=' {
+                break;
+            }
+            if let Some(pos) = TABLE.iter().position(|&c| c == b) {
+                val = (val << 6) | (pos as u32);
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push(((val >> bits) & 0xFF) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    // Real EDID captures from AOC 27G4ZR (1080p 240Hz) + ASUS VG27AQML5A (1440p 300Hz).
+    const AOC_27G4ZR_B64: &str = "AP///////wAF45K05AgAACIkAQS1PCJ4P1q1rlBPnSQNUFS/7wDRwIGAMWgxfEVoRXxhaGF8AjqAGHE4LUBYLEUAVVAhAAAeAAAA/wAyUzVTOEhBMDAyMjc2AAAA/AAyN0c0WlIKICAgICAgAAAA/Qww8BkZPAEKICAgICAgASECAzLxTAEDBRQEEx8SAhGQPyMJBweDAQAA4wXjAeYGBwFiYgBtGgAAAgEw8AAAAAAAAHTYgKBwOB5AMEA1AFVQIQAAHhyCgIhwOC1AMCA1AFVQIQAAGotvgKBwOEBAMCA1AFVQIQAAHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAkw==";
+    const ASUS_VG27AQML5A_B64: &str = "AP///////wAGsx0nAQEBARgkAQS1PCF4O9FArVBDrSYMUFQlSgCBQIGAgcCpQNHAAQEBAQEBVl4AoKCgKVAwIDUAVE8hAAAaAAAA/Q4wLaCgfwEKICAgICAgAAAA/ABWRzI3QVFNTDVBCiAgAAAA/wBXNkxNQVMwMzAzMjMKAvoCAzjxSwEDAhIREwQfkD9AIwkHB4MBAADjBcAAdBoAAAMBMPAAAAAAAAAsAQAAAAAA5gYFAWlpJBrmgKBwOGRAMCA1AFRPIQAAGm/CAKCgoFVQMCA6AFRPIQAAGgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/3ASeQMAAwFkXjEBBH8HnwAvgB8ANwSsAAIABAAI7AAE/wmfAC+AHwCfBWYAAgAJAD0RAQT/CZ8AL4AfAJ8FdgACAAkAypwBBP8JnwAvgB8AnwWyAAIACQDf6gEE/wmfAC+AHwCfBWMAAgAEAAAAAAAAAAAAAAAAAAAAAAAAAJaQ";
+
+    #[test]
+    fn detects_and_patches_real_mixed_triple_240hz_polarity_mismatch() {
+        let aoc = parse_edid_blocks(&decode_b64_fixture(AOC_27G4ZR_B64)).unwrap();
+        let asus = parse_edid_blocks(&decode_b64_fixture(ASUS_VG27AQML5A_B64)).unwrap();
+        assert_eq!(aoc.len(), 2);
+        assert_eq!(asus.len(), 3);
+        assert!(aoc.iter().all(checksum_valid));
+        assert!(asus.iter().all(checksum_valid));
+
+        let monitors = vec![
+            MonitorEdid {
+                name: "27G4ZR Left".into(),
+                device_path: r#"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4355#{e6f07b5f}"#.into(),
+                blocks: aoc.clone(),
+                has_override: false,
+            },
+            MonitorEdid {
+                name: "VG27AQML5A Center".into(),
+                device_path: r#"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f}"#.into(),
+                blocks: asus.clone(),
+                has_override: false,
+            },
+            MonitorEdid {
+                name: "27G4ZR Right".into(),
+                device_path: r#"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4357#{e6f07b5f}"#.into(),
+                blocks: aoc.clone(),
+                has_override: false,
+            },
+        ];
+
+        let report = check_surround_timing_compatibility(&monitors, 1920, 1080, 240);
+        assert!(!report.all_matched());
+        assert!(report.needs_patch());
+        assert_eq!(
+            report.monitors[1].status,
+            MonitorMatchStatus::PolarityOrTimingMismatch {
+                current_polarity: "+/-",
+                reference_polarity: "+/+",
+                current_pclk_khz: 589_060,
+                reference_pclk_khz: 554_120,
+            }
+        );
+
+        let ref_timing = report.reference_timing.as_ref().unwrap();
+        let patched_asus = patch_edid_for_timing(&asus, ref_timing).unwrap();
+        assert_eq!(patched_asus.len(), 3);
+        assert!(patched_asus.iter().all(checksum_valid));
+        // Block 0 (native 2560x1440 + VRR range limits) and Block 2 (DisplayID 300 Hz) remain intact!
+        assert_eq!(patched_asus[0], asus[0]);
+        assert_eq!(patched_asus[2], asus[2]);
+
+        let mut after = monitors;
+        after[1].blocks = patched_asus;
+        let report_after = check_surround_timing_compatibility(&after, 1920, 1080, 240);
+        assert!(report_after.all_matched());
+        assert!(!report_after.needs_patch());
+    }
+
+    #[test]
+    fn device_path_maps_to_expected_registry_subkey() {
+        assert_eq!(
+            device_path_to_reg_subkey(
+                r#"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"#
+            )
+            .as_deref(),
+            Some(
+                r"SYSTEM\CurrentControlSet\Enum\DISPLAY\AUS271D\5&5ede980&0&UID4353\Device Parameters"
+            )
+        );
+        assert_eq!(device_path_to_reg_subkey(r#"\\?\USB#VID_1234#1234"#), None);
+    }
+}

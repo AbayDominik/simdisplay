@@ -455,6 +455,61 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Use \"Restore displays\" at the top to undo a test." => {
             "Használd felül a \"Kijelzők visszaállítása\" gombot a teszt visszavonásához."
         }
+        "NVIDIA Surround & EDID Timing Matcher" => {
+            "NVIDIA Surround és EDID időzítés-illesztő"
+        }
+        "Matches EDID sync polarities across mixed monitors so NVIDIA Surround + G-Sync can run at full refresh rate (e.g. 5760x1080 @ 240 Hz)." => {
+            "Összehangolja a különböző monitorok EDID szinkron-polaritását, hogy az NVIDIA Surround + G-Sync teljes képfrissítéssel (pl. 5760x1080 @ 240 Hz) futhasson."
+        }
+        "NVIDIA driver not detected (nvapi64.dll unavailable)." => {
+            "Nem található NVIDIA meghajtó (nvapi64.dll nem elérhető)."
+        }
+        "Per-monitor" => "Monitoronként",
+        "Bezel" => "Káva",
+        "Check EDID timings" => "EDID időzítések ellenőrzése",
+        "Match EDID timings" => "EDID időzítések illesztése",
+        "Write reversible Windows EDID_OVERRIDE entries so all connected monitors advertise identical timing & sync polarity at the target resolution and Hz, then restart the display adapter." => {
+            "Visszafordítható Windows EDID_OVERRIDE bejegyzéseket ír, hogy minden monitor azonos időzítést és szinkron-polaritást hirdessen a cél felbontáson és Hz-en, majd újraindítja a videokártya-meghajtót."
+        }
+        "Reset EDID overrides" => "EDID felülírások törlése",
+        "Remove all Windows EDID_OVERRIDE entries from connected monitors and restart the display adapter." => {
+            "Eltávolítja az összes Windows EDID_OVERRIDE bejegyzést a csatlakoztatott monitorokról, és újraindítja a videokártya-meghajtót."
+        }
+        "Enable Surround now" => "Surround bekapcsolása most",
+        "Exit Surround / Restore" => "Kilépés a Surroundból / Visszaállítás",
+        "Run Sim Display as Administrator (in Settings) to write or reset EDID overrides." => {
+            "Futtasd a Sim Displayt rendszergazdaként (Beállítások) az EDID felülírások írásához vagy törléséhez."
+        }
+        "All monitors match — ready for NVIDIA Surround!" => {
+            "Minden monitor illeszkedik – kész az NVIDIA Surroundra!"
+        }
+        "No connected monitor advertises this resolution & Hz in its EDID." => {
+            "Egyik csatlakoztatott monitor EDID-je sem tartalmazza ezt a felbontást és Hz-et."
+        }
+        "Matched" => "Illeszkedik",
+        "EDID override active" => "EDID felülírás aktív",
+        "Missing timing (can be added via EDID override)" => {
+            "Hiányzó időzítés (EDID felülírással hozzáadható)"
+        }
+        "EDID timings matched and display adapter restarted." => {
+            "Az EDID időzítések illesztve és a videokártya-meghajtó újraindítva."
+        }
+        "All monitors already had matching EDID timings." => {
+            "Minden monitor EDID időzítése már illeszkedett."
+        }
+        "EDID overrides removed and display adapter restarted." => {
+            "Az EDID felülírások törölve és a videokártya-meghajtó újraindítva."
+        }
+        "No EDID overrides were present." => "Nem volt aktív EDID felülírás.",
+        "Use NVIDIA Surround (enables G-Sync across triples)" => {
+            "NVIDIA Surround használata (G-Sync engedélyezése 3 monitoron)"
+        }
+        "Merge connected monitors into one logical NVIDIA Surround display while this game runs so G-Sync stays active, then exit Surround and restore your desktop when the game closes." => {
+            "A játék futása alatt egyetlen NVIDIA Surround kijelzővé egyesíti a monitorokat, hogy a G-Sync aktív maradjon, majd kilépéskor visszaállítja az asztalt."
+        }
+        "Alt-Tab restore is disabled in NVIDIA Surround mode." => {
+            "Az Alt-Tab visszaállítás ki van kapcsolva NVIDIA Surround módban."
+        }
         "Update check failed" => "A frissítés ellenőrzése sikertelen",
         "Update failed" => "A frissítés sikertelen",
         "Update failed: " => "A frissítés sikertelen: ",
