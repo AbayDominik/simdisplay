@@ -522,6 +522,7 @@ mod win {
         reopen_gui: bool,
     ) -> Result<()> {
         let exe = std::env::current_exe()?;
+        let dest = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let ps1 = stage.join("upd-setup.ps1");
         let script = r#"$ErrorActionPreference = 'Stop'
@@ -538,12 +539,13 @@ function Log-Msg([string]$msg) {
 $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
+$installDir = $env:UPD_DEST
 try {
     $targetPid = 0
     [void][int]::TryParse($env:UPD_PID, [ref]$targetPid)
     $deadline = (Get-Date).AddSeconds(40)
     while ($true) {
-        $alive = @(Get-Process -Name 'sim-display-gui' -ErrorAction SilentlyContinue)
+        $alive = @(Get-Process -Name 'sim-display-gui','sim-display' -ErrorAction SilentlyContinue)
         if ($targetPid -gt 0) {
             $byPid = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
             if ($byPid) { $alive += $byPid }
@@ -560,7 +562,11 @@ try {
         Log-Msg "SHA-256 mismatch before install (expected $($env:UPD_SHA), got $hash)"
         throw 'SHA-256 mismatch'
     }
-    $proc = Start-Process -FilePath $env:UPD_FILE -ArgumentList @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART') -Wait -PassThru
+    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART')
+    if ($installDir) {
+        $setupArgs += "/DIR=`"$installDir`""
+    }
+    $proc = Start-Process -FilePath $env:UPD_FILE -ArgumentList $setupArgs -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         Log-Msg "Installer exited with code $($proc.ExitCode)"
     }
@@ -597,6 +603,7 @@ try {
             .env("UPD_PID", std::process::id().to_string())
             .env("UPD_FILE", setup)
             .env("UPD_SHA", expected_sha)
+            .env("UPD_DEST", dest)
             .env("UPD_EXE", &exe)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
@@ -624,6 +631,17 @@ function Log-Msg([string]$msg) {
         }
     } catch {}
 }
+function Invoke-WithRetry([scriptblock]$action) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            & $action
+            return
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
 $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
@@ -633,7 +651,7 @@ try {
     $deadline = (Get-Date).AddSeconds(40)
     $forceAfter = (Get-Date).AddSeconds(12)
     while ($true) {
-        $alive = @(Get-Process -Name 'sim-display-gui' -ErrorAction SilentlyContinue)
+        $alive = @(Get-Process -Name 'sim-display-gui','sim-display' -ErrorAction SilentlyContinue)
         if ($targetPid -gt 0) {
             $byPid = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
             if ($byPid) { $alive += $byPid }
@@ -659,12 +677,14 @@ try {
     foreach ($f in $files) {
         $src = Join-Path $env:UPD_DEST $f
         if (Test-Path -LiteralPath $src) {
-            Move-Item -LiteralPath $src -Destination (Join-Path $env:UPD_BACKUP $f) -Force
+            $dst = Join-Path $env:UPD_BACKUP $f
+            Invoke-WithRetry { Move-Item -LiteralPath $src -Destination $dst -Force }
         }
     }
     try {
         Get-ChildItem -LiteralPath $env:UPD_EXT | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $env:UPD_DEST -Recurse -Force
+            $itemPath = $_.FullName
+            Invoke-WithRetry { Copy-Item -LiteralPath $itemPath -Destination $env:UPD_DEST -Recurse -Force }
         }
     } catch {
         Log-Msg "Portable copy failed, rolling back: $_"

@@ -82,6 +82,41 @@ jobs:
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           .\scripts\package-windows.ps1 -Version $version
+      - name: Verify embedded EXE icons
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class IconProbe {
+              public delegate bool EnumResNameProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              public static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              public static extern bool FreeLibrary(IntPtr hModule);
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              public static extern bool EnumResourceNamesW(IntPtr hModule, IntPtr lpszType, EnumResNameProc lpEnumFunc, IntPtr lParam);
+              public static int CountGroupIcons(string path) {
+                  IntPtr h = LoadLibraryExW(path, IntPtr.Zero, 0x00000002);
+                  if (h == IntPtr.Zero) throw new Exception("LoadLibraryExW failed for " + path);
+                  int count = 0;
+                  try {
+                      EnumResourceNamesW(h, (IntPtr)14, (m, t, n, p) => { count++; return true; }, IntPtr.Zero);
+                  } finally {
+                      FreeLibrary(h);
+                  }
+                  return count;
+              }
+          }
+          "@
+          foreach ($exe in @("target\release\sim-display-gui.exe", "target\release\sim-display.exe", "dist\sim-display-setup.exe")) {
+              $full = (Resolve-Path $exe).Path
+              $icons = [IconProbe]::CountGroupIcons($full)
+              if ($icons -lt 1) {
+                  throw "Missing embedded RT_GROUP_ICON in $exe"
+              }
+              Write-Host "Verified embedded icon in $exe (RT_GROUP_ICON count: $icons)"
+          }
       - if: ${{ inputs.upload_artifacts }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

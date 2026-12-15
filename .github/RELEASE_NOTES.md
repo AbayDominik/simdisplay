@@ -1,9 +1,9 @@
-## Sim Display v0.9.6
+## Sim Display v0.9.7
 
 ### What's Changed
 
-- **Fixed In-App Self-Updater:** Replaced the broken `cmd.exe` quoting wrapper from v0.9.4/v0.9.5 with direct SystemRoot `powershell.exe -File` scripts (`upd-setup.ps1` / `upd-zip.ps1`), proper `%TEMP%` working directory, `UPD_*` environment cleanup before relaunch, and error logging to `%APPDATA%\sim-display\log.txt`. *(Note: users currently on v0.9.4/v0.9.5 should install v0.9.6 manually once to pick up the fixed updater.)*
-- **Engine & Fullscreen Reliability:** Respawned `ProcessExitWatcher` when fullscreen-isolated games switch PIDs, ensured an initial focus check runs on startup/enable with the WinEvent hook active, and added a 5-second TTL on the PID-to-exe cache against Windows PID reuse.
-- **Further Performance & Test Refinements:** Eliminated unnecessary `Config` cloning on non-config IPC command responses, hardened synchronous `GetOverlappedResult` completion, skipped already-settled displays in exact-refresh fallback, and added unit tests for GitHub HTTPS host pinning and `.ico` entry parsing.
+- **Logo on All EXEs & Branded Installer:** Regenerated `assets/icon.ico` in standard Windows hybrid format (32-bit BGRA DIB for 16–128 px + PNG for 256 px) and matching `assets/icon-64.rgba` so the logo renders crisply on `sim-display-setup.exe`, `sim-display-gui.exe`, `sim-display.exe` (installed and portable), shortcuts, taskbar, and tray; added branded Inno Setup wizard artwork, full installer `VersionInfo` metadata, and automated CI `RT_GROUP_ICON` verification on all three EXEs.
+- **Self-Updater Polish:** Installer upgrades now pass `/DIR` to preserve custom install folders; portable `.zip` upgrades wait for both GUI and CLI binaries and retry file moves/copies against brief antivirus file locks.
+- **Settings Backup & Diagnostics:** Added **Open data folder**, **Export config**, validated **Import config**, and **Copy diagnostics** buttons (fully localized in English and Hungarian).
 
-**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.5...v0.9.6
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.6...v0.9.7

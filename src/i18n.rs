@@ -429,6 +429,32 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Profile unconfirmed — confirm to keep this layout:" => {
             "Nem megerősített profil – erősítsd meg az elrendezés megtartásához:"
         }
+        "Backup & diagnostics" => "Mentés és diagnosztika",
+        "Open data folder" => "Adatmappa megnyitása",
+        "Open %APPDATA%\\sim-display in File Explorer." => {
+            "A %APPDATA%\\sim-display mappa megnyitása a Fájlkezelőben."
+        }
+        "Export config" => "Konfiguráció exportálása",
+        "Save a backup copy of your profiles, rules, and settings as JSON." => {
+            "Biztonsági másolat mentése a profilokról, szabályokról és beállításokról JSON formátumban."
+        }
+        "Import config" => "Konfiguráció importálása",
+        "Load and validate a previously exported JSON configuration file." => {
+            "Korábban exportált JSON konfigurációs fájl betöltése és ellenőrzése."
+        }
+        "Copy diagnostics" => "Diagnosztika másolása",
+        "Copy a privacy-safe summary of your displays, settings, and recent log entries for troubleshooting." => {
+            "Adatvédelmi szempontból biztonságos összefoglaló másolása a kijelzőkről, beállításokról és legutóbbi naplóbejegyzésekről hibakereséshez."
+        }
+        "Configuration exported." => "Konfiguráció exportálva.",
+        "Configuration imported." => "Konfiguráció importálva.",
+        "Diagnostics copied to clipboard." => "Diagnosztika a vágólapra másolva.",
+        "Export failed: " => "Az exportálás sikertelen: ",
+        "Import failed: " => "Az importálás sikertelen: ",
+        "Could not open folder: " => "A mappa megnyitása sikertelen: ",
+        "Use \"Restore displays\" at the top to undo a test." => {
+            "Használd felül a \"Kijelzők visszaállítása\" gombot a teszt visszavonásához."
+        }
         "Update check failed" => "A frissítés ellenőrzése sikertelen",
         "Update failed" => "A frissítés sikertelen",
         "Update failed: " => "A frissítés sikertelen: ",

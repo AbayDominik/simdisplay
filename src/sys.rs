@@ -863,6 +863,13 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+pub fn open_folder(path: &std::path::Path) -> Result<()> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| anyhow!("folder path is not valid UTF-8"))?;
+    spawn_de_elevated("explorer.exe", &[path_str], None, None)
+}
+
 pub fn process_matches_rule(
     pid: u32,
     proc_name: &str,

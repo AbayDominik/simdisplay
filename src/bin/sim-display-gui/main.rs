@@ -162,6 +162,74 @@ struct App {
     ipc_failures: u8,
     last_sync: Instant,
     last_page: Page,
+    settings_feedback: Option<(bool, String)>,
+}
+
+fn build_diagnostics_summary(
+    cfg: &Config,
+    monitors: &[MonitorState],
+    status: &str,
+    elevated: bool,
+    tray_ok: bool,
+    logs: &[String],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "Sim Display v{}", config::app_version());
+    let _ = writeln!(out, "Status: {status}");
+    let _ = writeln!(out, "Elevated: {elevated} | Tray: {tray_ok}");
+    let _ = writeln!(
+        out,
+        "Watcher: {} | Fullscreen auto: {} (only_selected={}, delay={}s, alt_tab={})",
+        cfg.watcher_enabled,
+        cfg.fullscreen.enabled,
+        cfg.fullscreen.only_selected,
+        cfg.fullscreen.delay_s,
+        cfg.fullscreen.restore_on_alt_tab
+    );
+    let _ = writeln!(
+        out,
+        "Poll: {} ms | Alt-Tab delay: {} s | Profiles: {} | Rules: {} ({} enabled)",
+        cfg.poll_ms,
+        cfg.alt_tab_delay_s,
+        cfg.profiles.len(),
+        cfg.rules.len(),
+        cfg.rules.iter().filter(|r| r.enabled).count()
+    );
+    let _ = writeln!(out, "Connected displays ({}):", monitors.len());
+    for (idx, m) in monitors.iter().enumerate() {
+        let exact = m
+            .refresh_exact
+            .filter(|&(_, d)| d > 0)
+            .map(|(n, d)| format!(" ({:.3} Hz)", f64::from(n) / f64::from(d)))
+            .unwrap_or_default();
+        let hdr = match m.hdr {
+            Some(true) => "HDR:on",
+            Some(false) => "HDR:off",
+            None => "HDR:n/a",
+        };
+        let _ = writeln!(
+            out,
+            "  [{}] {} | {}x{} @ {}Hz{} | pos=({},{}) | scale={}% | rot={} | {}",
+            idx + 1,
+            m.name,
+            m.width,
+            m.height,
+            m.refresh,
+            exact,
+            m.x,
+            m.y,
+            m.scale,
+            m.orientation,
+            hdr
+        );
+    }
+    let start = logs.len().saturating_sub(15);
+    let _ = writeln!(out, "Recent activity ({} lines):", logs.len() - start);
+    for line in &logs[start..] {
+        let _ = writeln!(out, "  {line}");
+    }
+    out
 }
 
 impl App {
@@ -182,6 +250,7 @@ impl App {
             ipc_failures: 0,
             last_sync: Instant::now(),
             last_page: Page::Overview,
+            settings_feedback: None,
             ipc,
             tray_ok: initial.tray_ok,
             cached_cfg: initial_cfg,
@@ -1120,6 +1189,171 @@ impl eframe::App for App {
                                         &self.cached_cfg.poll_ms.max(250).to_string(),
                                     ),
                                 );
+                            });
+                        ui.add_space(8.0);
+                        egui::CollapsingHeader::new(i18n::text(language, "Backup & diagnostics"))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(i18n::text(language, "Open data folder"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Open %APPDATA%\\sim-display in File Explorer.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        match config::dir().and_then(|d| sys::open_folder(&d)) {
+                                            Ok(()) => self.settings_feedback = None,
+                                            Err(e) => {
+                                                self.settings_feedback = Some((
+                                                    false,
+                                                    format!(
+                                                        "{}{e:#}",
+                                                        i18n::text(
+                                                            language,
+                                                            "Could not open folder: "
+                                                        )
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .button(i18n::text(language, "Export config"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Save a backup copy of your profiles, rules, and settings as JSON.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(dest) = rfd::FileDialog::new()
+                                            .add_filter("JSON", &["json"])
+                                            .set_file_name("sim-display-config.json")
+                                            .save_file()
+                                        {
+                                            let mut normalized = self.cached_cfg.clone();
+                                            normalized.normalize();
+                                            match serde_json::to_vec_pretty(&normalized)
+                                                .map_err(anyhow::Error::from)
+                                                .and_then(|bytes| {
+                                                    std::fs::write(&dest, bytes)
+                                                        .map_err(anyhow::Error::from)
+                                                }) {
+                                                Ok(()) => {
+                                                    self.settings_feedback = Some((
+                                                        true,
+                                                        i18n::text(
+                                                            language,
+                                                            "Configuration exported.",
+                                                        )
+                                                        .to_string(),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.settings_feedback = Some((
+                                                        false,
+                                                        format!(
+                                                            "{}{e:#}",
+                                                            i18n::text(language, "Export failed: ")
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .button(i18n::text(language, "Import config"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Load and validate a previously exported JSON configuration file.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(src) = rfd::FileDialog::new()
+                                            .add_filter("JSON", &["json"])
+                                            .pick_file()
+                                        {
+                                            match std::fs::read(&src)
+                                                .map_err(anyhow::Error::from)
+                                                .and_then(|bytes| {
+                                                    config::parse_and_normalize(&bytes)
+                                                }) {
+                                                Ok(imported) => {
+                                                    modify(&ipc, move |c| *c = imported);
+                                                    log_msg(
+                                                        &ipc,
+                                                        "imported configuration backup".into(),
+                                                    );
+                                                    self.settings_feedback = Some((
+                                                        true,
+                                                        i18n::text(
+                                                            language,
+                                                            "Configuration imported.",
+                                                        )
+                                                        .to_string(),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.settings_feedback = Some((
+                                                        false,
+                                                        format!(
+                                                            "{}{e:#}",
+                                                            i18n::text(language, "Import failed: ")
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .button(i18n::text(language, "Copy diagnostics"))
+                                        .on_hover_text(i18n::text(
+                                            language,
+                                            "Copy a privacy-safe summary of your displays, settings, and recent log entries for troubleshooting.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(IpcResponse::State(snap)) = ipc_call(
+                                            &ipc,
+                                            &IpcRequest::GetState {
+                                                include_logs: true,
+                                                since_log_count: 0,
+                                                since_cfg_rev: Some(self.cached_cfg_rev),
+                                            },
+                                        ) {
+                                            if let Some(logs) = snap.logs {
+                                                self.cached_logs = logs;
+                                                self.cached_log_count = snap.log_count;
+                                            }
+                                        }
+                                        let summary = build_diagnostics_summary(
+                                            &self.cached_cfg,
+                                            &self.monitors,
+                                            &self.cached_status,
+                                            elevated,
+                                            tray_ok,
+                                            &self.cached_logs,
+                                        );
+                                        ui.ctx().copy_text(summary);
+                                        self.settings_feedback = Some((
+                                            true,
+                                            i18n::text(
+                                                language,
+                                                "Diagnostics copied to clipboard.",
+                                            )
+                                            .to_string(),
+                                        ));
+                                    }
+                                });
+                                if let Some((ok, msg)) = &self.settings_feedback {
+                                    let color = if *ok {
+                                        egui::Color32::from_rgb(130, 224, 170)
+                                    } else {
+                                        egui::Color32::from_rgb(245, 130, 115)
+                                    };
+                                    ui.colored_label(color, msg);
+                                }
                             });
                     }
 

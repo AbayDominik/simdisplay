@@ -1,3 +1,22 @@
+## [0.9.7] - 2026-12-15
+
+### Windows App Icons & Branded Installer
+
+- **Crisp Windows-Standard Icons Across All EXEs:** Regenerated `assets/icon.ico` in standard Windows hybrid format (uncompressed 32-bit BGRA BMP/DIB for `16x16` through `128x128` + PNG for `256x256`) with a properly centered rounded-square emblem and updated `assets/icon-64.rgba` to match—ensuring the Sim Display logo displays crisply on `sim-display-setup.exe`, `sim-display-gui.exe`, `sim-display.exe` (both installed and portable), taskbar, tray, and Start Menu / Desktop shortcuts.
+- **Automated CI Icon Verification:** Added a Windows CI check (`Verify embedded EXE icons`) that inspects `RT_GROUP_ICON` resources in `sim-display-gui.exe`, `sim-display.exe`, and `dist/sim-display-setup.exe` on every build.
+- **Branded Inno Setup Installer:** Added custom dark-slate wizard sidebar (`assets/wizard-sidebar.bmp`) and header (`assets/wizard-small.bmp`) artwork, full PE `VersionInfo` metadata on `sim-display-setup.exe`, and explicit icon indices on shortcuts and `UninstallDisplayIcon`.
+
+### Self-Updater Hardening
+
+- **Preserve Custom Install Folders:** Silent installer self-updates now pass `/DIR="<current install folder>"` so upgrades always install into the active application directory.
+- **Resilient Portable Upgrades:** Portable `.zip` updates now wait for both `sim-display-gui` and `sim-display` processes to exit and retry file moves/copies up to 3 times with backoff to handle transient antivirus file scans cleanly.
+
+### Backup & Diagnostics Tools (Settings)
+
+- **Open Data Folder:** One-click button to open `%APPDATA%\sim-display` in File Explorer (de-elevated safely when running as Administrator).
+- **Export / Import Configuration:** Native JSON save/load dialogs with full schema validation (`config::parse_and_normalize`) before applying imported backups.
+- **Copy Diagnostics:** Copies a privacy-safe troubleshooting summary (app version, elevation/tray state, connected display modes/DPI/HDR, automation settings, and recent activity log entries) straight to the clipboard, fully localized in English and Hungarian.
+
 ## [0.9.6] - 2026-12-15
 
 ### Self-Updater Fix
