@@ -1,9 +1,7 @@
-## Sim Display v1.1.3
+## Sim Display v1.1.4
 
-### Bug Fixes & Optimizations
+### Hotfix — Safe NVIDIA Display Scaling Restore
 
-- **Fixed Non-English Windows GPU Driver Restart (`src/edid.rs`):** `pnputil.exe` Display adapter discovery is now 100% locale-independent (fixes `"no connected Display adapter found"` on Hungarian and other non-English Windows installations when applying or resetting EDID overrides).
-- **Atomic `EDID_OVERRIDE` Cleanup (`src/edid.rs`):** Removes any prior `EDID_OVERRIDE` subkey before writing new blocks so stale block indices cannot linger.
-- **Single-Session NVAPI Settle & Scaling Retry (`src/nvapi.rs`, `src/engine.rs`):** Eliminated repeated `nvapi64.dll` load/unload cycles during Surround exit settling and added a `DRIVER_RELOAD_ALLOWED` fallback retry when restoring NVIDIA Display scaling.
+- **Fixed `NvAPI_DISP_SetDisplayConfig(restore scaling) failed (-1)` (`src/nvapi.rs`):** Clears output-only / custom timing fields returned by `GetDisplayConfig` (`timing`, `timing_override`, `connector`, `tv_format`, `color_format`, `os_adapter_luid`) and pre-validates with `NV_DISPLAYCONFIG_VALIDATE_ONLY` before committing (with no forced GPU driver reload) so **Display (Megjelenítő)** + **Aspect Ratio (Oldalarány)** scaling restores cleanly and safely on DSC/DisplayID panels.
 
-**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v1.1.2...v1.1.3
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v1.1.3...v1.1.4

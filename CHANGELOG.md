@@ -1,3 +1,9 @@
+## [1.1.4] - 2026-12-15
+
+### Fixed NVIDIA Display Scaling Restore (`NVAPI_ERROR -1`)
+
+- **Fixed `NvAPI_DISP_SetDisplayConfig(restore scaling) failed (-1)` (`src/nvapi.rs`):** Cleared output-only fields returned by `NvAPI_DISP_GetDisplayConfig` (`timing`, `timing_override = CURRENT`, `connector`, `tv_format`, `source_mode_info.color_format = Unknown`, `os_adapter_luid = NULL`) and pre-validated with `NV_DISPLAYCONFIG_VALIDATE_ONLY` before committing `NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE` (removing `DRIVER_RELOAD_ALLOWED`), so high-refresh DSC / DisplayID monitors safely restore **Display (Megjelenítő)** scaling without `-1` or disturbing NVIDIA App options. Also added a target-only fallback (`source_mode_info = NULL`) and preserved the pre-Surround Display-scaling snapshot if an earlier restore fails.
+
 ## [1.1.3] - 2026-12-15
 
 ### Locale-Independent GPU Restart & NVAPI Polish
