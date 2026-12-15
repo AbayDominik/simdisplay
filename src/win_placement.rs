@@ -106,13 +106,21 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             wp.ptMinPosition.y = item.min_pos[1];
             wp.ptMaxPosition.x = item.max_pos[0];
             wp.ptMaxPosition.y = item.max_pos[1];
-            wp.showCmd = if item.show_cmd == SW_SHOWMAXIMIZED.0 as u32 {
+            let target_show = if item.show_cmd == SW_SHOWMAXIMIZED.0 as u32 {
                 SW_SHOWMAXIMIZED.0 as u32
             } else if item.show_cmd == SW_SHOWMINIMIZED.0 as u32 {
                 SW_SHOWMINIMIZED.0 as u32
             } else {
                 SW_SHOWNORMAL.0 as u32
             };
+            // Win32 ignores cross-monitor moves when SetWindowPlacement is called with
+            // SW_SHOWMAXIMIZED on a window that is already maximized on a different monitor.
+            // Un-maximize to the saved normal rect first, then re-maximize on the target monitor.
+            if target_show == SW_SHOWMAXIMIZED.0 as u32 {
+                wp.showCmd = SW_SHOWNORMAL.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+            }
+            wp.showCmd = target_show;
             if SetWindowPlacement(hwnd, &wp).is_ok() {
                 restored += 1;
             }
