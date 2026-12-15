@@ -140,21 +140,46 @@ fn main() -> Result<()> {
             println!("kept {}", m.friendly);
         }
         ["restore"] => {
-            let path = config::revert_path()?;
-            if path.exists() {
-                let bytes = std::fs::read(&path)?;
-                let rf = config::parse_revert_bytes(&bytes)
-                    .context("revert.json could not be parsed")?;
-                let _ = display::apply_best_effort(&rf.profile)?;
-                if !rf.windows.is_empty() {
-                    let _ = win_placement::restore_all(&rf.windows);
+            let exited_surround = match sim_display::nvapi::disable_surround() {
+                Ok(true) => {
+                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(4));
+                    true
                 }
-                let _ = std::fs::remove_file(&path);
-                println!("restored previous layout");
+                Ok(false) => false,
+                Err(e) => {
+                    if sim_display::nvapi::is_surround_active() {
+                        eprintln!("could not exit NVIDIA Surround: {e:#}");
+                    }
+                    false
+                }
+            };
+            let path = config::revert_path()?;
+            let apply_result = if path.exists() {
+                (|| -> Result<()> {
+                    let bytes = std::fs::read(&path)?;
+                    let rf = config::parse_revert_bytes(&bytes)
+                        .context("revert.json could not be parsed")?;
+                    let _ = display::apply_best_effort(&rf.profile)?;
+                    if !rf.windows.is_empty() {
+                        let _ = win_placement::restore_all(&rf.windows);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    println!("restored previous layout");
+                    Ok(())
+                })()
             } else {
                 display::enable_all()?;
                 println!("no saved revert layout; enabled all monitors");
+                Ok(())
+            };
+            if exited_surround {
+                match sim_display::nvapi::restore_display_scaling() {
+                    Ok(true) => println!("restored NVIDIA display scaling mode"),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("could not restore NVIDIA scaling mode: {e:#}"),
+                }
             }
+            apply_result?;
         }
         ["enable-all"] => {
             display::enable_all()?;
