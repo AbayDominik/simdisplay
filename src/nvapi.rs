@@ -14,6 +14,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
 static SAVED_DISPLAY_SCALING: OnceLock<Mutex<Vec<(u32, u32)>>> = OnceLock::new();
+static LAST_SCALING_RESTORE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn saved_scaling_store() -> &'static Mutex<Vec<(u32, u32)>> {
     SAVED_DISPLAY_SCALING.get_or_init(|| Mutex::new(Vec::new()))
@@ -32,8 +34,8 @@ const ID_MOSAIC_ENABLE_CURRENT_TOPO: u32 = 0x5B1E_E971;
 const NVAPI_OK: i32 = 0;
 const NV_MOSAIC_MAX_DISPLAYS: usize = 64;
 const NV_MOSAIC_SETDISPLAYTOPO_FLAG_CURRENT_GPU_TOPOLOGY: u32 = 1;
+const NV_DISPLAYCONFIG_VALIDATE_ONLY: u32 = 0x0000_0001;
 const NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE: u32 = 0x0000_0002;
-const NV_DISPLAYCONFIG_DRIVER_RELOAD_ALLOWED: u32 = 0x0000_0004;
 
 // NV_MOSAIC_GRID_TOPO_V2 bitfield flags.
 const TOPO_FLAG_APPLY_BEZEL_CORRECT: u32 = 1 << 0;
@@ -482,6 +484,15 @@ impl NvApiSession {
     }
 
     fn snapshot_display_scaling(&self) {
+        if LAST_SCALING_RESTORE_FAILED.load(Ordering::Relaxed)
+            && !saved_scaling_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            // Keep the earlier pre-Surround snapshot instead of recording a stuck GPU-scaling state.
+            return;
+        }
         let Ok(cfg) = self.read_display_config() else {
             return;
         };
@@ -758,6 +769,12 @@ pub fn restore_display_scaling() -> Result<bool> {
     let mut changed = false;
     for (targets, details) in cfg.target_vecs.iter().zip(cfg.detail_vecs.iter_mut()) {
         for (t, d) in targets.iter().zip(details.iter_mut()) {
+            // Clear output-only / custom timing fields returned by GetDisplayConfig so
+            // SetDisplayConfig keeps current DSC/DisplayID timings untouched instead of returning -1.
+            d.connector = 0;
+            d.tv_format = 0;
+            d.timing_override = 0;
+            d.timing = NvTiming::default();
             if let Some(&(_, wanted_scaling)) = saved.iter().find(|&&(id, _)| id == t.display_id) {
                 if wanted_scaling != 0 && d.scaling != wanted_scaling {
                     d.scaling = wanted_scaling;
@@ -767,27 +784,54 @@ pub fn restore_display_scaling() -> Result<bool> {
         }
     }
     if !changed {
+        LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
         return Ok(false);
     }
+    // Per NVAPI spec, source_mode_info.color_format must be Unknown (0) and os_adapter_luid
+    // must be NULL for NVIDIA adapters on SetDisplayConfig.
+    for sm in &mut cfg._source_modes {
+        sm.color_format = 0;
+    }
+    for path in &mut cfg.paths {
+        path.os_adapter_luid = std::ptr::null_mut();
+    }
+
+    // Validate with the driver first before committing so an unsupported driver path
+    // can never disturb live display modes or NVIDIA App scaling options.
     let mut rc = unsafe {
         set_cfg(
             cfg.paths.len() as u32,
             cfg.paths.as_mut_ptr(),
-            NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
+            NV_DISPLAYCONFIG_VALIDATE_ONLY,
         )
     };
     if rc != NVAPI_OK {
+        // Fallback: clear source_mode_info so NVAPI validates target scaling only.
+        for path in &mut cfg.paths {
+            path.source_mode_info = std::ptr::null_mut();
+        }
         rc = unsafe {
             set_cfg(
                 cfg.paths.len() as u32,
                 cfg.paths.as_mut_ptr(),
-                NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE | NV_DISPLAYCONFIG_DRIVER_RELOAD_ALLOWED,
+                NV_DISPLAYCONFIG_VALIDATE_ONLY,
+            )
+        };
+    }
+    if rc == NVAPI_OK {
+        rc = unsafe {
+            set_cfg(
+                cfg.paths.len() as u32,
+                cfg.paths.as_mut_ptr(),
+                NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
             )
         };
     }
     drop(cfg);
     if rc != NVAPI_OK {
+        LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
         bail!("NvAPI_DISP_SetDisplayConfig(restore scaling) failed ({rc})");
     }
+    LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
     Ok(true)
 }
