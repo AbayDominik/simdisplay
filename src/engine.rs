@@ -15,26 +15,29 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, STILL_ACTIVE, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
+    HWND, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
-const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(2500);
+const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(5000);
 const MIN_ALT_TAB_SETTLE: Duration = Duration::from_millis(250);
 const CFG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 const REVERT_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const PROFILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const ALT_TAB_HOOK_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
 static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -53,6 +56,11 @@ pub fn request_stop() {
 
 pub fn notify_foreground_changed(s: &SharedRef) {
     FG_EVENT_PENDING.store(true, Ordering::Release);
+    notify_changed(s);
+}
+
+pub fn request_config_sync(s: &SharedRef) {
+    CONFIG_SYNC_REQUESTED.store(true, Ordering::Release);
     notify_changed(s);
 }
 
@@ -115,7 +123,7 @@ fn fullscreen_process_allowed(cfg: &FullscreenCfg, pid: u32, exe: &str) -> bool 
 }
 
 pub struct Shared {
-    pub cfg: Config,
+    pub cfg: Arc<Config>,
     pub log: VecDeque<String>,
     pub log_count: u64,
     pub status: String,
@@ -169,7 +177,7 @@ pub fn new_shared() -> SharedRef {
         Err(e) => (Config::default(), Some(format!("{e:#}"))),
     };
     let shared = Arc::new(Mutex::new(Shared {
-        cfg,
+        cfg: Arc::new(cfg),
         log: VecDeque::new(),
         log_count: 0,
         status: "idle".into(),
@@ -304,10 +312,117 @@ impl Drop for OwnedProcess {
     }
 }
 
+/// Waits on a duplicated process handle + manual-reset cancel event so game exits wake
+/// the engine in <1ms without periodic polling during gameplay.
+struct ProcessExitWatcher {
+    cancel_event: HANDLE,
+    exited: Arc<AtomicBool>,
+}
+
+impl ProcessExitWatcher {
+    fn spawn(proc_handle: HANDLE, sh: SharedRef) -> Option<Self> {
+        let cur_proc = unsafe { GetCurrentProcess() };
+        let mut dup_proc = HANDLE::default();
+        unsafe {
+            DuplicateHandle(
+                cur_proc,
+                proc_handle,
+                cur_proc,
+                &mut dup_proc,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+            .ok()?;
+        }
+        let cancel_event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) => ev,
+            Err(_) => {
+                unsafe {
+                    let _ = CloseHandle(dup_proc);
+                }
+                return None;
+            }
+        };
+        let mut dup_cancel = HANDLE::default();
+        if unsafe {
+            DuplicateHandle(
+                cur_proc,
+                cancel_event,
+                cur_proc,
+                &mut dup_cancel,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .is_err()
+        {
+            unsafe {
+                let _ = CloseHandle(dup_proc);
+                let _ = CloseHandle(cancel_event);
+            }
+            return None;
+        }
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+        let raw_proc = dup_proc.0 as usize;
+        let raw_cancel = dup_cancel.0 as usize;
+        let spawned = thread::Builder::new()
+            .name("sim-display-proc-wait".into())
+            .spawn(move || {
+                let h_proc = HANDLE(raw_proc as *mut std::ffi::c_void);
+                let h_cancel = HANDLE(raw_cancel as *mut std::ffi::c_void);
+                let handles = [h_proc, h_cancel];
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    exited_bg.store(true, Ordering::Release);
+                    PROCESS_EXIT_PENDING.store(true, Ordering::Release);
+                    notify_changed(&sh);
+                }
+                unsafe {
+                    let _ = CloseHandle(h_proc);
+                    let _ = CloseHandle(h_cancel);
+                }
+            });
+        if spawned.is_err() {
+            unsafe {
+                let _ = CloseHandle(dup_proc);
+                let _ = CloseHandle(dup_cancel);
+                let _ = CloseHandle(cancel_event);
+            }
+            return None;
+        }
+
+        Some(Self {
+            cancel_event,
+            exited,
+        })
+    }
+
+    fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ProcessExitWatcher {
+    fn drop(&mut self) {
+        if !self.cancel_event.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.cancel_event);
+                let _ = CloseHandle(self.cancel_event);
+            }
+        }
+    }
+}
+
 struct Active {
     exe: String,
+    exe_utf16_lower: Vec<u16>,
     pid: u32,
     proc_handle: Option<OwnedProcess>,
+    exit_watcher: Option<ProcessExitWatcher>,
     rule: Rule,
     since: Instant,
     applies: u8,
@@ -320,6 +435,20 @@ struct Active {
     seen_focus: bool,
     focus_state: bool,
     focus_since: Instant,
+}
+
+impl Active {
+    fn needs_window_scan(&self) -> bool {
+        self.entered
+            && !self.window_rule_failed
+            && self.rule.window.as_ref().is_some_and(|w| {
+                self.applies < 2
+                    || (w.enforce_for_s > 0
+                        && self.since.elapsed()
+                            <= Duration::from_millis(w.delay_ms)
+                                + Duration::from_secs(u64::from(w.enforce_for_s)))
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,8 +476,10 @@ fn active_focus_action(
 
 struct AutoIso {
     exe: String,
+    exe_utf16_lower: Vec<u16>,
     pid: u32,
     proc_handle: Option<OwnedProcess>,
+    exit_watcher: Option<ProcessExitWatcher>,
     away_since: Option<Instant>,
 }
 
@@ -363,6 +494,110 @@ struct Pending {
     rule: Rule,
     since: Instant,
     manually_reverted: bool,
+}
+
+fn encode_lower_utf16(s: &str) -> Vec<u16> {
+    s.to_ascii_lowercase().encode_utf16().collect()
+}
+
+fn wide_eq_lower_utf16(wide_buf: &[u16], target_lower: &[u16]) -> bool {
+    let mut len = 0usize;
+    while len < wide_buf.len() && wide_buf[len] != 0 {
+        len += 1;
+    }
+    if len != target_lower.len() {
+        return false;
+    }
+    for i in 0..len {
+        let mut c = wide_buf[i];
+        if (b'A' as u16..=b'Z' as u16).contains(&c) {
+            c += 32;
+        }
+        if c != target_lower[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-allocation process snapshot scan matching enabled rules in UTF-16.
+fn find_matching_rule_in_snapshot(
+    rules: &[Rule],
+    rule_exes_utf16: &[(usize, Vec<u16>)],
+) -> Result<Option<(usize, u32)>> {
+    if rule_exes_utf16.is_empty() {
+        return Ok(None);
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .context("CreateToolhelp32Snapshot")?;
+    let mut best: Option<(usize, u32)> = None;
+    let result = (|| -> Result<()> {
+        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        unsafe { Process32FirstW(snap, &mut e) }.context("Process32FirstW")?;
+        loop {
+            for (rule_idx, target_utf16) in rule_exes_utf16 {
+                if best.is_some_and(|(bi, _)| *rule_idx >= bi) {
+                    break;
+                }
+                if wide_eq_lower_utf16(&e.szExeFile, target_utf16) {
+                    let rule = &rules[*rule_idx];
+                    if sys::process_matches_rule(
+                        e.th32ProcessID,
+                        &rule.exe,
+                        &rule.exe,
+                        rule.exe_path.as_deref(),
+                        rule.window_title.as_deref(),
+                    ) {
+                        best = Some((*rule_idx, e.th32ProcessID));
+                        if *rule_idx == rule_exes_utf16[0].0 {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                }
+            }
+            match unsafe { Process32NextW(snap, &mut e) } {
+                Ok(()) => {}
+                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
+                    break
+                }
+                Err(e) => return Err(e).context("Process32NextW"),
+            }
+        }
+        Ok(())
+    })();
+    let _ = unsafe { CloseHandle(snap) };
+    result?;
+    Ok(best)
+}
+
+/// Zero-allocation process snapshot query returning PIDs whose exe matches `target_lower`.
+fn find_pids_for_exe_utf16(target_lower: &[u16], exclude_pid: u32) -> Result<Vec<u32>> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .context("CreateToolhelp32Snapshot")?;
+    let mut pids = Vec::new();
+    let result = (|| -> Result<()> {
+        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        unsafe { Process32FirstW(snap, &mut e) }.context("Process32FirstW")?;
+        loop {
+            if e.th32ProcessID != exclude_pid && wide_eq_lower_utf16(&e.szExeFile, target_lower) {
+                pids.push(e.th32ProcessID);
+            }
+            match unsafe { Process32NextW(snap, &mut e) } {
+                Ok(()) => {}
+                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
+                    break
+                }
+                Err(e) => return Err(e).context("Process32NextW"),
+            }
+        }
+        Ok(())
+    })();
+    let _ = unsafe { CloseHandle(snap) };
+    result?;
+    Ok(pids)
 }
 
 fn processes_into(out: &mut Vec<(u32, String)>) -> Result<()> {
@@ -673,18 +908,18 @@ fn config_file_sig() -> Option<(SystemTime, u64)> {
         .and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
-const CFG_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const CFG_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Engine {
     sh: SharedRef,
     cfg: Arc<Config>,
+    enabled_rule_exes: Vec<(usize, Vec<u16>)>,
     observed_cfg_rev: u64,
     active: Option<Active>,
     auto: Option<AutoIso>,
     cand: Option<Cand>,
     pending: Option<Pending>,
     pending_confirm: Option<(String, Instant)>,
-    procs_buf: Vec<(u32, String)>,
     names: HashMap<u32, String>,
     last_scan: Option<Instant>,
     last_fg: Instant,
@@ -693,6 +928,15 @@ struct Engine {
     last_cfg_sig: Option<(SystemTime, u64)>,
     pending_cfg_sig: Option<(SystemTime, u64, Instant)>,
     observed_saved_rev: u64,
+}
+
+fn build_enabled_rule_exes(cfg: &Config) -> Vec<(usize, Vec<u16>)> {
+    cfg.rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.enabled && !r.exe.trim().is_empty())
+        .map(|(i, r)| (i, encode_lower_utf16(&r.exe)))
+        .collect()
 }
 
 fn should_scan_processes(cfg: &Config, tracked_work: bool) -> bool {
@@ -731,14 +975,16 @@ fn focus_poll_interval(
         return None;
     }
 
+    // When the Windows foreground event hook is active, we do not need a periodic focus
+    // polling timer; active countdowns (cand / Alt-Tab debounce) compute exact deadlines.
+    if FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let restoring_on_alt_tab = active_rule_restores_on_alt_tab == Some(true)
         || (auto_active && cfg.fullscreen.restore_on_alt_tab);
     Some(if restoring_on_alt_tab {
-        if FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
-            ALT_TAB_HOOK_FALLBACK_INTERVAL
-        } else {
-            ALT_TAB_POLL_INTERVAL
-        }
+        ALT_TAB_POLL_INTERVAL
     } else {
         FOCUS_POLL_INTERVAL
     })
@@ -746,66 +992,49 @@ fn focus_poll_interval(
 
 fn effective_process_interval(
     cfg: &Config,
-    active_rule_restores_on_alt_tab: Option<bool>,
+    has_enabled_rules: bool,
+    active_handled_by_watcher: bool,
+    auto_handled_by_watcher: bool,
     pending: bool,
     auto_active: bool,
-) -> Duration {
+    active_present: bool,
+) -> Option<Duration> {
+    if active_present && active_handled_by_watcher && !pending {
+        return Some(MAX_ENGINE_WAIT);
+    }
+    if auto_active && auto_handled_by_watcher && !pending && !has_enabled_rules {
+        return Some(MAX_ENGINE_WAIT);
+    }
+    if !active_present && !pending && !auto_active && !has_enabled_rules {
+        // Pure fullscreen automation mode: no process snapshots needed while idle.
+        return None;
+    }
     let mut process_interval = Duration::from_millis(cfg.poll_ms.max(250));
-    if active_rule_restores_on_alt_tab.is_none()
-        && !pending
-        && !auto_active
-        && FG_HOOK_ACTIVE.load(Ordering::Relaxed)
-    {
+    if !active_present && !pending && !auto_active && FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
         process_interval = process_interval.max(IDLE_SCAN_INTERVAL);
     }
-    process_interval
-}
-
-fn next_poll_delay(
-    cfg: &Config,
-    active_rule_restores_on_alt_tab: Option<bool>,
-    pending: bool,
-    auto_active: bool,
-    scan_elapsed: Duration,
-    focus_elapsed: Duration,
-    pending_confirm: Option<Instant>,
-) -> Duration {
-    let process_interval =
-        effective_process_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active);
-    let mut delay = process_interval.saturating_sub(scan_elapsed);
-    if let Some(focus_interval) =
-        focus_poll_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active)
-    {
-        delay = delay.min(focus_interval.saturating_sub(focus_elapsed));
-    }
-    if let Some(deadline) = pending_confirm {
-        delay = delay.min(deadline.saturating_duration_since(Instant::now()));
-    }
-    delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
+    Some(process_interval)
 }
 
 impl Engine {
     fn new(sh: SharedRef) -> Self {
         let (cfg, saved_rev, wake_rev) = {
             let g = lock(&sh);
-            (
-                Arc::new(g.cfg.clone()),
-                g.config_saved_revision,
-                g.wake_revision,
-            )
+            (Arc::clone(&g.cfg), g.config_saved_revision, g.wake_revision)
         };
+        let enabled_rule_exes = build_enabled_rule_exes(&cfg);
         let now = Instant::now();
         Engine {
             sh,
             cfg,
+            enabled_rule_exes,
             observed_cfg_rev: wake_rev,
             active: None,
             auto: None,
             cand: None,
             pending: None,
             pending_confirm: None,
-            procs_buf: Vec::with_capacity(256),
-            names: HashMap::with_capacity(256),
+            names: HashMap::with_capacity(64),
             last_scan: None,
             last_fg: now,
             last_mtime_check: now,
@@ -816,15 +1045,56 @@ impl Engine {
         }
     }
 
-    fn refresh_cached_cfg(&mut self) {
-        let (woken, saved_rev) = {
-            let g = lock(&self.sh);
-            let woken = g.wake_revision != self.observed_cfg_rev;
-            if woken {
-                self.cfg = Arc::new(g.cfg.clone());
-                self.observed_cfg_rev = g.wake_revision;
+    fn exe_for_pid(&mut self, pid: u32) -> Option<String> {
+        if let Some(n) = self.names.get(&pid) {
+            return Some(n.clone());
+        }
+        let n = sys::process_exe_name(pid)?;
+        if self.names.len() >= 64 {
+            self.names.clear();
+        }
+        self.names.insert(pid, n.clone());
+        Some(n)
+    }
+
+    fn next_focus_countdown_deadline(&self, cfg: &Config) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        let alt_tab_delay =
+            Duration::from_secs(u64::from(cfg.alt_tab_delay_s)).max(MIN_ALT_TAB_SETTLE);
+        if let Some(c) = &self.cand {
+            consider(c.since + Duration::from_secs(cfg.fullscreen.delay_s as u64));
+        }
+        if let Some(au) = &self.auto {
+            if let Some(away) = au.away_since {
+                consider(away + alt_tab_delay);
             }
-            (woken, g.config_saved_revision)
+        }
+        if let Some(a) = &self.active {
+            if a.rule.restore_on_alt_tab
+                && !a.manually_reverted
+                && ((a.entered && !a.focus_state && a.seen_focus) || (!a.entered && a.focus_state))
+            {
+                consider(a.focus_since + alt_tab_delay);
+            }
+        }
+        earliest
+    }
+
+    fn refresh_cached_cfg(&mut self) {
+        let saved_rev = {
+            let g = lock(&self.sh);
+            self.observed_cfg_rev = g.wake_revision;
+            if g.config_saved_revision != self.observed_saved_rev {
+                self.cfg = Arc::clone(&g.cfg);
+                self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
+            }
+            g.config_saved_revision
         };
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
@@ -833,7 +1103,8 @@ impl Engine {
             self.last_mtime_check = Instant::now();
             return;
         }
-        if !woken && self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL {
+        let sync_requested = CONFIG_SYNC_REQUESTED.swap(false, Ordering::AcqRel);
+        if !sync_requested && self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL {
             return;
         }
         self.last_mtime_check = Instant::now();
@@ -846,13 +1117,15 @@ impl Engine {
         }
         match self.pending_cfg_sig {
             Some((mtime, len, since)) if (mtime, len) == current_sig => {
-                if since.elapsed() < CFG_RELOAD_DEBOUNCE {
+                if !sync_requested && since.elapsed() < CFG_RELOAD_DEBOUNCE {
                     return;
                 }
             }
             _ => {
-                self.pending_cfg_sig = Some((current_sig.0, current_sig.1, Instant::now()));
-                return;
+                if !sync_requested {
+                    self.pending_cfg_sig = Some((current_sig.0, current_sig.1, Instant::now()));
+                    return;
+                }
             }
         }
         let Ok(path) = config::config_path() else {
@@ -889,11 +1162,12 @@ impl Engine {
             return;
         };
         let hotkey_changed = self.cfg.restore_hotkey != reloaded.restore_hotkey;
-        let arc_reloaded = Arc::new(reloaded.clone());
+        let arc_reloaded = Arc::new(reloaded);
         let mut g = lock(&self.sh);
-        g.cfg = reloaded;
+        g.cfg = Arc::clone(&arc_reloaded);
         g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
         self.cfg = arc_reloaded;
+        self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
         self.observed_cfg_rev = g.wake_revision;
         self.observed_saved_rev = g.config_saved_revision;
         drop(g);
@@ -1139,7 +1413,7 @@ impl Engine {
                 let mut saved = false;
                 {
                     let mut g = lock(&sh);
-                    if let Some(p) = g.cfg.profiles.get_mut(&name) {
+                    if let Some(p) = Arc::make_mut(&mut g.cfg).profiles.get_mut(&name) {
                         p.confirmed = true;
                         g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
                         if let Err(e) = config::save(&g.cfg) {
@@ -1351,10 +1625,16 @@ impl Engine {
                 format!("waiting for {} focus", r.exe)
             },
         );
+        let proc_handle = OwnedProcess::open(pid);
+        let exit_watcher = proc_handle
+            .as_ref()
+            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
         self.active = Some(Active {
             exe: r.exe.clone(),
+            exe_utf16_lower: encode_lower_utf16(&r.exe),
             pid,
-            proc_handle: OwnedProcess::open(pid),
+            proc_handle,
+            exit_watcher,
             rule: r.clone(),
             since: Instant::now(),
             applies: 0,
@@ -1368,42 +1648,40 @@ impl Engine {
         });
     }
 
-    /// Once per poll interval: process list -> start/stop detection, window rule + enforce_for_s.
+    /// Instant foreground rule detection on EVENT_SYSTEM_FOREGROUND (0ms latency without full process scan).
+    fn check_foreground_rule(&mut self, cfg: &Config) -> bool {
+        if self.active.is_some() || self.enabled_rule_exes.is_empty() {
+            return false;
+        }
+        let Some((_, fpid)) = focus::foreground() else {
+            return false;
+        };
+        if fpid == 0 || fpid == std::process::id() {
+            return false;
+        }
+        let Some(exe) = self.exe_for_pid(fpid) else {
+            return false;
+        };
+        let matched = cfg.rules.iter().find(|r| {
+            r.enabled
+                && sys::process_matches_rule(
+                    fpid,
+                    &exe,
+                    &r.exe,
+                    r.exe_path.as_deref(),
+                    r.window_title.as_deref(),
+                )
+        });
+        if let Some(rule) = matched.cloned() {
+            self.start(&rule, fpid, cfg);
+            return true;
+        }
+        false
+    }
+
+    /// Zero-allocation process detection: start/stop detection, window rule + enforce_for_s.
     fn scan(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
-
-        if let Some(ref a) = self.active {
-            let needs_window_scan = a.entered
-                && !a.window_rule_failed
-                && a.rule.window.as_ref().is_some_and(|w| {
-                    a.applies < 2
-                        || (w.enforce_for_s > 0
-                            && a.since.elapsed()
-                                <= Duration::from_millis(w.delay_ms)
-                                    + Duration::from_secs(u64::from(w.enforce_for_s)))
-                });
-            let alive = a
-                .proc_handle
-                .as_ref()
-                .map_or_else(|| pid_is_alive(a.pid), OwnedProcess::is_alive);
-            if !needs_window_scan && self.pending.is_none() && alive {
-                return;
-            }
-        }
-
-        if let Err(e) = processes_into(&mut self.procs_buf) {
-            return log(&sh, format!("process list failed: {e:#}"));
-        }
-        self.names.clear();
-        self.names.extend(
-            self.procs_buf
-                .iter()
-                .map(|(pid, name)| (*pid, name.clone())),
-        );
-        if self.names.capacity() > self.procs_buf.len().saturating_mul(4).max(512) {
-            self.names
-                .shrink_to(self.procs_buf.len().saturating_mul(2).max(256));
-        }
 
         if let Some(p) = &self.pending {
             if p.since.elapsed() > Duration::from_secs(cfg.launch_timeout_s) {
@@ -1420,24 +1698,36 @@ impl Engine {
         }
 
         if let Some(mut a) = self.active.take() {
-            let same_instance_alive = a
-                .proc_handle
+            let watcher_signaled = a
+                .exit_watcher
                 .as_ref()
-                .map_or_else(|| self.names.contains_key(&a.pid), OwnedProcess::is_alive);
+                .is_some_and(ProcessExitWatcher::has_exited);
+            let same_instance_alive = !watcher_signaled
+                && a.proc_handle
+                    .as_ref()
+                    .map_or_else(|| pid_is_alive(a.pid), OwnedProcess::is_alive);
             if !same_instance_alive {
-                if let Some((new_pid, _)) = self.procs_buf.iter().find(|(pid, n)| {
-                    *pid != a.pid
-                        && sys::process_matches_rule(
-                            *pid,
-                            n,
-                            &a.exe,
-                            a.rule.exe_path.as_deref(),
-                            a.rule.window_title.as_deref(),
-                        )
-                }) {
+                let replacement = find_pids_for_exe_utf16(&a.exe_utf16_lower, a.pid)
+                    .ok()
+                    .and_then(|pids| {
+                        pids.into_iter().find(|&pid| {
+                            sys::process_matches_rule(
+                                pid,
+                                &a.exe,
+                                &a.exe,
+                                a.rule.exe_path.as_deref(),
+                                a.rule.window_title.as_deref(),
+                            )
+                        })
+                    });
+                if let Some(new_pid) = replacement {
                     log(&sh, format!("{} switched to pid {new_pid}", a.exe));
-                    a.pid = *new_pid;
-                    a.proc_handle = OwnedProcess::open(*new_pid);
+                    a.pid = new_pid;
+                    a.proc_handle = OwnedProcess::open(new_pid);
+                    a.exit_watcher = a
+                        .proc_handle
+                        .as_ref()
+                        .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                     a.since = Instant::now();
                     a.applies = 0;
                     a.window_rule_failed = false;
@@ -1454,7 +1744,7 @@ impl Engine {
                 set_status(&sh, "idle");
                 return;
             }
-            if a.entered && !a.window_rule_failed {
+            if a.needs_window_scan() {
                 if let Some(w) = a.rule.window.clone() {
                     let delay = Duration::from_millis(w.delay_ms);
                     let ready = a.since.elapsed() >= delay;
@@ -1471,17 +1761,17 @@ impl Engine {
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     if initial_due || enforcing {
                         let mut candidate_pids = vec![a.pid];
-                        for (pid, name) in &self.procs_buf {
-                            if *pid != a.pid
-                                && sys::process_matches_rule(
-                                    *pid,
-                                    name,
+                        if let Ok(other_pids) = find_pids_for_exe_utf16(&a.exe_utf16_lower, a.pid) {
+                            for pid in other_pids {
+                                if sys::process_matches_rule(
+                                    pid,
+                                    &a.exe,
                                     &a.exe,
                                     a.rule.exe_path.as_deref(),
                                     None,
-                                )
-                            {
-                                candidate_pids.push(*pid);
+                                ) {
+                                    candidate_pids.push(pid);
+                                }
                             }
                         }
                         let mut applied_pid = None;
@@ -1502,6 +1792,10 @@ impl Engine {
                         if let Some(pid) = applied_pid {
                             if pid != a.pid {
                                 a.proc_handle = OwnedProcess::open(pid);
+                                a.exit_watcher = a
+                                    .proc_handle
+                                    .as_ref()
+                                    .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                             }
                             a.pid = pid;
                             if a.applies < 2 {
@@ -1528,18 +1822,26 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            let same_instance_alive = au
-                .proc_handle
+            let watcher_signaled = au
+                .exit_watcher
                 .as_ref()
-                .map_or_else(|| self.names.contains_key(&au.pid), OwnedProcess::is_alive);
+                .is_some_and(ProcessExitWatcher::has_exited);
+            let same_instance_alive = !watcher_signaled
+                && au
+                    .proc_handle
+                    .as_ref()
+                    .map_or_else(|| pid_is_alive(au.pid), OwnedProcess::is_alive);
             if !same_instance_alive {
-                if let Some((new_pid, _)) = self
-                    .procs_buf
-                    .iter()
-                    .find(|(pid, n)| *pid != au.pid && n.eq_ignore_ascii_case(&au.exe))
-                {
-                    au.pid = *new_pid;
-                    au.proc_handle = OwnedProcess::open(*new_pid);
+                let replacement = find_pids_for_exe_utf16(&au.exe_utf16_lower, au.pid)
+                    .ok()
+                    .and_then(|pids| pids.into_iter().next());
+                if let Some(new_pid) = replacement {
+                    au.pid = new_pid;
+                    au.proc_handle = OwnedProcess::open(new_pid);
+                    au.exit_watcher = au
+                        .proc_handle
+                        .as_ref()
+                        .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                     self.auto = Some(au);
                 } else {
                     log(&sh, "fullscreen game closed");
@@ -1550,25 +1852,17 @@ impl Engine {
             }
         }
 
-        let matched = cfg.rules.iter().find_map(|r| {
-            if !r.enabled {
-                return None;
+        if self.enabled_rule_exes.is_empty() {
+            return;
+        }
+        match find_matching_rule_in_snapshot(&cfg.rules, &self.enabled_rule_exes) {
+            Ok(Some((rule_idx, pid))) => {
+                if let Some(r) = cfg.rules.get(rule_idx) {
+                    self.start(r, pid, cfg);
+                }
             }
-            self.procs_buf
-                .iter()
-                .find(|(pid, n)| {
-                    sys::process_matches_rule(
-                        *pid,
-                        n,
-                        &r.exe,
-                        r.exe_path.as_deref(),
-                        r.window_title.as_deref(),
-                    )
-                })
-                .map(|(pid, _)| (r, *pid))
-        });
-        if let Some((r, pid)) = matched {
-            self.start(r, pid, cfg);
+            Ok(None) => {}
+            Err(e) => log(&sh, format!("process list failed: {e:#}")),
         }
     }
 
@@ -1576,39 +1870,26 @@ impl Engine {
         if focus::is_overlay_window(hwnd) {
             return true;
         }
-        let exe = if let Some(n) = self.names.get(&fpid) {
-            Some(n.clone())
-        } else if let Some(n) = sys::process_exe_name(fpid) {
-            self.names.insert(fpid, n.clone());
-            Some(n)
-        } else {
-            None
-        };
-        exe.is_some_and(|name| {
+        self.exe_for_pid(fpid).is_some_and(|name| {
             cfg.overlay_exclude
                 .iter()
                 .any(|entry| entry.eq_ignore_ascii_case(&name))
         })
     }
 
-    /// Several times per second (and immediately on foreground WinEvents): who has focus?
+    /// Runs on foreground WinEvents (or fallback timer when hook unavailable).
     fn fg_tick(&mut self, cfg: &Config) {
         let sh = self.sh.clone();
         let fg = focus::foreground();
-        let delay = Duration::from_secs(cfg.alt_tab_delay_s as u64).max(MIN_ALT_TAB_SETTLE);
+        let delay = Duration::from_secs(u64::from(cfg.alt_tab_delay_s)).max(MIN_ALT_TAB_SETTLE);
 
         if let Some(mut a) = self.active.take() {
             if let Some((hwnd, fpid)) = fg {
                 let same_exe = if fpid == a.pid {
                     true
-                } else if let Some(n) = self.names.get(&fpid) {
-                    n.eq_ignore_ascii_case(&a.exe)
-                } else if let Some(n) = sys::process_exe_name(fpid) {
-                    let m = n.eq_ignore_ascii_case(&a.exe);
-                    self.names.insert(fpid, n);
-                    m
                 } else {
-                    false
+                    self.exe_for_pid(fpid)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&a.exe))
                 };
                 if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
                     self.active = Some(a);
@@ -1617,6 +1898,10 @@ impl Engine {
                 if same_exe {
                     if fpid != a.pid {
                         a.proc_handle = OwnedProcess::open(fpid);
+                        a.exit_watcher = a
+                            .proc_handle
+                            .as_ref()
+                            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                     }
                     a.pid = fpid;
                     a.seen_focus = true;
@@ -1710,12 +1995,7 @@ impl Engine {
             self.cand = None;
             return;
         }
-        let exe = if let Some(n) = self.names.get(&pid) {
-            n.clone()
-        } else if let Some(n) = sys::process_exe_name(pid) {
-            self.names.insert(pid, n.clone());
-            n
-        } else {
+        let Some(exe) = self.exe_for_pid(pid) else {
             self.cand = None;
             return;
         };
@@ -1798,10 +2078,16 @@ impl Engine {
         match display::isolate(&keep) {
             Ok(()) => {
                 set_status(&sh, format!("fullscreen: {}", c.exe));
+                let proc_handle = OwnedProcess::open(c.pid);
+                let exit_watcher = proc_handle
+                    .as_ref()
+                    .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                 self.auto = Some(AutoIso {
+                    exe_utf16_lower: encode_lower_utf16(&c.exe),
                     exe: c.exe,
                     pid: c.pid,
-                    proc_handle: OwnedProcess::open(c.pid),
+                    proc_handle,
+                    exit_watcher,
                     away_since: None,
                 });
             }
@@ -1849,51 +2135,127 @@ impl Engine {
             let cfg = Arc::clone(&self.cfg);
             let confirm_deadline = self.pending_confirm.as_ref().map(|(_, d)| *d);
             if should_scan_processes(&cfg, tracked_work) {
+                let proc_exited = PROCESS_EXIT_PENDING.swap(false, Ordering::AcqRel);
+                let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
+
+                // Instant 0ms foreground rule match on WinEvent without full process scan.
+                if fg_woken && self.active.is_none() && !self.enabled_rule_exes.is_empty() {
+                    self.check_foreground_rule(&cfg);
+                }
+
+                let active_handled_by_watcher = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.exit_watcher.is_some() && !a.needs_window_scan());
+                let auto_handled_by_watcher = self
+                    .auto
+                    .as_ref()
+                    .is_some_and(|au| au.exit_watcher.is_some());
+                let scan_interval = effective_process_interval(
+                    &cfg,
+                    !self.enabled_rule_exes.is_empty(),
+                    active_handled_by_watcher,
+                    auto_handled_by_watcher,
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                    self.active.is_some(),
+                );
+                let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
+                let due = proc_exited
+                    || scan_interval.is_some_and(|interval| {
+                        self.last_scan.is_none() || scan_elapsed >= interval
+                    });
+                if due {
+                    self.scan(&cfg);
+                    self.last_scan = Some(Instant::now());
+                }
+
                 let active_rule_restores_on_alt_tab = self
                     .active
                     .as_ref()
                     .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
-                let scan_interval = effective_process_interval(
+                let want_focus = should_poll_focus(
                     &cfg,
                     active_rule_restores_on_alt_tab,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
-                let due = self.last_scan.is_none() || scan_elapsed >= scan_interval;
-                if due {
-                    self.scan(&cfg);
-                    self.last_scan = Some(Instant::now());
-                }
-                let active_rule_restores_on_alt_tab = self
-                    .active
-                    .as_ref()
-                    .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
                 let focus_interval = focus_poll_interval(
                     &cfg,
                     active_rule_restores_on_alt_tab,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
-                if focus_interval
-                    .is_some_and(|interval| fg_woken || self.last_fg.elapsed() >= interval || due)
-                {
+                let countdown_due = self
+                    .next_focus_countdown_deadline(&cfg)
+                    .is_some_and(|d| Instant::now() >= d);
+                let run_fg = want_focus
+                    && (fg_woken
+                        || countdown_due
+                        || focus_interval
+                            .is_some_and(|interval| self.last_fg.elapsed() >= interval || due));
+                if run_fg {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
                 }
-                let delay = next_poll_delay(
+
+                // Compute exact sleep duration: only wake for the earliest real deadline.
+                let mut wait_for: Option<Duration> = None;
+                let mut consider_wait = |d: Duration| {
+                    wait_for = Some(match wait_for {
+                        Some(cur) => cur.min(d),
+                        None => d,
+                    });
+                };
+
+                let active_handled_after = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.exit_watcher.is_some() && !a.needs_window_scan());
+                let auto_handled_after = self
+                    .auto
+                    .as_ref()
+                    .is_some_and(|au| au.exit_watcher.is_some());
+                if let Some(interval) = effective_process_interval(
+                    &cfg,
+                    !self.enabled_rule_exes.is_empty(),
+                    active_handled_after,
+                    auto_handled_after,
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                    self.active.is_some(),
+                ) {
+                    let elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
+                    consider_wait(interval.saturating_sub(elapsed));
+                }
+                if let Some(f_interval) = focus_poll_interval(
                     &cfg,
                     self.active
                         .as_ref()
                         .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted),
                     self.pending.is_some(),
                     self.auto.is_some(),
-                    self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
-                    self.last_fg.elapsed(),
-                    self.pending_confirm.as_ref().map(|(_, d)| *d),
-                );
-                wait_until_changed_or_timeout(&self.sh, observed_revision, delay);
+                ) {
+                    consider_wait(f_interval.saturating_sub(self.last_fg.elapsed()));
+                }
+                if let Some(deadline) = self.next_focus_countdown_deadline(&cfg) {
+                    consider_wait(deadline.saturating_duration_since(Instant::now()));
+                }
+                if let Some((_, deadline)) = &self.pending_confirm {
+                    consider_wait(deadline.saturating_duration_since(Instant::now()));
+                }
+
+                match wait_for {
+                    Some(delay) => {
+                        let clamped = delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT);
+                        wait_until_changed_or_timeout(&self.sh, observed_revision, clamped);
+                    }
+                    None => {
+                        // Event-driven pure sleep (e.g. Fullscreen Automation with FG_HOOK_ACTIVE
+                        // and no enabled rules): 0 wakeups/sec until a WinEvent or command arrives.
+                        wait_until_changed(&self.sh, observed_revision);
+                    }
+                }
             } else if let Some(deadline) = confirm_deadline {
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
@@ -1939,6 +2301,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wide_eq_lower_utf16_matches_case_insensitively() {
+        let target = encode_lower_utf16("iRacingSim64DX11.exe");
+        let mut wide = [0u16; 64];
+        for (i, u) in "IRACINGSIM64DX11.EXE".encode_utf16().enumerate() {
+            wide[i] = u;
+        }
+        assert!(wide_eq_lower_utf16(&wide, &target));
+        wide[0] = b'X' as u16;
+        assert!(!wide_eq_lower_utf16(&wide, &target));
+    }
+
+    #[test]
     fn split_hook_command_allows_quoted_ampersand_and_blocks_unquoted_shell_ops() {
         let parsed = split_hook_command(r#""C:\Tom & Jerry\tool.exe" --flag "a & b""#).unwrap();
         assert_eq!(parsed.0, r"C:\Tom & Jerry\tool.exe");
@@ -1956,8 +2330,10 @@ mod tests {
     fn active_focus_action_transitions_correctly() {
         let mut a = Active {
             exe: "cs2.exe".into(),
+            exe_utf16_lower: encode_lower_utf16("cs2.exe"),
             pid: 100,
             proc_handle: None,
+            exit_watcher: None,
             rule: Rule {
                 restore_on_alt_tab: true,
                 ..Default::default()

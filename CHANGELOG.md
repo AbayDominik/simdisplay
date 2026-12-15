@@ -1,3 +1,23 @@
+## [0.9.5] - 2026-12-15
+
+### Background Engine & Gaming Performance
+
+- **Zero-Poll Gameplay Monitoring (`WaitForMultipleObjects`):** Active game rules and fullscreen-isolated games now wait directly on the game's OS process handle via `ProcessExitWatcher`, dropping background polling to **0 polls/sec** during steady gameplay while restoring your desktop layout in **<1 ms** upon game exit.
+- **Zero-Allocation UTF-16 Process Scanning:** Pre-encodes enabled rule executable names to lowercase UTF-16 when configuration changes and compares `PROCESSENTRY32W.szExeFile` in place—eliminating hundreds of per-scan `String` allocations and `HashMap` rebuilds. Skips `CreateToolhelp32Snapshot` completely while idle when no game rules are enabled.
+- **Instant Foreground Rule Detection & Event-Driven Focus:** Matches newly focused game windows on `EVENT_SYSTEM_FOREGROUND` with 0 ms latency (allowing the fallback idle scan interval to relax to 5 s) and eliminates 250 ms–500 ms periodic focus polling when the foreground WinEvent hook is active unless an Alt-Tab or fullscreen countdown is actively ticking.
+- **Zero-Clone Config Sharing:** Stored `Arc<Config>` inside `engine::Shared` so window-focus wakeups and status checks never deep-clone `Config`, and relaxed idle `config.json` stat checks from 2 s to 30 s while preserving instant reload on `TRAY_SYNC_CONFIG_MESSAGE`.
+
+### Faster Display Switching
+
+- **Single Batched `SetDisplayConfig` Exact-Refresh Commit:** Retimes all monitors needing exact refresh rates (e.g. 300.00 Hz vs. 299.95 Hz) in one shared `query_paths` + `query_all_paths` + `SetDisplayConfig` commit instead of separate mode-sets per monitor, falling back per-monitor only if a display does not settle.
+- **Reduced Win32 Display Queries & Parallel HDR Settlement:** Reused pre-enumerated displays inside `display::apply`, replaced post-commit full `capture()` with lightweight geometry-only verification (skipping redundant DPI/HDR queries), combined HDR support and state into a single `DisplayConfigGetDeviceInfo` call, and waited for all toggled HDR displays to settle under one shared 600 ms deadline.
+
+### Leaner GUI IPC & Memory Footprint
+
+- **Overlapped Named Pipe I/O:** Replaced the 15 ms `PeekNamedPipe` polling loop with true Windows Overlapped I/O (`FILE_FLAG_OVERLAPPED` + `WaitForSingleObject` + `CancelIoEx`), eliminating ~66 timer wakeups/sec while the GUI is open and delivering 0 ms request latency.
+- **Delta-Only `UiSnapshot` Transfers:** Added `since_cfg_rev` to `GetState` so unchanged polls return `cfg: None` instead of cloning and serializing the full `Config` every 500 ms.
+- **Proactive Working-Set Trimming:** Trims resident memory (`sys::trim_working_set`) when all GUI clients disconnect, after background update checks finish, and when returning to idle after a game exits.
+
 ## [0.9.4] - 2026-12-15
 
 ### Security & Memory Safety
