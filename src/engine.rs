@@ -920,7 +920,8 @@ struct Engine {
     cand: Option<Cand>,
     pending: Option<Pending>,
     pending_confirm: Option<(String, Instant)>,
-    names: HashMap<u32, String>,
+    names: HashMap<u32, (String, Instant)>,
+    initial_fg_checked: bool,
     last_scan: Option<Instant>,
     last_fg: Instant,
     last_mtime_check: Instant,
@@ -1035,6 +1036,7 @@ impl Engine {
             pending: None,
             pending_confirm: None,
             names: HashMap::with_capacity(64),
+            initial_fg_checked: false,
             last_scan: None,
             last_fg: now,
             last_mtime_check: now,
@@ -1046,14 +1048,20 @@ impl Engine {
     }
 
     fn exe_for_pid(&mut self, pid: u32) -> Option<String> {
-        if let Some(n) = self.names.get(&pid) {
-            return Some(n.clone());
+        const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+        if let Some((name, cached_at)) = self.names.get(&pid) {
+            if cached_at.elapsed() < PID_CACHE_TTL {
+                return Some(name.clone());
+            }
         }
         let n = sys::process_exe_name(pid)?;
         if self.names.len() >= 64 {
-            self.names.clear();
+            self.names.retain(|_, (_, t)| t.elapsed() < PID_CACHE_TTL);
+            if self.names.len() >= 64 {
+                self.names.clear();
+            }
         }
-        self.names.insert(pid, n.clone());
+        self.names.insert(pid, (n.clone(), Instant::now()));
         Some(n)
     }
 
@@ -1093,6 +1101,7 @@ impl Engine {
             if g.config_saved_revision != self.observed_saved_rev {
                 self.cfg = Arc::clone(&g.cfg);
                 self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
+                self.initial_fg_checked = false;
             }
             g.config_saved_revision
         };
@@ -1953,14 +1962,9 @@ impl Engine {
                 if let Some((hwnd, fpid)) = fg {
                     let same_exe = if fpid == au.pid {
                         true
-                    } else if let Some(n) = self.names.get(&fpid) {
-                        n.eq_ignore_ascii_case(&au.exe)
-                    } else if let Some(n) = sys::process_exe_name(fpid) {
-                        let m = n.eq_ignore_ascii_case(&au.exe);
-                        self.names.insert(fpid, n);
-                        m
                     } else {
-                        false
+                        self.exe_for_pid(fpid)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe))
                     };
                     if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
                         self.auto = Some(au);
@@ -1969,6 +1973,10 @@ impl Engine {
                     if same_exe {
                         if fpid != au.pid {
                             au.proc_handle = OwnedProcess::open(fpid);
+                            au.exit_watcher = au
+                                .proc_handle
+                                .as_ref()
+                                .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         }
                         au.pid = fpid;
                         au.away_since = None;
@@ -2190,11 +2198,13 @@ impl Engine {
                     .next_focus_countdown_deadline(&cfg)
                     .is_some_and(|d| Instant::now() >= d);
                 let run_fg = want_focus
-                    && (fg_woken
+                    && (!self.initial_fg_checked
+                        || fg_woken
                         || countdown_due
                         || focus_interval
                             .is_some_and(|interval| self.last_fg.elapsed() >= interval || due));
                 if run_fg {
+                    self.initial_fg_checked = true;
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
                 }

@@ -1,10 +1,9 @@
-## Sim Display v0.9.5
+## Sim Display v0.9.6
 
 ### What's Changed
 
-- **Zero-Poll Gameplay Monitoring:** Active games now wait directly on the OS process handle via `WaitForMultipleObjects` for 0 polls/sec during gameplay and <1 ms display restoration on exit.
-- **Zero-Allocation Process Scanning & Event-Driven Focus:** Compares enabled rules directly in UTF-16 with zero heap allocations per scan, skips snapshots when idle without rules, matches foreground games immediately on `EVENT_SYSTEM_FOREGROUND`, and removes 250–500 ms focus polling while the WinEvent hook is active.
-- **Faster Display Switching:** Batches exact-refresh retiming across all monitors into a single `SetDisplayConfig` call, reuses pre-enumerated display lists, skips redundant DPI/HDR queries during post-commit checks, and settles HDR displays in parallel.
-- **Overlapped IPC, Delta Snapshots & Lower RAM:** Switched Named Pipe server I/O to true Overlapped I/O (0 idle wakeups/sec), made `UiSnapshot` config transfers delta-only via `since_cfg_rev`, stored `Arc<Config>` in shared engine state, and trimmed the resident working set after GUI closes and update checks.
+- **Fixed In-App Self-Updater:** Replaced the broken `cmd.exe` quoting wrapper from v0.9.4/v0.9.5 with direct SystemRoot `powershell.exe -File` scripts (`upd-setup.ps1` / `upd-zip.ps1`), proper `%TEMP%` working directory, `UPD_*` environment cleanup before relaunch, and error logging to `%APPDATA%\sim-display\log.txt`. *(Note: users currently on v0.9.4/v0.9.5 should install v0.9.6 manually once to pick up the fixed updater.)*
+- **Engine & Fullscreen Reliability:** Respawned `ProcessExitWatcher` when fullscreen-isolated games switch PIDs, ensured an initial focus check runs on startup/enable with the WinEvent hook active, and added a 5-second TTL on the PID-to-exe cache against Windows PID reuse.
+- **Further Performance & Test Refinements:** Eliminated unnecessary `Config` cloning on non-config IPC command responses, hardened synchronous `GetOverlappedResult` completion, skipped already-settled displays in exact-refresh fallback, and added unit tests for GitHub HTTPS host pinning and `.ico` entry parsing.
 
-**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.4...v0.9.5
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v0.9.5...v0.9.6

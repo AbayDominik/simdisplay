@@ -933,4 +933,13 @@ mod tests {
             cpu_fraction * 100.0
         );
     }
+
+    #[test]
+    fn select_ico_image_picks_32x32_entry_and_handles_invalid_bytes() {
+        const ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
+        let slice = select_ico_image(ICO_BYTES, 32).expect("32x32 entry should exist");
+        assert_eq!(slice.len(), 1349);
+        assert!(select_ico_image(&[], 32).is_none());
+        assert!(select_ico_image(&[0, 0, 2, 0, 1, 0], 32).is_none());
+    }
 }

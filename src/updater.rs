@@ -257,7 +257,7 @@ mod win {
 
     const NO_WIN: u32 = 0x0800_0000;
 
-    fn ensure_https(url: &str) -> Result<()> {
+    pub(super) fn ensure_https(url: &str) -> Result<()> {
         let Some(rest) = url.strip_prefix("https://") else {
             bail!("refusing non-HTTPS update URL");
         };
@@ -501,6 +501,20 @@ mod win {
         Ok(stage)
     }
 
+    fn powershell_exe() -> PathBuf {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from("powershell.exe")
+    }
+
     pub fn run_setup(
         setup: &Path,
         expected_sha: &str,
@@ -509,30 +523,78 @@ mod win {
     ) -> Result<()> {
         let exe = std::env::current_exe()?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
-        let cmd = stage.join("upd-setup.cmd");
-        let script = "@echo off\r\n\
-             set /a tries=0\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
-             if errorlevel 1 goto verify\r\n\
-             set /a tries+=1\r\n\
-             if %tries% GEQ 40 goto timeout_err\r\n\
-             ping -n 2 127.0.0.1 >NUL\r\n\
-             goto waitloop\r\n\
-             :verify\r\n\
-             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }\"\r\n\
-             if errorlevel 1 goto cleanup\r\n\
-             \"%UPD_FILE%\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
-             goto cleanup\r\n\
-             :timeout_err\r\n\
-             echo Timed out waiting for Sim Display to exit before update.>>\"%APPDATA%\\sim-display\\log.txt\"\r\n\
-             :cleanup\r\n\
-             if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
-             start /B \"\" cmd.exe /C \"ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"\"%UPD_STAGE%\"\" >NUL 2>&1\"\r\n";
-        std::fs::write(&cmd, script)?;
-        Command::new("cmd.exe")
-            .args(["/C", "call \"%UPD_SCRIPT%\""])
-            .env("UPD_SCRIPT", &cmd)
+        let ps1 = stage.join("upd-setup.ps1");
+        let script = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$logFile = Join-Path $env:APPDATA 'sim-display\log.txt'
+function Log-Msg([string]$msg) {
+    try {
+        $dir = Split-Path -Parent $logFile
+        if (Test-Path -LiteralPath $dir) {
+            Add-Content -LiteralPath $logFile -Value ("$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  updater: $msg")
+        }
+    } catch {}
+}
+$targetExe = $env:UPD_EXE
+$targetFlag = $env:UPD_FLAG
+$stageDir = $env:UPD_STAGE
+try {
+    $targetPid = 0
+    [void][int]::TryParse($env:UPD_PID, [ref]$targetPid)
+    $deadline = (Get-Date).AddSeconds(40)
+    while ($true) {
+        $alive = @(Get-Process -Name 'sim-display-gui' -ErrorAction SilentlyContinue)
+        if ($targetPid -gt 0) {
+            $byPid = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($byPid) { $alive += $byPid }
+        }
+        if ($alive.Count -eq 0) { break }
+        if ((Get-Date) -ge $deadline) {
+            Log-Msg 'Timed out waiting for Sim Display to exit before update.'
+            throw 'timeout'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant()
+    if ($hash -ne $env:UPD_SHA) {
+        Log-Msg "SHA-256 mismatch before install (expected $($env:UPD_SHA), got $hash)"
+        throw 'SHA-256 mismatch'
+    }
+    $proc = Start-Process -FilePath $env:UPD_FILE -ArgumentList @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART') -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        Log-Msg "Installer exited with code $($proc.ExitCode)"
+    }
+} catch {
+    Log-Msg "Install failed: $_"
+} finally {
+    Remove-Item Env:UPD_* -ErrorAction SilentlyContinue
+    try {
+        if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
+            Start-Process -FilePath $targetExe -ArgumentList @($targetFlag)
+        }
+    } catch {
+        Log-Msg "Relaunch failed: $_"
+    }
+    Start-Sleep -Milliseconds 500
+    try {
+        if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+"#;
+        std::fs::write(&ps1, script)?;
+        Command::new(powershell_exe())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1)
+            .current_dir(std::env::temp_dir())
+            .env("UPD_PID", std::process::id().to_string())
             .env("UPD_FILE", setup)
             .env("UPD_SHA", expected_sha)
             .env("UPD_EXE", &exe)
@@ -548,60 +610,109 @@ mod win {
         let ext = stage.join("ext");
         let backup = stage.join("backup");
         let exe = std::env::current_exe()?;
-        let exe_name = exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sim-display.exe");
         let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
-        let cmd = stage.join("upd.cmd");
-        let script = "@echo off\r\n\
-         set /a tries=0\r\n\
-         :waitgui\r\n\
-         tasklist /FI \"IMAGENAME eq sim-display-gui.exe\" 2>NUL | find /I \"sim-display-gui.exe\" >NUL\r\n\
-         if errorlevel 1 goto stopdaemon\r\n\
-         set /a tries+=1\r\n\
-         if %tries% GEQ 40 goto timeout_err\r\n\
-         ping -n 2 127.0.0.1 >NUL\r\n\
-         goto waitgui\r\n\
-         :stopdaemon\r\n\
-         taskkill /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
-         set /a dtries=0\r\n\
-         :waitdaemon\r\n\
-         tasklist /FI \"IMAGENAME eq %UPD_DAEMON%\" 2>NUL | find /I \"%UPD_DAEMON%\" >NUL\r\n\
-         if errorlevel 1 goto verify\r\n\
-         set /a dtries+=1\r\n\
-         if %dtries% EQU 6 taskkill /F /IM \"%UPD_DAEMON%\" >NUL 2>&1\r\n\
-         if %dtries% GEQ 20 goto abort\r\n\
-         ping -n 2 127.0.0.1 >NUL\r\n\
-         goto waitdaemon\r\n\
-         :verify\r\n\
-         powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ProgressPreference='SilentlyContinue'; $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant(); if($h -ne $env:UPD_SHA){ exit 1 }; Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT\"\r\n\
-         if errorlevel 1 goto abort\r\n\
-         mkdir \"%UPD_BACKUP%\" >NUL 2>&1\r\n\
-         for %%F in (sim-display-gui.exe sim-display.exe README.md LICENSE) do if exist \"%UPD_DEST%\\%%F\" move /Y \"%UPD_DEST%\\%%F\" \"%UPD_BACKUP%\\%%F\" >NUL 2>&1\r\n\
-         xcopy /E /Y /I \"%UPD_EXT%\\*\" \"%UPD_DEST%\" >NUL\r\n\
-         if errorlevel 1 goto rollback\r\n\
-         goto abort\r\n\
-         :rollback\r\n\
-         for %%F in (sim-display-gui.exe sim-display.exe README.md LICENSE) do if exist \"%UPD_BACKUP%\\%%F\" move /Y \"%UPD_BACKUP%\\%%F\" \"%UPD_DEST%\\%%F\" >NUL 2>&1\r\n\
-         goto abort\r\n\
-         :timeout_err\r\n\
-         echo Timed out waiting for Sim Display to exit before portable update.>>\"%APPDATA%\\sim-display\\log.txt\"\r\n\
-         :abort\r\n\
-         if exist \"%UPD_EXE%\" start \"\" \"%UPD_EXE%\" %UPD_FLAG%\r\n\
-         start /B \"\" cmd.exe /C \"ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"\"%UPD_STAGE%\"\" >NUL 2>&1\"\r\n";
-        std::fs::write(&cmd, script)?;
-        Command::new("cmd.exe")
-            .args(["/C", "call \"%UPD_SCRIPT%\""])
-            .env("UPD_SCRIPT", &cmd)
+        let ps1 = stage.join("upd-zip.ps1");
+        let script = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$logFile = Join-Path $env:APPDATA 'sim-display\log.txt'
+function Log-Msg([string]$msg) {
+    try {
+        $dir = Split-Path -Parent $logFile
+        if (Test-Path -LiteralPath $dir) {
+            Add-Content -LiteralPath $logFile -Value ("$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  updater: $msg")
+        }
+    } catch {}
+}
+$targetExe = $env:UPD_EXE
+$targetFlag = $env:UPD_FLAG
+$stageDir = $env:UPD_STAGE
+try {
+    $targetPid = 0
+    [void][int]::TryParse($env:UPD_PID, [ref]$targetPid)
+    $deadline = (Get-Date).AddSeconds(40)
+    $forceAfter = (Get-Date).AddSeconds(12)
+    while ($true) {
+        $alive = @(Get-Process -Name 'sim-display-gui' -ErrorAction SilentlyContinue)
+        if ($targetPid -gt 0) {
+            $byPid = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($byPid) { $alive += $byPid }
+        }
+        if ($alive.Count -eq 0) { break }
+        if ((Get-Date) -ge $forceAfter) {
+            foreach ($p in $alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        }
+        if ((Get-Date) -ge $deadline) {
+            Log-Msg 'Timed out waiting for Sim Display to exit before portable update.'
+            throw 'timeout'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:UPD_FILE).Hash.ToLowerInvariant()
+    if ($hash -ne $env:UPD_SHA) {
+        Log-Msg "SHA-256 mismatch before portable update (expected $($env:UPD_SHA), got $hash)"
+        throw 'SHA-256 mismatch'
+    }
+    Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT
+    New-Item -ItemType Directory -Path $env:UPD_BACKUP -Force | Out-Null
+    $files = @('sim-display-gui.exe', 'sim-display.exe', 'README.md', 'LICENSE')
+    foreach ($f in $files) {
+        $src = Join-Path $env:UPD_DEST $f
+        if (Test-Path -LiteralPath $src) {
+            Move-Item -LiteralPath $src -Destination (Join-Path $env:UPD_BACKUP $f) -Force
+        }
+    }
+    try {
+        Get-ChildItem -LiteralPath $env:UPD_EXT | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $env:UPD_DEST -Recurse -Force
+        }
+    } catch {
+        Log-Msg "Portable copy failed, rolling back: $_"
+        foreach ($f in $files) {
+            $bak = Join-Path $env:UPD_BACKUP $f
+            if (Test-Path -LiteralPath $bak) {
+                Move-Item -LiteralPath $bak -Destination (Join-Path $env:UPD_DEST $f) -Force -ErrorAction SilentlyContinue
+            }
+        }
+        throw
+    }
+} catch {
+    Log-Msg "Portable update failed: $_"
+} finally {
+    Remove-Item Env:UPD_* -ErrorAction SilentlyContinue
+    try {
+        if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
+            Start-Process -FilePath $targetExe -ArgumentList @($targetFlag)
+        }
+    } catch {
+        Log-Msg "Relaunch failed: $_"
+    }
+    Start-Sleep -Milliseconds 500
+    try {
+        if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+"#;
+        std::fs::write(&ps1, script)?;
+        Command::new(powershell_exe())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1)
+            .current_dir(std::env::temp_dir())
+            .env("UPD_PID", std::process::id().to_string())
             .env("UPD_FILE", zip)
             .env("UPD_SHA", expected_sha)
             .env("UPD_EXT", &ext)
             .env("UPD_BACKUP", &backup)
             .env("UPD_DEST", dir)
             .env("UPD_EXE", &exe)
-            .env("UPD_DAEMON", exe_name)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
             .creation_flags(NO_WIN)
@@ -822,5 +933,23 @@ mod tests {
         );
         assert_eq!(take_post_update_banner_in(&dir, "0.6.3"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_https_pins_github_hosts_and_rejects_untrusted_urls() {
+        win::ensure_https("https://api.github.com/repos/AbayDominik/simdisplay/releases/latest")
+            .unwrap();
+        win::ensure_https(
+            "https://github.com/AbayDominik/simdisplay/releases/download/v0.9.6/sim-display-setup.exe",
+        )
+        .unwrap();
+        win::ensure_https(
+            "https://objects.githubusercontent.com/github-production-release-asset/1",
+        )
+        .unwrap();
+        assert!(win::ensure_https("http://github.com/AbayDominik/simdisplay").is_err());
+        assert!(win::ensure_https("https://evil.example/sim-display-setup.exe").is_err());
+        assert!(win::ensure_https("https://github.com.evil.example/a").is_err());
+        assert!(win::ensure_https("https://user@github.com/a").is_err());
     }
 }
