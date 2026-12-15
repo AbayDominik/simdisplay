@@ -34,12 +34,13 @@ pub fn generate_id() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut out = String::with_capacity(24);
+    let mut out = String::with_capacity(34);
     let _ = write!(
         out,
-        "{:08x}-{:016x}",
+        "{:08x}-{:016x}-{:08x}",
         std::process::id(),
-        (nanos as u64) ^ seq.rotate_left(17)
+        nanos as u64,
+        seq
     );
     out
 }
@@ -55,6 +56,10 @@ pub enum Language {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedWindow {
     pub hwnd: isize,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub class_name: String,
     pub show_cmd: u32,
     pub normal_rect: [i32; 4],
     pub min_pos: [i32; 2],
@@ -322,7 +327,22 @@ pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
     let mut mods = 0u32;
     let mut vk: Option<u32> = None;
 
-    for raw_part in trimmed.split('+') {
+    let (mod_prefix, trailing_key) = if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix.trim(), Some("+"))
+    } else if trimmed.len() >= 7 && trimmed[trimmed.len() - 7..].eq_ignore_ascii_case("numpad+") {
+        let before = trimmed[..trimmed.len() - 7].trim_end();
+        let prefix = before.strip_suffix('+')?;
+        (prefix.trim(), Some("numpad+"))
+    } else {
+        (trimmed, None)
+    };
+
+    if let Some(key_tok) = trailing_key {
+        vk = parse_virtual_key(key_tok);
+        vk?;
+    }
+
+    for raw_part in mod_prefix.split('+') {
         let part = raw_part.trim();
         if part.is_empty() {
             return None;
@@ -361,7 +381,7 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
         }
         return match b {
             b';' => Some(0xBA),
-            b'=' => Some(0xBB),
+            b'=' | b'+' => Some(0xBB),
             b',' => Some(0xBC),
             b'-' => Some(0xBD),
             b'.' => Some(0xBE),
@@ -471,6 +491,18 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
     let clamped_alttab = config.alt_tab_delay_s.min(60);
     if clamped_alttab != config.alt_tab_delay_s {
         config.alt_tab_delay_s = clamped_alttab;
+        changed = true;
+    }
+
+    let clamped_fs_delay = config.fullscreen.delay_s.clamp(1, 60);
+    if clamped_fs_delay != config.fullscreen.delay_s {
+        config.fullscreen.delay_s = clamped_fs_delay;
+        changed = true;
+    }
+
+    let trimmed_hotkey = config.restore_hotkey.trim().to_string();
+    if trimmed_hotkey != config.restore_hotkey {
+        config.restore_hotkey = trimmed_hotkey;
         changed = true;
     }
 
@@ -725,25 +757,34 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .context(format!("replacing {}", path.display())))
 }
 
+pub fn parse_and_normalize(bytes: &[u8]) -> Result<Config> {
+    let mut cfg = serde_json::from_slice::<Config>(bytes)?;
+    cfg.normalize();
+    Ok(cfg)
+}
+
 pub fn load() -> Result<Config> {
     let p = config_path()?;
-    if !p.exists() {
-        return Ok(Config::default());
-    }
-    let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
-    match serde_json::from_slice::<Config>(&bytes) {
-        Ok(mut cfg) => {
-            cfg.normalize();
-            Ok(cfg)
-        }
+    let _lock = acquire_config_lock()?;
+    let bytes = match fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", p.display())),
+    };
+    match parse_and_normalize(&bytes) {
+        Ok(cfg) => Ok(cfg),
         Err(parse_err) => {
-            let ts = SystemTime::now()
+            let dur = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let bak = p.with_file_name(format!("config.json.corrupt.{ts}.bak"));
+                .unwrap_or_default();
+            let bak = p.with_file_name(format!(
+                "config.json.corrupt.{}-{:09}-{}.bak",
+                dur.as_secs(),
+                dur.subsec_nanos(),
+                std::process::id()
+            ));
             let _ = fs::rename(&p, &bak);
-            Err(anyhow::Error::new(parse_err).context(format!(
+            Err(parse_err.context(format!(
                 "corrupt config moved to {}; using defaults",
                 bak.display()
             )))
@@ -781,7 +822,7 @@ pub fn timestamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
 }
 
 static APP_VERSION: OnceLock<String> = OnceLock::new();
@@ -878,6 +919,8 @@ mod tests {
             profile,
             windows: vec![SavedWindow {
                 hwnd: 99,
+                pid: 1234,
+                class_name: "Notepad".into(),
                 show_cmd: 1,
                 normal_rect: [0, 0, 800, 600],
                 min_pos: [-1, -1],
@@ -888,5 +931,26 @@ mod tests {
         let parsed_modern = parse_revert_bytes(&modern).unwrap();
         assert_eq!(parsed_modern.pid, 42);
         assert_eq!(parsed_modern.windows.len(), 1);
+        assert_eq!(parsed_modern.windows[0].pid, 1234);
+        assert_eq!(parsed_modern.windows[0].class_name, "Notepad");
+
+        // Backward compatibility: older SavedWindow JSON without pid/class_name
+        let legacy_win =
+            br#"{"hwnd":7,"show_cmd":1,"normal_rect":[0,0,10,10],"min_pos":[0,0],"max_pos":[0,0]}"#;
+        let parsed_win: SavedWindow = serde_json::from_slice(legacy_win).unwrap();
+        assert_eq!(parsed_win.hwnd, 7);
+        assert_eq!(parsed_win.pid, 0);
+        assert!(parsed_win.class_name.is_empty());
+    }
+
+    #[test]
+    fn hotkey_parser_supports_plus_and_numpad_plus() {
+        let (_, vk_plus) = parse_hotkey("Ctrl+Alt++").unwrap();
+        assert_eq!(vk_plus, 0xBB);
+        let (_, vk_np_plus) = parse_hotkey("Ctrl+Alt+Numpad+").unwrap();
+        assert_eq!(vk_np_plus, 0x6B);
+        assert!(parse_hotkey("Ctrl+Alt+").is_none());
+        assert!(parse_hotkey("++").is_none());
+        assert!(parse_hotkey("Numpad+").is_none());
     }
 }

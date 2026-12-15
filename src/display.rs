@@ -62,25 +62,30 @@ fn query_paths_with_flags(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
 ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
-        let (mut np, mut nm) = (0u32, 0u32);
-        GetDisplayConfigBufferSizes(flags, &mut np, &mut nm)
-            .ok()
-            .context("GetDisplayConfigBufferSizes")?;
-        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![zeroed(); np as usize];
-        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![zeroed(); nm as usize];
-        QueryDisplayConfig(
-            flags,
-            &mut np,
-            paths.as_mut_ptr(),
-            &mut nm,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .ok()
-        .context("QueryDisplayConfig")?;
-        paths.truncate(np as usize);
-        modes.truncate(nm as usize);
-        Ok((paths, modes))
+        for _ in 0..5 {
+            let (mut np, mut nm) = (0u32, 0u32);
+            GetDisplayConfigBufferSizes(flags, &mut np, &mut nm)
+                .ok()
+                .context("GetDisplayConfigBufferSizes")?;
+            let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![zeroed(); np as usize];
+            let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![zeroed(); nm as usize];
+            let err = QueryDisplayConfig(
+                flags,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if err == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            err.ok().context("QueryDisplayConfig")?;
+            paths.truncate(np as usize);
+            modes.truncate(nm as usize);
+            return Ok((paths, modes));
+        }
+        bail!("QueryDisplayConfig buffer size kept changing");
     }
 }
 
@@ -226,6 +231,15 @@ fn target_is_exact(m: &Active, min_hz: f64, w: u32, h: u32) -> bool {
             .is_none_or(|(aw, ah)| mode_dimensions_match(aw, ah, w, h))
 }
 
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 /// Keep the current active/total size, retime to exactly num/den Hz.
 fn synth_target_mode(
     cur: DISPLAYCONFIG_TARGET_MODE,
@@ -237,11 +251,25 @@ fn synth_target_mode(
     let (tw, th) = (u128::from(sig.totalSize.cx), u128::from(sig.totalSize.cy));
     if tw > 0 && th > 0 && den > 0 {
         let px = (tw * th * u128::from(num) + u128::from(den) / 2) / u128::from(den);
-        if let Ok(px32) = u32::try_from(px) {
-            sig.pixelRate = px as u64;
+        if let Ok(px64) = u64::try_from(px) {
+            sig.pixelRate = px64;
+        }
+        // hSyncFreq = totalSize.cy * num / den (pixelRate / totalSize.cx), reduced to fit u32.
+        let mut h_num = th * u128::from(num);
+        let mut h_den = u128::from(den);
+        let g = gcd_u128(h_num, h_den);
+        if g > 1 {
+            h_num /= g;
+            h_den /= g;
+        }
+        while h_num > u128::from(u32::MAX) && h_den > 1 {
+            h_num /= 2;
+            h_den = (h_den / 2).max(1);
+        }
+        if let (Ok(hn), Ok(hd)) = (u32::try_from(h_num), u32::try_from(h_den)) {
             sig.hSyncFreq = DISPLAYCONFIG_RATIONAL {
-                Numerator: px32,
-                Denominator: sig.totalSize.cx,
+                Numerator: hn,
+                Denominator: hd,
             };
         }
     }
@@ -390,19 +418,6 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
     false
 }
 
-fn enforce_exact_refresh_rates(profile: &Profile) {
-    let Ok(active) = enumerate() else {
-        return;
-    };
-    let resolved = resolve_monitors(&active, &profile.monitors);
-    for (t, slot) in profile.monitors.iter().zip(resolved.iter()) {
-        let Some(&ai) = slot.as_ref() else {
-            continue;
-        };
-        force_exact_rate(&active[ai], t, t.refresh);
-    }
-}
-
 /// (gdi name, stable monitor device path, friendly name) for a path.
 fn names_for(p: &DISPLAYCONFIG_PATH_INFO) -> Result<(String, String, String)> {
     unsafe {
@@ -454,7 +469,25 @@ fn get_hdr_state(adapter_id: LUID, target_id: u32) -> Option<bool> {
     }
 }
 
-fn set_hdr_state(adapter_id: LUID, target_id: u32, enable: bool) {
+fn hdr_is_supported(adapter_id: LUID, target_id: u32) -> bool {
+    unsafe {
+        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            ..zeroed()
+        };
+        DisplayConfigGetDeviceInfo(&mut info.header) == 0 && (info.Anonymous.value & 0x1) != 0
+    }
+}
+
+fn set_hdr_state(adapter_id: LUID, target_id: u32, enable: bool) -> bool {
+    if !hdr_is_supported(adapter_id, target_id) {
+        return false;
+    }
     unsafe {
         let mut req = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -468,15 +501,16 @@ fn set_hdr_state(adapter_id: LUID, target_id: u32, enable: bool) {
         if enable {
             req.Anonymous.value |= 0x1;
         }
-        let _ = DisplayConfigSetDeviceInfo(&req.header);
+        DisplayConfigSetDeviceInfo(&req.header) == 0
     }
 }
 
 pub fn set_hdr_for_all(enable: bool) -> Result<()> {
     let (paths, _) = query_paths()?;
     for p in &paths {
-        if get_hdr_state(p.targetInfo.adapterId, p.targetInfo.id) != Some(enable) {
-            set_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable);
+        if get_hdr_state(p.targetInfo.adapterId, p.targetInfo.id) != Some(enable)
+            && set_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable)
+        {
             wait_for_hdr_state(p.targetInfo.adapterId, p.targetInfo.id, enable);
         }
     }
@@ -860,14 +894,11 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                     .all(Option::is_some)
         });
 
-        // Verify live resolution/position after commit; if an exclusive-fullscreen game
-        // (e.g. stretched 1280x960) finished releasing late and reset the mode, re-commit once.
+        // Verify live resolution/position/orientation after commit (ignoring DPI scale,
+        // exact refresh rational, and HDR which are applied in steps 2b and 3); if an
+        // exclusive-fullscreen game finished releasing late and reset the mode, re-commit once.
         if let Ok(live) = capture() {
-            let mut wanted_without_hdr = wanted_monitors.clone();
-            for m in &mut wanted_without_hdr {
-                m.hdr = None;
-            }
-            if !layout::same_layout(&live, &wanted_without_hdr) {
+            if !layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
                 thread::sleep(Duration::from_millis(200));
                 for (m, t, is_primary, target_hz) in &plan {
                     let _ = queue_mode(m, t, *is_primary, *target_hz);
@@ -903,11 +934,11 @@ fn apply_inner(profile: &Profile, ignore_missing: bool, force_commit: bool) -> R
                     }
                 }
                 if let Some(want_hdr) = t.hdr {
-                    if get_hdr_state(m.target_adapter, m.target_id) != Some(want_hdr) {
-                        set_hdr_state(m.target_adapter, m.target_id, want_hdr);
-                        if !wait_for_hdr_state(m.target_adapter, m.target_id, want_hdr) {
-                            eprintln!("HDR change to {want_hdr} did not settle for {}", t.name);
-                        }
+                    if get_hdr_state(m.target_adapter, m.target_id) != Some(want_hdr)
+                        && set_hdr_state(m.target_adapter, m.target_id, want_hdr)
+                        && !wait_for_hdr_state(m.target_adapter, m.target_id, want_hdr)
+                    {
+                        eprintln!("HDR change to {want_hdr} did not settle for {}", t.name);
                     }
                 }
             }
@@ -945,18 +976,13 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
 /// Apply a profile. Returns Ok(false) if that layout was already active.
 /// If anything fails halfway, the previous layout is restored.
 pub fn apply(profile: &Profile) -> Result<bool> {
-    let changed = apply_with_mode(profile, false)?;
-    enforce_exact_refresh_rates(profile);
-    Ok(changed)
+    apply_with_mode(profile, false)
 }
 
 /// Apply a profile while ignoring any disconnected monitors, falling back to Extend on failure.
 pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
     match apply_with_mode(profile, true) {
-        Ok(changed) => {
-            enforce_exact_refresh_rates(profile);
-            Ok(changed)
-        }
+        Ok(changed) => Ok(changed),
         Err(e) => {
             enable_all().map_err(|ext| e.context(format!("extend fallback failed: {ext:#}")))?;
             Ok(true)
@@ -976,7 +1002,6 @@ pub fn exact_refresh_for_monitor(m: &MonitorState, hz: u32) -> Option<(u32, u32)
         hz,
     )
     .map(|dt| dt.rate)
-    .or(Some((hz * 1000, 1000)))
 }
 
 pub fn max_refresh_for_monitor(m: &MonitorState) -> Result<(u32, Option<(u32, u32)>)> {
@@ -1002,12 +1027,11 @@ pub fn max_refresh_for_monitor(m: &MonitorState) -> Result<(u32, Option<(u32, u3
         m.height,
         max_hz,
     )
-    .map(|dt| dt.rate)
-    .or(Some((max_hz * 1000, 1000)));
+    .map(|dt| dt.rate);
     Ok((max_hz, exact))
 }
 
-/// 3 monitors side by side at w x h (middle primary at 0,0), 100% scale.
+/// 3 monitors side by side at w x h (middle primary at 0,0), preserving per-monitor DPI scaling.
 pub fn sim_triple(name: &str, w: u32, h: u32, refresh: u32) -> Result<Profile> {
     sim_triple_custom(name, w, h, w, h, [refresh, refresh, refresh])
 }
@@ -1052,18 +1076,16 @@ pub fn sim_triple_custom(
         .zip(refresh_rates.iter())
         .enumerate()
     {
-        let exact = slot
-            .and_then(|ai| {
-                find_driver_target_for_hz(
-                    active[ai].target_adapter,
-                    active[ai].target_id,
-                    m.width,
-                    m.height,
-                    hz,
-                )
-                .map(|dt| dt.rate)
-            })
-            .or(Some((hz * 1000, 1000)));
+        let exact = slot.and_then(|ai| {
+            find_driver_target_for_hz(
+                active[ai].target_adapter,
+                active[ai].target_id,
+                m.width,
+                m.height,
+                hz,
+            )
+            .map(|dt| dt.rate)
+        });
         rates[idx] = (hz, exact);
     }
     Ok(Profile {
@@ -1109,8 +1131,7 @@ pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Resu
             m.height,
             max_hz,
         )
-        .map(|dt| dt.rate)
-        .or(Some((max_hz * 1000, 1000)));
+        .map(|dt| dt.rate);
         rates[idx] = (max_hz, exact);
     }
     Ok(Profile {
@@ -1216,11 +1237,13 @@ fn legacy_detach(keep: &str) -> Result<()> {
             ChangeDisplaySettingsExW(name, Some(&dm as *const DEVMODEW), None, flags, None)
         });
         if r != DISP_CHANGE_SUCCESSFUL {
+            flush_pending_display_changes();
             bail!("detach {} rejected (DISP_CHANGE {})", m.friendly, r.0);
         }
     }
     let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
     if r != DISP_CHANGE_SUCCESSFUL {
+        flush_pending_display_changes();
         bail!("commit failed (DISP_CHANGE {})", r.0);
     }
     wait_until_displays(Duration::from_millis(4000), |active| {
@@ -1327,5 +1350,17 @@ mod tests {
         assert_eq!(sig.vSyncFreq.Denominator, 1);
         assert_eq!(sig.activeSize.cx, 1920);
         assert_eq!(sig.activeSize.cy, 1080);
+
+        // High-bandwidth 8K@120Hz exceeds u32::MAX pixel clock (~4.29 GHz)
+        let mut cur_8k: DISPLAYCONFIG_TARGET_MODE = unsafe { zeroed() };
+        cur_8k.targetVideoSignalInfo.activeSize.cx = 7680;
+        cur_8k.targetVideoSignalInfo.activeSize.cy = 4320;
+        cur_8k.targetVideoSignalInfo.totalSize.cx = 8000;
+        cur_8k.targetVideoSignalInfo.totalSize.cy = 4500;
+        let tm_8k = synth_target_mode(cur_8k, 120, 1);
+        let sig_8k = tm_8k.targetVideoSignalInfo;
+        assert_eq!(sig_8k.pixelRate, 4_320_000_000);
+        assert_eq!(sig_8k.hSyncFreq.Numerator, 540_000);
+        assert_eq!(sig_8k.hSyncFreq.Denominator, 1);
     }
 }

@@ -254,9 +254,9 @@ The application then loads its default settings.
 
 Uninstall Sim Display through **Windows Settings > Apps**.
 
-The uninstaller removes the application's Windows startup entries but leaves your saved profiles, configuration and logs in `%APPDATA%\sim-display\`.
+The uninstaller removes the application's Windows startup entries and asks whether you also want to delete your saved profiles, configuration, and logs in `%APPDATA%\sim-display\` (defaulting to **No** to keep your data).
 
-Reinstalling the application therefore does not require setting up your profiles again.
+If you choose to keep your data, reinstalling the application does not require setting up your profiles again.
 
 ## Performance and background operation
 
@@ -286,7 +286,7 @@ SIM_DISPLAY_CPU_DIAGNOSTICS=1
 Diagnostic samples are written to:
 
 ```text
-%TEMP%\sim-display-cpu-diagnostic.log
+%APPDATA%\sim-display\cpu-diagnostic.log
 ```
 
 ## Updates

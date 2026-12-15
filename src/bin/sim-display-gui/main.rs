@@ -1,38 +1,28 @@
 #![windows_subsystem = "windows"]
+mod ipc;
+mod monitor_map;
+mod update_worker;
+
 use eframe::egui;
-use serde::{Deserialize, Serialize};
+use ipc::{
+    ipc_call, log_msg, modify, new_ipc_client, send_cmd, start_ipc_server, IpcClient, IpcCmd,
+    IpcRequest, IpcResponse, UiSnapshot,
+};
+use monitor_map::monitor_map;
 use sim_display::config::{self, Config, FullscreenRule, Language, Rule, WindowRule};
 use sim_display::display::{self, MonitorState, Profile};
-use sim_display::engine::{self, Cmd, SharedRef};
+use sim_display::engine;
 use sim_display::layout;
-use sim_display::updater::{self, ReleaseInfo};
-use sim_display::win_acl::SecurityDescriptor;
+use sim_display::updater;
 use sim_display::{i18n, sys, tray};
-use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read as _, Write};
-use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE,
-};
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
+use update_worker::{new_update_handle, spawn_update_worker};
 
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const SYNC_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 fn idle_repaint_interval(focused: bool) -> Duration {
     if focused {
@@ -40,624 +30,6 @@ fn idle_repaint_interval(focused: bool) -> Duration {
     } else {
         Duration::from_secs(10)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-enum IpcCmd {
-    Revert,
-    Isolate(Option<String>),
-    Apply(String),
-    ApplyWindow(String),
-    Launch(String),
-}
-
-const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
-
-#[derive(Serialize, Deserialize)]
-enum IpcRequest {
-    GetState { include_logs: bool },
-    ModifyConfig(Config),
-    SendCmd(IpcCmd),
-    Log(String),
-    CaptureWindowRect(String),
-    CheckUpdates,
-    InstallUpdate,
-    DismissUpdate,
-    Quit,
-}
-
-#[derive(Deserialize)]
-struct AuthenticatedIpcRequest {
-    token: String,
-    req: IpcRequest,
-}
-
-#[derive(Serialize)]
-struct OutgoingIpcRequest<'a> {
-    token: &'a str,
-    req: &'a IpcRequest,
-}
-
-fn generate_ipc_token() -> String {
-    let mut raw = [0u8; 32];
-    unsafe {
-        BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
-            .ok()
-            .expect("BCryptGenRandom failed");
-    }
-    let mut token = String::with_capacity(64);
-    for b in raw {
-        let _ = write!(token, "{b:02x}");
-    }
-    token
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn looks_like_http_request(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("GET ")
-        || trimmed.starts_with("POST ")
-        || trimmed.starts_with("HEAD ")
-        || trimmed.starts_with("PUT ")
-        || trimmed.starts_with("DELETE ")
-        || trimmed.starts_with("OPTIONS ")
-        || trimmed.starts_with("PATCH ")
-        || trimmed.starts_with("CONNECT ")
-        || trimmed.starts_with("TRACE ")
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct UiSnapshot {
-    cfg: Config,
-    config_saved_revision: u64,
-    status: String,
-    elevated: bool,
-    tray_ok: bool,
-    logs: Option<Vec<String>>,
-    log_count: u64,
-    update_checking: bool,
-    update_installing: bool,
-    update_available_version: Option<String>,
-    update_status: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-enum IpcResponse {
-    State(Box<UiSnapshot>),
-    WindowRect(Result<Option<[i32; 4]>, String>),
-    Ack,
-}
-
-struct UpdateShared {
-    check_now: bool,
-    install_req: Option<(ReleaseInfo, bool)>,
-    checking: bool,
-    installing: bool,
-    available: Option<ReleaseInfo>,
-    status: Option<String>,
-    startup_checked: bool,
-}
-
-type UpdateHandle = Arc<(Mutex<UpdateShared>, Condvar)>;
-
-fn new_update_handle() -> UpdateHandle {
-    Arc::new((
-        Mutex::new(UpdateShared {
-            check_now: false,
-            install_req: None,
-            checking: false,
-            installing: false,
-            available: None,
-            status: None,
-            startup_checked: false,
-        }),
-        Condvar::new(),
-    ))
-}
-
-fn build_snapshot(
-    shared: &SharedRef,
-    tray_ok: &AtomicBool,
-    updates: &UpdateHandle,
-    include_logs: bool,
-) -> UiSnapshot {
-    let (cfg, config_saved_revision, status, elevated, logs, log_count) = {
-        let g = engine::lock(shared);
-        let logs = if include_logs {
-            Some(g.log.iter().cloned().collect())
-        } else {
-            None
-        };
-        (
-            g.cfg.clone(),
-            g.config_saved_revision,
-            g.status.clone(),
-            g.elevated,
-            logs,
-            g.log_count,
-        )
-    };
-    let (update_checking, update_installing, update_available_version, update_status) = {
-        let st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            st.checking,
-            st.installing,
-            st.available.as_ref().map(|r| r.version.clone()),
-            st.status.clone(),
-        )
-    };
-    UiSnapshot {
-        cfg,
-        config_saved_revision,
-        status,
-        elevated,
-        tray_ok: tray_ok.load(Ordering::Relaxed),
-        logs,
-        log_count,
-        update_checking,
-        update_installing,
-        update_available_version,
-        update_status,
-    }
-}
-
-fn handle_ipc_request(
-    req: IpcRequest,
-    shared: &SharedRef,
-    tray_ok: &Arc<AtomicBool>,
-    updates: &UpdateHandle,
-) -> IpcResponse {
-    match req {
-        IpcRequest::GetState { include_logs } => IpcResponse::State(Box::new(build_snapshot(
-            shared,
-            tray_ok,
-            updates,
-            include_logs,
-        ))),
-        IpcRequest::ModifyConfig(mut new_cfg) => {
-            new_cfg.normalize();
-            let (cfg_to_save, hotkey_changed, check_enabled, auto_enabled) = {
-                let mut g = engine::lock(shared);
-                let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
-                let check_enabled = !g.cfg.check_updates && new_cfg.check_updates;
-                let auto_enabled = !g.cfg.auto_update && new_cfg.auto_update;
-                g.cfg = new_cfg;
-                g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                (g.cfg.clone(), hotkey_changed, check_enabled, auto_enabled)
-            };
-            let save_res = config::save(&cfg_to_save);
-            engine::notify_changed(shared);
-            if let Err(e) = save_res {
-                engine::log(shared, format!("save failed: {e:#}"));
-            }
-            if hotkey_changed {
-                tray::reload_hotkey();
-            }
-            if check_enabled {
-                let (lock, cvar) = &**updates;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.startup_checked = false;
-                cvar.notify_all();
-            } else if auto_enabled {
-                updates.1.notify_all();
-            }
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
-        }
-        IpcRequest::SendCmd(cmd) => {
-            let engine_cmd = match cmd {
-                IpcCmd::Revert => Cmd::Revert,
-                IpcCmd::Isolate(path) => Cmd::Isolate(path),
-                IpcCmd::Apply(name) => Cmd::Apply(name),
-                IpcCmd::ApplyWindow(exe) => Cmd::ApplyWindow(exe),
-                IpcCmd::Launch(exe) => Cmd::Launch(exe),
-            };
-            engine::send(shared, engine_cmd);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
-        }
-        IpcRequest::Log(msg) => {
-            let sanitized: String = msg
-                .chars()
-                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-                .filter(|c| !c.is_control())
-                .collect();
-            engine::log(shared, sanitized);
-            IpcResponse::Ack
-        }
-        IpcRequest::CaptureWindowRect(exe) => {
-            let res = engine::capture_exe_window_rect(&exe).map_err(|e| format!("{e:#}"));
-            IpcResponse::WindowRect(res)
-        }
-        IpcRequest::CheckUpdates => {
-            let (lock, cvar) = &**updates;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.checking && !st.installing {
-                st.check_now = true;
-                cvar.notify_all();
-            }
-            drop(st);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
-        }
-        IpcRequest::InstallUpdate => {
-            let (lock, cvar) = &**updates;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.installing {
-                if let Some(rel) = st.available.clone() {
-                    st.install_req = Some((rel, true));
-                    cvar.notify_all();
-                }
-            }
-            drop(st);
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
-        }
-        IpcRequest::DismissUpdate => {
-            {
-                let mut st = updates.0.lock().unwrap_or_else(|e| e.into_inner());
-                st.available = None;
-            }
-            IpcResponse::State(Box::new(build_snapshot(shared, tray_ok, updates, false)))
-        }
-        IpcRequest::Quit => {
-            if tray_ok.load(Ordering::Relaxed) {
-                tray::request_quit();
-            } else {
-                engine::revert(shared);
-                std::process::exit(0);
-            }
-            IpcResponse::Ack
-        }
-    }
-}
-
-fn create_pipe_instance(
-    wide_name: &[u16],
-    sd: &SecurityDescriptor,
-    first: bool,
-) -> Result<HANDLE, u32> {
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
-    if first {
-        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-    }
-    let handle = unsafe {
-        CreateNamedPipeW(
-            PCWSTR(wide_name.as_ptr()),
-            open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            65536,
-            65536,
-            0,
-            Some(sd.as_security_attributes()),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
-        Err(unsafe { GetLastError().0 })
-    } else {
-        Ok(handle)
-    }
-}
-
-fn start_ipc_server(
-    shared: SharedRef,
-    tray_ok: Arc<AtomicBool>,
-    updates: UpdateHandle,
-) -> anyhow::Result<(String, String)> {
-    let token = generate_ipc_token();
-    let pipe_name = format!(
-        r"\\.\pipe\sim-display-{}-{}",
-        std::process::id(),
-        &token[..16]
-    );
-    let wide_name: Arc<Vec<u16>> =
-        Arc::new(pipe_name.encode_utf16().chain(std::iter::once(0)).collect());
-    let sd = Arc::new(SecurityDescriptor::current_user_only(
-        GENERIC_READ.0 | GENERIC_WRITE.0,
-    )?);
-    let first_pipe = create_pipe_instance(&wide_name, &sd, true)
-        .map_err(|code| anyhow::anyhow!("CreateNamedPipeW failed ({code})"))?;
-    let server_token = Arc::new(token.clone());
-    let active_clients = Arc::new(AtomicUsize::new(0));
-
-    let first_pipe_raw = first_pipe.0 as usize;
-    std::thread::spawn(move || {
-        sim_display::cpu_diag::register_current_thread("ipc-accept");
-        let mut next_pipe = Some(windows::Win32::Foundation::HANDLE(first_pipe_raw as *mut _));
-        loop {
-            let pipe = match next_pipe.take() {
-                Some(h) => h,
-                None => match create_pipe_instance(&wide_name, &sd, false) {
-                    Ok(h) => h,
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                },
-            };
-
-            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
-                Ok(()) => true,
-                Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
-            };
-            if !connected {
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
-                continue;
-            }
-
-            let shared = shared.clone();
-            let tray_ok = tray_ok.clone();
-            let updates = updates.clone();
-            if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_IPC_CLIENTS {
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
-                continue;
-            }
-            active_clients.fetch_add(1, Ordering::AcqRel);
-            let active_clients_guard = active_clients.clone();
-            let expected_token = server_token.clone();
-            let pipe_raw = pipe.0 as usize;
-            std::thread::spawn(move || {
-                struct ClientSlot(Arc<AtomicUsize>);
-                impl Drop for ClientSlot {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let _slot = ClientSlot(active_clients_guard);
-                let file = unsafe { File::from_raw_handle(pipe_raw as RawHandle) };
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let read_res = (&mut reader)
-                        .take((MAX_IPC_LINE_BYTES + 1) as u64)
-                        .read_line(&mut line);
-                    match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => break,
-                        Ok(_) => {}
-                    }
-                    let trimmed = line.trim();
-                    if looks_like_http_request(trimmed) {
-                        break;
-                    }
-                    let Ok(envelope) = serde_json::from_str::<AuthenticatedIpcRequest>(trimmed)
-                    else {
-                        break;
-                    };
-                    if !constant_time_eq(envelope.token.as_bytes(), expected_token.as_bytes()) {
-                        break;
-                    }
-                    let resp = handle_ipc_request(envelope.req, &shared, &tray_ok, &updates);
-                    let Ok(mut encoded) = serde_json::to_string(&resp) else {
-                        break;
-                    };
-                    encoded.push('\n');
-                    let writer = reader.get_mut();
-                    if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-
-    Ok((pipe_name, token))
-}
-
-struct IpcClientInner {
-    wide_pipe: Vec<u16>,
-    token: String,
-    conn: Mutex<Option<BufReader<File>>>,
-    latest_cfg: Mutex<Config>,
-}
-
-type IpcClient = Arc<IpcClientInner>;
-
-fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
-    let wide_pipe = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    Arc::new(IpcClientInner {
-        wide_pipe,
-        token,
-        conn: Mutex::new(None),
-        latest_cfg: Mutex::new(Config::default()),
-    })
-}
-
-fn connect_pipe_client(wide_pipe: &[u16]) -> Option<BufReader<File>> {
-    if !unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 2000) }.as_bool() {
-        return None;
-    }
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide_pipe.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    }
-    .ok()?;
-    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
-        return None;
-    }
-    let file = unsafe { File::from_raw_handle(handle.0 as RawHandle) };
-    Some(BufReader::new(file))
-}
-
-fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
-    let envelope = OutgoingIpcRequest {
-        token: &client.token,
-        req,
-    };
-    let mut encoded = serde_json::to_string(&envelope).ok()?;
-    encoded.push('\n');
-    let mut guard = client.conn.lock().unwrap_or_else(|e| e.into_inner());
-    for _attempt in 0..2 {
-        if guard.is_none() {
-            *guard = connect_pipe_client(&client.wide_pipe);
-        }
-        let reader = guard.as_mut()?;
-        {
-            let writer = reader.get_mut();
-            if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
-                *guard = None;
-                continue;
-            }
-        }
-        let mut line = String::new();
-        let read_res = reader
-            .take((MAX_IPC_LINE_BYTES + 1) as u64)
-            .read_line(&mut line);
-        match read_res {
-            Ok(0) | Err(_) => {
-                *guard = None;
-                continue;
-            }
-            Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => {
-                *guard = None;
-                continue;
-            }
-            Ok(_) => {}
-        }
-        if let Ok(resp) = serde_json::from_str::<IpcResponse>(line.trim()) {
-            return Some(resp);
-        }
-        *guard = None;
-    }
-    None
-}
-
-fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates: UpdateHandle) {
-    std::thread::spawn(move || {
-        sim_display::cpu_diag::register_current_thread("updater");
-        let (lock, cvar) = &*updates;
-        {
-            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = cvar.wait_timeout(st, Duration::from_secs(3));
-        }
-        loop {
-            let (check_updates, auto_update, language, is_idle) = {
-                let g = engine::lock(&shared);
-                (
-                    g.cfg.check_updates,
-                    g.cfg.auto_update,
-                    g.cfg.language,
-                    g.status == "idle",
-                )
-            };
-
-            let (do_install, do_check, silent) = {
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(req) = st.install_req.take() {
-                    st.installing = true;
-                    st.status = Some("Downloading and verifying update...".into());
-                    (Some(req), false, false)
-                } else if st.check_now {
-                    st.check_now = false;
-                    st.checking = true;
-                    st.status = Some("Checking for updates...".into());
-                    (None, true, false)
-                } else if !st.startup_checked && check_updates {
-                    st.startup_checked = true;
-                    st.checking = true;
-                    (None, true, true)
-                } else if let Some(rel) = st.available.clone().filter(|_| auto_update && is_idle) {
-                    st.installing = true;
-                    st.status = Some("Downloading and verifying update...".into());
-                    (Some((rel, sys::has_ui_window())), false, false)
-                } else {
-                    (None, false, false)
-                }
-            };
-
-            if let Some((rel, reopen_gui)) = do_install {
-                let reopen = reopen_gui || sys::has_ui_window();
-                engine::log(&shared, format!("downloading Sim Display v{}", rel.version));
-                match updater::download_and_install(&rel, reopen) {
-                    Ok(()) => {
-                        sys::close_ui_window();
-                        if tray_ok.load(Ordering::Relaxed) {
-                            tray::request_quit();
-                            tray::wait_for_shutdown(Duration::from_secs(5));
-                        }
-                        std::process::exit(0);
-                    }
-                    Err(e) => {
-                        engine::log(&shared, format!("update failed: {e:#}"));
-                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        st.installing = false;
-                        st.status =
-                            Some(format!("{}: {e:#}", i18n::text(language, "Update failed")));
-                    }
-                }
-                continue;
-            }
-
-            if do_check {
-                let res = updater::check_latest().map_err(|e| format!("{e:#}"));
-                let mut auto_rel = None;
-                {
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.checking = false;
-                    match res {
-                        Ok(Some(rel)) => {
-                            engine::log(&shared, format!("update available: v{}", rel.version));
-                            st.status = Some(format!("v{}", rel.version));
-                            st.available = Some(rel.clone());
-                            if auto_update && engine::lock(&shared).status == "idle" {
-                                auto_rel = Some(rel);
-                            }
-                        }
-                        Ok(None) => {
-                            if !silent {
-                                st.status = Some("Up to date".into());
-                            }
-                        }
-                        Err(e) => {
-                            if !silent {
-                                st.status = Some(format!(
-                                    "{}: {e}",
-                                    i18n::text(language, "Update check failed")
-                                ));
-                            }
-                        }
-                    }
-                }
-                if let Some(rel) = auto_rel {
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.install_req = Some((rel, sys::has_ui_window()));
-                    continue;
-                }
-            }
-
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.install_req.is_some() || st.check_now {
-                continue;
-            }
-            let (next_st, timeout) = cvar
-                .wait_timeout(st, PERIODIC_UPDATE_CHECK_INTERVAL)
-                .unwrap_or_else(|e| e.into_inner());
-            st = next_st;
-            if timeout.timed_out() && check_updates {
-                st.startup_checked = false;
-            }
-        }
-    });
 }
 
 fn pick_executable(language: Language) -> Option<std::path::PathBuf> {
@@ -700,25 +72,6 @@ fn yes_no(language: Language, value: bool) -> &'static str {
     }
 }
 
-fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
-    let next_cfg = {
-        let mut cfg = ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut cfg);
-        cfg.clone()
-    };
-    if let Some(IpcResponse::State(snap)) = ipc_call(ipc, &IpcRequest::ModifyConfig(next_cfg)) {
-        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = snap.cfg;
-    }
-}
-
-fn send_cmd(ipc: &IpcClient, cmd: IpcCmd) {
-    let _ = ipc_call(ipc, &IpcRequest::SendCmd(cmd));
-}
-
-fn log_msg(ipc: &IpcClient, msg: String) {
-    let _ = ipc_call(ipc, &IpcRequest::Log(msg));
-}
-
 fn monitor_label(
     monitors: &[MonitorState],
     path: &Option<String>,
@@ -746,139 +99,6 @@ enum Page {
     Activity,
 }
 
-fn monitor_map(
-    ui: &mut egui::Ui,
-    monitors: &[MonitorState],
-    height: f32,
-    id_salt: &str,
-    language: Language,
-) {
-    let width = ui.available_width().max(160.0);
-    let (canvas, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let painter = ui.painter_at(canvas);
-    painter.rect_filled(canvas, 8.0, egui::Color32::from_rgb(23, 28, 35));
-
-    let connected: Vec<_> = monitors
-        .iter()
-        .filter(|m| m.width > 0 && m.height > 0)
-        .collect();
-    if connected.is_empty() {
-        painter.text(
-            canvas.center(),
-            egui::Align2::CENTER_CENTER,
-            i18n::text(language, "No monitor layout available"),
-            egui::FontId::proportional(14.0),
-            egui::Color32::from_rgb(155, 165, 178),
-        );
-        return;
-    }
-    let min_x = connected.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
-    let min_y = connected.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
-    let max_x = connected
-        .iter()
-        .map(|m| i64::from(m.x) + i64::from(m.width))
-        .max()
-        .unwrap_or(min_x + 1);
-    let max_y = connected
-        .iter()
-        .map(|m| i64::from(m.y) + i64::from(m.height))
-        .max()
-        .unwrap_or(min_y + 1);
-    let span_w = (max_x - min_x).max(1) as f32;
-    let span_h = (max_y - min_y).max(1) as f32;
-    let inner = canvas.shrink(16.0);
-    let scale = (inner.width() / span_w).min(inner.height() / span_h);
-    let map_size = egui::vec2(span_w * scale, span_h * scale);
-    let origin = inner.center() - map_size * 0.5;
-    let colors = [
-        egui::Color32::from_rgb(56, 117, 184),
-        egui::Color32::from_rgb(46, 151, 139),
-        egui::Color32::from_rgb(145, 105, 190),
-        egui::Color32::from_rgb(190, 125, 65),
-    ];
-
-    for (index, monitor) in connected.iter().enumerate() {
-        let rect = egui::Rect::from_min_size(
-            origin
-                + egui::vec2(
-                    (i64::from(monitor.x) - min_x) as f32 * scale,
-                    (i64::from(monitor.y) - min_y) as f32 * scale,
-                ),
-            egui::vec2(monitor.width as f32 * scale, monitor.height as f32 * scale),
-        );
-        let primary = monitor.x == 0 && monitor.y == 0;
-        let fill = colors[index % colors.len()];
-        painter.rect_filled(rect, 5.0, fill.gamma_multiply(0.58));
-        painter.rect_stroke(
-            rect,
-            5.0,
-            egui::Stroke::new(
-                if primary { 2.0_f32 } else { 1.0_f32 },
-                if primary {
-                    egui::Color32::from_rgb(245, 190, 90)
-                } else {
-                    fill
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        if rect.width() >= 72.0 && rect.height() >= 42.0 {
-            painter.text(
-                rect.center() - egui::vec2(0.0, 7.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{} {}", i18n::text(language, "Display"), index + 1),
-                egui::FontId::proportional(13.0),
-                egui::Color32::WHITE,
-            );
-            painter.text(
-                rect.center() + egui::vec2(0.0, 10.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{} x {}", monitor.width, monitor.height),
-                egui::FontId::proportional(10.0),
-                egui::Color32::from_rgb(215, 224, 233),
-            );
-        } else {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{}", index + 1),
-                egui::FontId::proportional(13.0),
-                egui::Color32::WHITE,
-            );
-        }
-        let hit = ui.interact(
-            rect,
-            ui.make_persistent_id(("monitor-map", id_salt, index)),
-            egui::Sense::hover(),
-        );
-        let name = monitor.name.clone();
-        let (w, h, hz, mx, my, scale) = (
-            monitor.width,
-            monitor.height,
-            monitor.refresh,
-            monitor.x,
-            monitor.y,
-            monitor.scale,
-        );
-        hit.on_hover_ui(move |ui| {
-            ui.label(format!(
-                "{name}\n{w} x {h} @ {hz} Hz\n{}: {mx}, {my}\n{}: {scale}%{}",
-                i18n::text(language, "Position"),
-                i18n::text(language, "Scale"),
-                if primary {
-                    if language == Language::Hungarian {
-                        "\nElsődleges kijelző"
-                    } else {
-                        "\nPrimary display"
-                    }
-                } else {
-                    ""
-                }
-            ));
-        });
-    }
-}
-
 struct App {
     ipc: IpcClient,
     tray_ok: bool,
@@ -895,6 +115,7 @@ struct App {
     profile_warning: Option<&'static str>,
     startup_on: bool,
     hotkey_draft: String,
+    last_synced_hotkey: String,
     hotkey_error: Option<&'static str>,
     // forms
     cap_name: String,
@@ -912,6 +133,7 @@ struct App {
     update_available_version: Option<String>,
     update_status: Option<String>,
     just_updated_version: Option<String>,
+    pending_confirm: Option<(String, u64)>,
     rule_id: String,
     rule_exe: String,
     rule_picked_path: Option<String>,
@@ -938,6 +160,8 @@ struct App {
     cached_logs: Vec<String>,
     cached_log_count: u64,
     ipc_failures: u8,
+    last_sync: Instant,
+    last_page: Page,
 }
 
 impl App {
@@ -951,9 +175,12 @@ impl App {
         };
         let rect = default_window_rect(&monitors);
         let hotkey_draft = initial.cfg.restore_hotkey.clone();
+        let last_synced_hotkey = hotkey_draft.clone();
         *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = initial.cfg.clone();
         App {
             ipc_failures: 0,
+            last_sync: Instant::now(),
+            last_page: Page::Overview,
             ipc,
             tray_ok: initial.tray_ok,
             cached_cfg: initial.cfg,
@@ -969,6 +196,7 @@ impl App {
             profile_warning: None,
             startup_on: sys::startup_enabled(),
             hotkey_draft,
+            last_synced_hotkey,
             hotkey_error: None,
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
@@ -985,6 +213,7 @@ impl App {
             update_available_version: initial.update_available_version,
             update_status: initial.update_status,
             just_updated_version,
+            pending_confirm: initial.pending_confirm,
             rule_id: String::new(),
             rule_exe: String::new(),
             rule_picked_path: None,
@@ -1001,7 +230,7 @@ impl App {
             edit_rule_index: None,
             rule_revert: true,
             rule_alttab: false,
-            last_ppp: 1.0,
+            last_ppp: 0.0,
             rule_isolate: false,
             rule_keep: None,
             win_mode: 1,
@@ -1016,7 +245,14 @@ impl App {
     fn apply_snapshot(&mut self, snap: UiSnapshot) {
         self.tray_ok = snap.tray_ok;
         self.elevated = snap.elevated;
+        self.pending_confirm = snap.pending_confirm;
         if snap.config_saved_revision != self.cached_cfg_rev {
+            if snap.cfg.restore_hotkey != self.last_synced_hotkey
+                && self.hotkey_draft == self.last_synced_hotkey
+            {
+                self.hotkey_draft = snap.cfg.restore_hotkey.clone();
+            }
+            self.last_synced_hotkey = snap.cfg.restore_hotkey.clone();
             self.cached_cfg = snap.cfg.clone();
             self.cached_cfg_rev = snap.config_saved_revision;
             *self
@@ -1029,7 +265,15 @@ impl App {
             self.cached_status = snap.status;
         }
         if let Some(logs) = snap.logs {
-            self.cached_logs = logs;
+            if snap.logs_incremental {
+                self.cached_logs.extend(logs);
+                if self.cached_logs.len() > 300 {
+                    let drop_n = self.cached_logs.len() - 300;
+                    self.cached_logs.drain(..drop_n);
+                }
+            } else {
+                self.cached_logs = logs;
+            }
             self.cached_log_count = snap.log_count;
         }
         self.update_checking = snap.update_checking;
@@ -1040,19 +284,28 @@ impl App {
 
     fn sync_from_daemon(&mut self) {
         let include_logs = self.page == Page::Activity;
-        match ipc_call(&self.ipc, &IpcRequest::GetState { include_logs }) {
+        let since_log_count = if include_logs && !self.cached_logs.is_empty() {
+            self.cached_log_count
+        } else {
+            0
+        };
+        match ipc_call(
+            &self.ipc,
+            &IpcRequest::GetState {
+                include_logs,
+                since_log_count,
+            },
+        ) {
             Some(IpcResponse::State(snap)) => {
                 self.ipc_failures = 0;
                 self.apply_snapshot(*snap);
             }
             None => {
                 self.ipc_failures = self.ipc_failures.saturating_add(1);
-                if self.ipc_failures >= 5 {
-                    std::process::exit(0);
-                }
             }
             _ => {}
         }
+        self.last_sync = Instant::now();
     }
 
     fn refresh_monitors(&mut self) {
@@ -1153,9 +406,11 @@ impl eframe::App for App {
 
         let sr = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        if (sr.width() > 0.0 && sr.width() < 420.0)
-            || (sr.height() > 0.0 && sr.height() < 320.0)
-            || (ppp - self.last_ppp).abs() > 0.01
+        if self.last_ppp <= 0.0 {
+            self.last_ppp = ppp;
+        } else if sr.width() > 0.0
+            && sr.height() > 0.0
+            && (sr.width() < 420.0 || sr.height() < 320.0 || (ppp - self.last_ppp).abs() > 0.01)
         {
             self.last_ppp = ppp;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -1166,7 +421,12 @@ impl eframe::App for App {
         }
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        ctx.request_repaint_after(idle_repaint_interval(focused));
+        let repaint_after = if self.pending_confirm.is_some() || self.ipc_failures > 0 {
+            Duration::from_secs(1)
+        } else {
+            idle_repaint_interval(focused)
+        };
+        ctx.request_repaint_after(repaint_after);
 
         if focused
             && matches!(self.page, Page::Overview | Page::Layouts)
@@ -1175,7 +435,20 @@ impl eframe::App for App {
             self.refresh_monitors();
             self.last_monitor_refresh = Instant::now();
         }
-        self.sync_from_daemon();
+
+        let page_changed = self.page != self.last_page;
+        if page_changed {
+            self.last_page = self.page;
+        }
+        let dirty = self.ipc.dirty.swap(false, Ordering::AcqRel);
+        if dirty
+            || page_changed
+            || self.last_sync.elapsed() >= SYNC_MIN_INTERVAL
+            || (self.pending_confirm.is_some()
+                && self.last_sync.elapsed() >= Duration::from_millis(250))
+        {
+            self.sync_from_daemon();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1302,6 +575,53 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
+            if self.ipc_failures >= 3 {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(66, 36, 28))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(220, 120, 96),
+                    ))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(250, 175, 145),
+                            i18n::text(language, "Reconnecting to background engine..."),
+                        );
+                    });
+            }
+            if let Some((prof_name, secs_left)) = self.pending_confirm.clone() {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(60, 48, 22))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(235, 185, 78),
+                    ))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(250, 212, 120),
+                                format!(
+                                    "{} '{}' ({}s)",
+                                    i18n::text(
+                                        language,
+                                        "Profile unconfirmed — confirm to keep this layout:"
+                                    ),
+                                    prof_name,
+                                    secs_left
+                                ),
+                            );
+                            if ui
+                                .button(i18n::text(language, "Confirm layout"))
+                                .clicked()
+                            {
+                                send_cmd(&ipc, IpcCmd::ConfirmProfile(prof_name));
+                            }
+                            if ui.button(i18n::text(language, "Revert now")).clicked() {
+                                send_cmd(&ipc, IpcCmd::Revert);
+                            }
+                        });
+                    });
+            }
             if let Some(ver) = self.just_updated_version.clone() {
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(24, 52, 42))
@@ -1460,11 +780,14 @@ impl eframe::App for App {
                                 ("GAME RULES", self.cached_cfg.rules.len().to_string()),
                                 (
                                     "GAME WATCHER",
-                                    if self.cached_cfg.watcher_enabled {
-                                        "On"
-                                    } else {
-                                        "Off"
-                                    }
+                                    i18n::text(
+                                        language,
+                                        if self.cached_cfg.watcher_enabled {
+                                            "On"
+                                        } else {
+                                            "Off"
+                                        },
+                                    )
                                     .to_string(),
                                 ),
                             ];
@@ -1528,7 +851,7 @@ impl eframe::App for App {
                                 {
                                     match sys::restart_as_admin() {
                                         Ok(()) => {
-                                            let _ = ipc_call(&ipc, &IpcRequest::Quit);
+                                            let _ = ipc_call(&ipc, &IpcRequest::QuitWithoutRevert);
                                             std::process::exit(0);
                                         }
                                         Err(e) => log_msg(&ipc, format!("{e:#}")),
@@ -1654,27 +977,43 @@ impl eframe::App for App {
                                         }
                                     }
                                     if let Some(m) = &self.update_status {
-                                        ui.label(i18n::text(
-                                            language,
-                                            match m.as_str() {
-                                                "Checking for updates..." => {
-                                                    "Checking for updates..."
+                                        let rendered = match m.as_str() {
+                                            "Checking for updates..." => {
+                                                i18n::text(language, "Checking for updates...")
+                                                    .to_string()
+                                            }
+                                            "Downloading and verifying update..." => i18n::text(
+                                                language,
+                                                "Downloading and verifying update...",
+                                            )
+                                            .to_string(),
+                                            "Up to date" => {
+                                                i18n::text(language, "Up to date").to_string()
+                                            }
+                                            _ => {
+                                                if let Some(rest) =
+                                                    m.strip_prefix("Update failed: ")
+                                                {
+                                                    format!(
+                                                        "{}{rest}",
+                                                        i18n::text(language, "Update failed: ")
+                                                    )
+                                                } else if let Some(rest) =
+                                                    m.strip_prefix("Update check failed: ")
+                                                {
+                                                    format!(
+                                                        "{}{rest}",
+                                                        i18n::text(
+                                                            language,
+                                                            "Update check failed: "
+                                                        )
+                                                    )
+                                                } else {
+                                                    m.clone()
                                                 }
-                                                "Downloading and verifying update..." => {
-                                                    "Downloading and verifying update..."
-                                                }
-                                                "Up to date" => "Up to date",
-                                                _ => "",
-                                            },
-                                        ));
-                                        if !matches!(
-                                            m.as_str(),
-                                            "Checking for updates..."
-                                                | "Downloading and verifying update..."
-                                                | "Up to date"
-                                        ) {
-                                            ui.label(m);
-                                        }
+                                            }
+                                        };
+                                        ui.label(rendered);
                                     } else {
                                         ui.small(format!("v{}", updater::CURRENT_VERSION));
                                     }
@@ -2211,21 +1550,34 @@ impl eframe::App for App {
                                             m.name, m.width, m.height
                                         ));
                                         let mut hz = m.refresh;
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut hz)
-                                                    .suffix(" Hz")
-                                                    .range(30..=500),
-                                            )
-                                            .changed()
-                                        {
-                                            let exact = display::exact_refresh_for_monitor(m, hz);
+                                        let hz_resp = ui.add(
+                                            egui::DragValue::new(&mut hz)
+                                                .suffix(" Hz")
+                                                .range(30..=500),
+                                        );
+                                        if hz_resp.changed() {
+                                            let exact = if !hz_resp.dragged() {
+                                                display::exact_refresh_for_monitor(m, hz)
+                                            } else {
+                                                None
+                                            };
                                             let prof_name = name.clone();
                                             modify(&ipc, move |c| {
                                                 if let Some(prof) = c.profiles.get_mut(&prof_name) {
                                                     if let Some(mon) = prof.monitors.get_mut(mon_idx)
                                                     {
                                                         mon.refresh = hz;
+                                                        mon.refresh_exact = exact;
+                                                    }
+                                                }
+                                            });
+                                        } else if hz_resp.drag_stopped() {
+                                            let exact = display::exact_refresh_for_monitor(m, hz);
+                                            let prof_name = name.clone();
+                                            modify(&ipc, move |c| {
+                                                if let Some(prof) = c.profiles.get_mut(&prof_name) {
+                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx)
+                                                    {
                                                         mon.refresh_exact = exact;
                                                     }
                                                 }
@@ -2432,12 +1784,13 @@ impl eframe::App for App {
                                             ))
                                             .clicked()
                                         {
-                                            send_cmd(
-                                                &ipc,
-                                                IpcCmd::ApplyWindow(
-                                                    self.cached_cfg.rules[index].exe.clone(),
-                                                ),
-                                            );
+                                            let key = if self.cached_cfg.rules[index].id.is_empty()
+                                            {
+                                                self.cached_cfg.rules[index].exe.clone()
+                                            } else {
+                                                self.cached_cfg.rules[index].id.clone()
+                                            };
+                                            send_cmd(&ipc, IpcCmd::ApplyWindow(key));
                                         }
                                         if ui
                                             .button(i18n::text(language, "Edit window settings"))
@@ -2551,7 +1904,12 @@ impl eframe::App for App {
                                             ))
                                             .clicked()
                                     {
-                                        send_cmd(&ipc, IpcCmd::Launch(r.exe.clone()));
+                                        let key = if r.id.is_empty() {
+                                            r.exe.clone()
+                                        } else {
+                                            r.id.clone()
+                                        };
+                                        send_cmd(&ipc, IpcCmd::Launch(key));
                                     }
                                     if r.window.is_some()
                                         && ui
@@ -2562,7 +1920,12 @@ impl eframe::App for App {
                                             ))
                                             .clicked()
                                     {
-                                        send_cmd(&ipc, IpcCmd::ApplyWindow(r.exe.clone()));
+                                        let key = if r.id.is_empty() {
+                                            r.exe.clone()
+                                        } else {
+                                            r.id.clone()
+                                        };
+                                        send_cmd(&ipc, IpcCmd::ApplyWindow(key));
                                     }
                                     if ui
                                         .button(i18n::text(language, "Edit"))
@@ -2927,8 +2290,11 @@ impl eframe::App for App {
                                                     }
                                                     _ => {
                                                         self.rule_error = Some(
-                                                            "Could not reach background engine."
-                                                                .into(),
+                                                            i18n::text(
+                                                                language,
+                                                                "Could not reach background engine.",
+                                                            )
+                                                            .to_string(),
                                                         );
                                                     }
                                                 }
@@ -3092,6 +2458,21 @@ impl eframe::App for App {
                                                 });
                                             return;
                                         };
+                                        let candidate_title =
+                                            Some(self.rule_window_title.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                        let candidate_path = if self.rule_match_exact_path {
+                                            self.rule_picked_path
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        } else {
+                                            None
+                                        };
+                                        let norm_opt = |opt: Option<&str>| {
+                                            opt.map(|s| s.trim().to_lowercase())
+                                        };
                                         let duplicate = self
                                             .cached_cfg
                                             .rules
@@ -3100,6 +2481,10 @@ impl eframe::App for App {
                                             .any(|(index, rule)| {
                                                 Some(index) != self.edit_rule_index
                                                     && rule.exe.eq_ignore_ascii_case(&exe)
+                                                    && norm_opt(rule.exe_path.as_deref())
+                                                        == norm_opt(candidate_path.as_deref())
+                                                    && norm_opt(rule.window_title.as_deref())
+                                                        == norm_opt(candidate_title.as_deref())
                                             });
                                         if duplicate {
                                             self.rule_error =
@@ -3231,7 +2616,7 @@ impl eframe::App for App {
 
 fn app_icon() -> egui::IconData {
     egui::IconData {
-        rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(),
+        rgba: include_bytes!("../../../assets/icon-64.rgba").to_vec(),
         width: 64,
         height: 64,
     }
@@ -3263,6 +2648,7 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
         &ipc,
         &IpcRequest::GetState {
             include_logs: false,
+            since_log_count: 0,
         },
     ) else {
         return Ok(());
@@ -3327,6 +2713,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     sim_display::updater::cleanup_stale_stage_dirs();
     engine::spawn(shared.clone());
     tray::spawn(shared.clone(), tray_ok.clone(), ui_pipe.clone());
+    tray::wait_ready(Duration::from_secs(2));
     spawn_update_worker(shared.clone(), tray_ok.clone(), updates.clone());
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 

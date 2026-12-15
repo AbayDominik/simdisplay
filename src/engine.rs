@@ -34,6 +34,9 @@ const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ALT_TAB_HOOK_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
+static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 pub fn set_on_idle_hook(f: impl Fn() + Send + Sync + 'static) {
@@ -44,14 +47,27 @@ pub fn set_fg_hook_active(active: bool) {
     FG_HOOK_ACTIVE.store(active, Ordering::Relaxed);
 }
 
+pub fn request_stop() {
+    ENGINE_STOP.store(true, Ordering::Release);
+}
+
+pub fn notify_foreground_changed(s: &SharedRef) {
+    FG_EVENT_PENDING.store(true, Ordering::Release);
+    notify_changed(s);
+}
+
 pub enum Cmd {
     /// Apply a saved profile now.
     Apply(String),
+    /// Confirm an unconfirmed profile so it is not reverted after 15 seconds.
+    ConfirmProfile(String),
     /// Restore the saved layout, or just switch every monitor on if nothing is saved.
     Revert,
-    /// Switch the layout for this rule's exe and start its launch target.
+    /// Switch the layout for this rule's id or exe and start its launch target.
     Launch(String),
-    /// Re-apply the window rule of this exe to the running game.
+    /// Internal continuation of Launch after an asynchronous pre-launch hook completes.
+    FinishLaunch(String),
+    /// Re-apply the window rule of this rule id or exe to the running game.
     ApplyWindow(String),
     /// Test: switch every monitor off except this one (None = primary).
     Isolate(Option<String>),
@@ -105,6 +121,7 @@ pub struct Shared {
     pub status: String,
     pub cmds: VecDeque<Cmd>,
     pub elevated: bool,
+    pub pending_confirm: Option<(String, Instant)>,
     wake: Arc<Condvar>,
     wake_revision: u64,
     pub config_saved_revision: u64,
@@ -137,6 +154,7 @@ pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
 
 pub fn new_shared() -> SharedRef {
     if let Ok(p) = config::log_path() {
+        let _file_guard = LOG_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::fs::metadata(&p)
             .map(|m| m.len() > 512 * 1024)
             .unwrap_or(false)
@@ -157,6 +175,7 @@ pub fn new_shared() -> SharedRef {
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
+        pending_confirm: None,
         wake: Arc::new(Condvar::new()),
         wake_revision: 0,
         config_saved_revision: 0,
@@ -195,6 +214,7 @@ fn notify_changed_locked(shared: &mut Shared) {
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
     let line = format!("{}  {}", config::timestamp(), msg.as_ref());
     if let Ok(p) = config::log_path() {
+        let _file_guard = LOG_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::fs::metadata(&p)
             .map(|m| m.len() > 512 * 1024)
             .unwrap_or(false)
@@ -296,6 +316,7 @@ struct Active {
     entered: bool,
     /// Keep a manual restore from being undone until this process exits.
     manually_reverted: bool,
+    window_rule_failed: bool,
     seen_focus: bool,
     focus_state: bool,
     focus_since: Instant,
@@ -402,26 +423,44 @@ pub fn capture_exe_window_rect(exe: &str) -> Result<Option<[i32; 4]>> {
     Ok(None)
 }
 
-fn read_revert() -> Option<RevertFile> {
-    let p = config::revert_path().ok()?;
-    if let Ok(meta) = std::fs::metadata(&p) {
-        if let Ok(modified) = meta.modified() {
-            if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
-                let _ = std::fs::remove_file(&p);
-                return None;
+enum RevertRead {
+    Valid(RevertFile),
+    OwnedByOther(u32),
+    Expired,
+    Missing,
+    Unreadable,
+}
+
+fn read_revert_state(enforce_max_age: bool) -> RevertRead {
+    let Ok(p) = config::revert_path() else {
+        return RevertRead::Missing;
+    };
+    if !p.exists() {
+        return RevertRead::Missing;
+    }
+    if enforce_max_age {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
+                    return RevertRead::Expired;
+                }
             }
         }
     }
-    let bytes = std::fs::read(&p).ok()?;
-    let rf = config::parse_revert_bytes(&bytes)?;
+    let Ok(bytes) = std::fs::read(&p) else {
+        return RevertRead::Unreadable;
+    };
+    let Some(rf) = config::parse_revert_bytes(&bytes) else {
+        return RevertRead::Unreadable;
+    };
     if rf.pid != 0 && rf.pid != std::process::id() && pid_is_alive(rf.pid) {
-        return None;
+        return RevertRead::OwnedByOther(rf.pid);
     }
-    Some(rf)
+    RevertRead::Valid(rf)
 }
 
 pub fn has_valid_revert() -> bool {
-    read_revert().is_some()
+    matches!(read_revert_state(false), RevertRead::Valid(_))
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
@@ -434,11 +473,8 @@ pub fn revert(sh: &SharedRef) {
     let Ok(path) = config::revert_path() else {
         return;
     };
-    if !path.exists() {
-        return;
-    }
-    match read_revert() {
-        Some(rf) => {
+    match read_revert_state(false) {
+        RevertRead::Valid(rf) => {
             log(sh, "restoring previous layout...");
             match display::apply_best_effort(&rf.profile) {
                 Ok(_) => {
@@ -453,8 +489,19 @@ pub fn revert(sh: &SharedRef) {
                 Err(e) => log(sh, format!("restore failed: {e:#} (revert.json kept)")),
             }
         }
-        None => log(sh, "revert.json unreadable"),
+        RevertRead::OwnedByOther(pid) => {
+            log(
+                sh,
+                format!("revert.json is owned by another running Sim Display process (pid {pid})"),
+            );
+        }
+        RevertRead::Expired | RevertRead::Missing => {}
+        RevertRead::Unreadable => log(sh, "revert.json unreadable"),
     }
+}
+
+fn has_unsafe_batch_chars(s: &str) -> bool {
+    s.contains(['&', '|', ';', '<', '>', '%', '^', '!', '\r', '\n', '"'])
 }
 
 fn split_hook_command(raw: &str) -> Option<(String, Vec<String>)> {
@@ -510,8 +557,13 @@ fn run_hook_command_with_wait(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let is_batch = program.to_ascii_lowercase().ends_with(".cmd")
         || program.to_ascii_lowercase().ends_with(".bat");
-    if is_batch && program.contains(['&', '|', ';', '<', '>', '%', '^']) {
-        log(sh, format!("Skipped unsafe {label} batch path"));
+    if is_batch
+        && (has_unsafe_batch_chars(&program) || arg_refs.iter().any(|a| has_unsafe_batch_chars(a)))
+    {
+        log(
+            sh,
+            format!("Skipped unsafe {label} batch command or argument"),
+        );
         return;
     }
     let res = if is_batch {
@@ -530,23 +582,39 @@ fn run_hook_command(sh: &SharedRef, label: &str, raw: Option<&str>) {
     run_hook_command_with_wait(sh, label, raw, None);
 }
 
-fn save_revert(sh: &SharedRef) -> bool {
+enum SaveRevertResult {
+    Created,
+    AlreadyPresent,
+    Failed,
+}
+
+fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
     let p = match config::revert_path() {
         Ok(p) => p,
         Err(e) => {
             log(sh, format!("could not locate recovery file: {e:#}"));
-            return false;
+            return SaveRevertResult::Failed;
         }
     };
-    if p.exists() {
-        if read_revert().is_some() {
-            return true;
+    match read_revert_state(false) {
+        RevertRead::Valid(_) => return SaveRevertResult::AlreadyPresent,
+        RevertRead::OwnedByOther(pid) => {
+            log(
+                sh,
+                format!(
+                    "existing revert.json is owned by running process {pid}; refusing to change the display layout"
+                ),
+            );
+            return SaveRevertResult::Failed;
         }
-        log(
-            sh,
-            "existing revert.json is unreadable; refusing to change the display layout",
-        );
-        return false;
+        RevertRead::Unreadable => {
+            log(
+                sh,
+                "existing revert.json is unreadable; refusing to change the display layout",
+            );
+            return SaveRevertResult::Failed;
+        }
+        RevertRead::Expired | RevertRead::Missing => {}
     }
     match display::capture() {
         Ok(m) => {
@@ -557,17 +625,27 @@ fn save_revert(sh: &SharedRef) -> bool {
             };
             let windows = win_placement::capture_all();
             match config::write_revert(&p, std::process::id(), "engine", prev, windows) {
-                Ok(()) => true,
+                Ok(()) => SaveRevertResult::Created,
                 Err(e) => {
                     log(sh, format!("could not save current layout: {e:#}"));
-                    false
+                    SaveRevertResult::Failed
                 }
             }
         }
         Err(e) => {
             log(sh, format!("could not read current layout: {e:#}"));
-            false
+            SaveRevertResult::Failed
         }
+    }
+}
+
+fn save_revert(sh: &SharedRef) -> bool {
+    !matches!(save_revert_detailed(sh), SaveRevertResult::Failed)
+}
+
+fn remove_revert_file() {
+    if let Ok(path) = config::revert_path() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -666,13 +744,11 @@ fn focus_poll_interval(
     })
 }
 
-fn next_poll_delay(
+fn effective_process_interval(
     cfg: &Config,
     active_rule_restores_on_alt_tab: Option<bool>,
     pending: bool,
     auto_active: bool,
-    scan_elapsed: Duration,
-    focus_elapsed: Duration,
 ) -> Duration {
     let mut process_interval = Duration::from_millis(cfg.poll_ms.max(250));
     if active_rule_restores_on_alt_tab.is_none()
@@ -682,11 +758,28 @@ fn next_poll_delay(
     {
         process_interval = process_interval.max(IDLE_SCAN_INTERVAL);
     }
+    process_interval
+}
+
+fn next_poll_delay(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+    scan_elapsed: Duration,
+    focus_elapsed: Duration,
+    pending_confirm: Option<Instant>,
+) -> Duration {
+    let process_interval =
+        effective_process_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active);
     let mut delay = process_interval.saturating_sub(scan_elapsed);
     if let Some(focus_interval) =
         focus_poll_interval(cfg, active_rule_restores_on_alt_tab, pending, auto_active)
     {
         delay = delay.min(focus_interval.saturating_sub(focus_elapsed));
+    }
+    if let Some(deadline) = pending_confirm {
+        delay = delay.min(deadline.saturating_duration_since(Instant::now()));
     }
     delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT)
 }
@@ -765,17 +858,15 @@ impl Engine {
         let Ok(path) = config::config_path() else {
             return;
         };
-        let mut parsed_ok = false;
+        let mut reloaded_cfg = None;
         let mut last_err = None;
         for attempt in 0..3 {
             match std::fs::read(&path)
                 .map_err(|e| format!("{e}"))
-                .and_then(|bytes| {
-                    serde_json::from_slice::<Config>(&bytes)
-                        .map_err(|e| format!("line {}, column {}: {e}", e.line(), e.column()))
-                }) {
-                Ok(_) => {
-                    parsed_ok = true;
+                .and_then(|bytes| config::parse_and_normalize(&bytes).map_err(|e| format!("{e:#}")))
+            {
+                Ok(cfg) => {
+                    reloaded_cfg = Some(cfg);
                     break;
                 }
                 Err(err) => {
@@ -788,7 +879,7 @@ impl Engine {
         }
         self.last_cfg_sig = Some(current_sig);
         self.pending_cfg_sig = None;
-        if !parsed_ok {
+        let Some(reloaded) = reloaded_cfg else {
             if let Some(err) = last_err {
                 log(
                     &self.sh,
@@ -796,62 +887,90 @@ impl Engine {
                 );
             }
             return;
+        };
+        let hotkey_changed = self.cfg.restore_hotkey != reloaded.restore_hotkey;
+        let arc_reloaded = Arc::new(reloaded.clone());
+        let mut g = lock(&self.sh);
+        g.cfg = reloaded;
+        g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
+        self.cfg = arc_reloaded;
+        self.observed_cfg_rev = g.wake_revision;
+        self.observed_saved_rev = g.config_saved_revision;
+        drop(g);
+        if hotkey_changed {
+            crate::tray::reload_hotkey();
         }
-        if let Ok(reloaded) = config::load() {
-            let arc_reloaded = Arc::new(reloaded.clone());
-            let mut g = lock(&self.sh);
-            g.cfg = reloaded;
-            g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-            self.cfg = arc_reloaded;
-            self.observed_cfg_rev = g.wake_revision;
-            self.observed_saved_rev = g.config_saved_revision;
-            drop(g);
-            log(&self.sh, "reloaded config.json after external change");
-        }
+        log(&self.sh, "reloaded config.json after external change");
+    }
+
+    fn set_pending_confirm(&mut self, value: Option<(String, Instant)>) {
+        self.pending_confirm = value.clone();
+        lock(&self.sh).pending_confirm = value;
     }
 
     /// Switch to the game layout: save the current one, apply the profile, HDR, and monitor isolation.
     fn enter(&mut self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
-        let sh = &self.sh;
-        if rule.wants_revert() && !save_revert(sh) {
-            return false;
-        }
+        let sh = self.sh.clone();
+        let created_revert = if rule.wants_revert() {
+            match save_revert_detailed(&sh) {
+                SaveRevertResult::Created => true,
+                SaveRevertResult::AlreadyPresent => false,
+                SaveRevertResult::Failed => return false,
+            }
+        } else {
+            false
+        };
         let mut unconfirmed = false;
+        let mut layout_changed = false;
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
                 Some(p) => match display::apply(p) {
                     Ok(true) => {
+                        layout_changed = true;
                         unconfirmed = !p.confirmed;
-                        log(sh, format!("applied '{}'", rule.profile));
+                        log(&sh, format!("applied '{}'", rule.profile));
                     }
-                    Ok(false) => log(sh, format!("'{}' was already active", rule.profile)),
+                    Ok(false) => log(&sh, format!("'{}' was already active", rule.profile)),
                     Err(e) => {
-                        log(sh, format!("apply failed: {e:#}"));
+                        if created_revert {
+                            remove_revert_file();
+                        }
+                        log(&sh, format!("apply failed: {e:#}"));
                         return false;
                     }
                 },
                 None => {
-                    log(sh, format!("profile '{}' does not exist", rule.profile));
+                    if created_revert {
+                        remove_revert_file();
+                    }
+                    log(&sh, format!("profile '{}' does not exist", rule.profile));
                     return false;
                 }
             }
         }
         if let Some(want_hdr) = rule.hdr {
             let _ = display::set_hdr_for_all(want_hdr);
+            layout_changed = true;
         }
-        if rule.isolate && !isolate_keep(sh, rule.keep_monitor.clone()) {
-            if rule.wants_revert() {
-                revert(sh);
+        if rule.isolate {
+            if !isolate_keep(&sh, rule.keep_monitor.clone()) {
+                if rule.wants_revert() {
+                    revert(&sh);
+                }
+                return false;
             }
-            return false;
+            layout_changed = true;
+        }
+        if created_revert && !layout_changed {
+            remove_revert_file();
         }
         if unconfirmed {
-            self.pending_confirm = Some((
+            self.set_pending_confirm(Some((
                 rule.profile.clone(),
                 Instant::now() + PROFILE_CONFIRM_TIMEOUT,
-            ));
+            )));
             log(
-                sh,
+                &sh,
                 "profile unconfirmed - reverting in 15 s unless confirmed",
             );
         }
@@ -862,7 +981,7 @@ impl Engine {
         revert(&self.sh);
         self.auto = None;
         self.cand = None;
-        self.pending_confirm = None;
+        self.set_pending_confirm(None);
         set_status(&self.sh, "idle");
     }
 
@@ -877,32 +996,38 @@ impl Engine {
         self.auto = None;
         self.cand = None;
         self.pending = None;
-        self.pending_confirm = None;
         if should_revert {
+            self.set_pending_confirm(None);
             revert(&self.sh);
         }
         set_status(&self.sh, "idle");
     }
 
     fn recover(&mut self) {
-        if has_valid_revert() {
-            let cfg = lock(&self.sh).cfg.clone();
-            match processes() {
-                Ok(processes) => {
-                    let running = has_running_enabled_rule(&cfg, &processes);
-                    if !running {
-                        log(
-                            &self.sh,
-                            "found a saved layout from a previous session, restoring",
-                        );
-                        revert(&self.sh);
-                    }
-                }
-                Err(e) => log(
-                    &self.sh,
-                    format!("could not verify running games; keeping recovery layout: {e:#}"),
-                ),
+        match read_revert_state(true) {
+            RevertRead::Expired => {
+                remove_revert_file();
             }
+            RevertRead::Valid(_) => {
+                let cfg = lock(&self.sh).cfg.clone();
+                match processes() {
+                    Ok(processes) => {
+                        let running = has_running_enabled_rule(&cfg, &processes);
+                        if !running {
+                            log(
+                                &self.sh,
+                                "found a saved layout from a previous session, restoring",
+                            );
+                            revert(&self.sh);
+                        }
+                    }
+                    Err(e) => log(
+                        &self.sh,
+                        format!("could not verify running games; keeping recovery layout: {e:#}"),
+                    ),
+                }
+            }
+            RevertRead::OwnedByOther(_) | RevertRead::Missing | RevertRead::Unreadable => {}
         }
     }
 
@@ -916,6 +1041,53 @@ impl Engine {
         }
     }
 
+    fn find_rule_for_launch<'a>(cfg: &'a Config, key: &str) -> Option<&'a Rule> {
+        cfg.rules
+            .iter()
+            .find(|r| r.id == key)
+            .or_else(|| {
+                cfg.rules.iter().find(|r| {
+                    r.exe.eq_ignore_ascii_case(key)
+                        && r.launch.as_deref().is_some_and(|t| !t.trim().is_empty())
+                })
+            })
+            .or_else(|| cfg.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(key)))
+    }
+
+    fn finish_launch(&mut self, rule: Rule, cfg: &Config) {
+        let sh = self.sh.clone();
+        let Some(target) = rule.launch.clone().filter(|t| !t.trim().is_empty()) else {
+            return log(&sh, format!("rule {} has no launch target", rule.exe));
+        };
+        log(
+            &sh,
+            format!("launching {}: switching displays first", rule.exe),
+        );
+        if !self.enter(&rule, &cfg.profiles) {
+            return log(
+                &sh,
+                format!("launch aborted for {}: display switch failed", rule.exe),
+            );
+        }
+        match sys::shell_open_with_args(&target, rule.launch_args.as_deref()) {
+            Ok(()) => {
+                log(&sh, format!("started {target}"));
+                set_status(&sh, format!("waiting for {}", rule.exe));
+                self.pending = Some(Pending {
+                    rule,
+                    since: Instant::now(),
+                    manually_reverted: false,
+                });
+            }
+            Err(e) => {
+                log(&sh, format!("launch failed: {e:#}"));
+                if rule.wants_revert() {
+                    revert(&sh);
+                }
+            }
+        }
+    }
+
     fn handle(&mut self, c: Cmd) {
         self.refresh_cached_cfg();
         let sh = self.sh.clone();
@@ -923,32 +1095,74 @@ impl Engine {
         match c {
             Cmd::Apply(name) => match cfg.profiles.get(&name) {
                 Some(p) => {
-                    if !p.confirmed
+                    let created_revert = if !p.confirmed
                         && self.active.is_none()
                         && self.auto.is_none()
                         && !has_valid_revert()
                     {
-                        let _ = save_revert(&sh);
-                    }
+                        matches!(save_revert_detailed(&sh), SaveRevertResult::Created)
+                    } else {
+                        false
+                    };
                     log(&sh, format!("applying '{name}'..."));
                     match display::apply(p) {
                         Ok(true) => {
                             log(&sh, format!("applied '{name}'"));
                             if !p.confirmed {
-                                self.pending_confirm =
-                                    Some((name.clone(), Instant::now() + PROFILE_CONFIRM_TIMEOUT));
+                                self.set_pending_confirm(Some((
+                                    name.clone(),
+                                    Instant::now() + PROFILE_CONFIRM_TIMEOUT,
+                                )));
                                 log(
                                     &sh,
                                     "profile unconfirmed - reverting in 15 s unless confirmed",
                                 );
                             }
                         }
-                        Ok(false) => log(&sh, format!("'{name}' was already active")),
-                        Err(e) => log(&sh, format!("apply failed: {e:#}")),
+                        Ok(false) => {
+                            if created_revert {
+                                remove_revert_file();
+                            }
+                            log(&sh, format!("'{name}' was already active"));
+                        }
+                        Err(e) => {
+                            if created_revert {
+                                remove_revert_file();
+                            }
+                            log(&sh, format!("apply failed: {e:#}"));
+                        }
                     }
                 }
                 None => log(&sh, format!("no profile '{name}'")),
             },
+            Cmd::ConfirmProfile(name) => {
+                let mut saved = false;
+                {
+                    let mut g = lock(&sh);
+                    if let Some(p) = g.cfg.profiles.get_mut(&name) {
+                        p.confirmed = true;
+                        g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
+                        if let Err(e) = config::save(&g.cfg) {
+                            log(&sh, format!("could not save confirmed profile: {e:#}"));
+                        } else {
+                            saved = true;
+                        }
+                    }
+                }
+                if self
+                    .pending_confirm
+                    .as_ref()
+                    .is_some_and(|(prof, _)| prof == &name)
+                {
+                    self.set_pending_confirm(None);
+                }
+                if saved {
+                    if self.active.is_none() && self.auto.is_none() && self.pending.is_none() {
+                        remove_revert_file();
+                    }
+                    log(&sh, format!("confirmed '{name}'"));
+                }
+            }
             Cmd::Revert => {
                 if has_valid_revert() {
                     revert(&sh);
@@ -961,7 +1175,7 @@ impl Engine {
                 }
                 self.auto = None;
                 self.cand = None;
-                self.pending_confirm = None;
+                self.set_pending_confirm(None);
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
                 if let Some(pending) = &mut self.pending {
                     pending.manually_reverted = true;
@@ -986,26 +1200,29 @@ impl Engine {
                 }
             }
             Cmd::Isolate(keep) => {
-                if save_revert(&sh) && !isolate_keep(&sh, keep) {
-                    revert(&sh);
+                if matches!(display::enumerate(), Ok(ref m) if m.len() <= 1) {
+                    log(&sh, "only one monitor is active");
+                    return;
+                }
+                let created = save_revert_detailed(&sh);
+                if matches!(created, SaveRevertResult::Failed) {
+                    return;
+                }
+                if !isolate_keep(&sh, keep) {
+                    if matches!(created, SaveRevertResult::Created) {
+                        remove_revert_file();
+                    } else {
+                        revert(&sh);
+                    }
                 }
             }
-            Cmd::Launch(exe) => {
-                let Some(rule) = cfg
-                    .rules
-                    .iter()
-                    .find(|r| {
-                        r.exe.eq_ignore_ascii_case(&exe)
-                            && r.launch.as_deref().is_some_and(|t| !t.trim().is_empty())
-                    })
-                    .or_else(|| cfg.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(&exe)))
-                    .cloned()
-                else {
-                    return log(&sh, format!("no rule for {exe}"));
+            Cmd::Launch(key) => {
+                let Some(rule) = Self::find_rule_for_launch(&cfg, &key).cloned() else {
+                    return log(&sh, format!("no rule for {key}"));
                 };
-                let Some(target) = rule.launch.clone().filter(|t| !t.trim().is_empty()) else {
-                    return log(&sh, format!("rule {exe} has no launch target"));
-                };
+                if rule.launch.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    return log(&sh, format!("rule {} has no launch target", rule.exe));
+                }
                 match processes() {
                     Ok(processes)
                         if processes.iter().any(|(pid, n)| {
@@ -1018,61 +1235,63 @@ impl Engine {
                             )
                         }) =>
                     {
-                        return log(&sh, format!("{exe} is already running"));
+                        return log(&sh, format!("{} is already running", rule.exe));
                     }
                     Ok(_) => {}
                     Err(e) => {
                         return log(
                             &sh,
-                            format!("could not check whether {exe} is running: {e:#}"),
+                            format!("could not check whether {} is running: {e:#}", rule.exe),
                         );
                     }
                 }
-                run_hook_command_with_wait(
-                    &sh,
-                    "pre-launch",
-                    rule.pre_launch.as_deref(),
-                    Some(Duration::from_secs(15)),
-                );
-                log(&sh, format!("launching {exe}: switching displays first"));
-                if !self.enter(&rule, &cfg.profiles) {
-                    return log(
-                        &sh,
-                        format!("launch aborted for {exe}: display switch failed"),
-                    );
-                }
-                match sys::shell_open_with_args(&target, rule.launch_args.as_deref()) {
-                    Ok(()) => {
-                        log(&sh, format!("started {target}"));
-                        set_status(&sh, format!("waiting for {exe}"));
-                        self.pending = Some(Pending {
-                            rule,
-                            since: Instant::now(),
-                            manually_reverted: false,
-                        });
-                    }
-                    Err(e) => {
-                        log(&sh, format!("launch failed: {e:#}"));
-                        if rule.wants_revert() {
-                            revert(&sh);
-                        }
-                    }
+                if let Some(pre) = rule
+                    .pre_launch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    let hook_sh = sh.clone();
+                    let rule_id = rule.id.clone();
+                    thread::spawn(move || {
+                        run_hook_command_with_wait(
+                            &hook_sh,
+                            "pre-launch",
+                            Some(&pre),
+                            Some(Duration::from_secs(15)),
+                        );
+                        send(&hook_sh, Cmd::FinishLaunch(rule_id));
+                    });
+                } else {
+                    self.finish_launch(rule, &cfg);
                 }
             }
-            Cmd::ApplyWindow(exe) => {
-                let matching_rules: Vec<Rule> = cfg
-                    .rules
-                    .iter()
-                    .filter(|r| r.exe.eq_ignore_ascii_case(&exe) && r.window.is_some())
-                    .cloned()
-                    .collect();
+            Cmd::FinishLaunch(key) => {
+                let Some(rule) = Self::find_rule_for_launch(&cfg, &key).cloned() else {
+                    return log(&sh, format!("no rule for {key}"));
+                };
+                self.finish_launch(rule, &cfg);
+            }
+            Cmd::ApplyWindow(key) => {
+                let matching_rules: Vec<Rule> = if let Some(by_id) =
+                    cfg.rules.iter().find(|r| r.id == key && r.window.is_some())
+                {
+                    vec![by_id.clone()]
+                } else {
+                    cfg.rules
+                        .iter()
+                        .filter(|r| r.exe.eq_ignore_ascii_case(&key) && r.window.is_some())
+                        .cloned()
+                        .collect()
+                };
                 if matching_rules.is_empty() {
-                    return log(&sh, format!("rule {exe} has no window rule"));
+                    return log(&sh, format!("rule {key} has no window rule"));
                 }
                 let procs = match processes() {
                     Ok(processes) => processes,
                     Err(e) => {
-                        return log(&sh, format!("could not find {exe} process: {e:#}"));
+                        return log(&sh, format!("could not find {key} process: {e:#}"));
                     }
                 };
                 let mut any_running = false;
@@ -1095,7 +1314,7 @@ impl Engine {
                     }
                 }
                 if !any_running {
-                    return log(&sh, format!("{exe} is not running"));
+                    return log(&sh, format!("{key} is not running"));
                 }
                 log(&sh, "no window found for that process yet");
             }
@@ -1142,6 +1361,7 @@ impl Engine {
             last_apply: None,
             entered,
             manually_reverted,
+            window_rule_failed: false,
             seen_focus: false,
             focus_state: false,
             focus_since: Instant::now(),
@@ -1154,6 +1374,7 @@ impl Engine {
 
         if let Some(ref a) = self.active {
             let needs_window_scan = a.entered
+                && !a.window_rule_failed
                 && a.rule.window.as_ref().is_some_and(|w| {
                     a.applies < 2
                         || (w.enforce_for_s > 0
@@ -1165,7 +1386,7 @@ impl Engine {
                 .proc_handle
                 .as_ref()
                 .map_or_else(|| pid_is_alive(a.pid), OwnedProcess::is_alive);
-            if !needs_window_scan && alive {
+            if !needs_window_scan && self.pending.is_none() && alive {
                 return;
             }
         }
@@ -1182,6 +1403,20 @@ impl Engine {
         if self.names.capacity() > self.procs_buf.len().saturating_mul(4).max(512) {
             self.names
                 .shrink_to(self.procs_buf.len().saturating_mul(2).max(256));
+        }
+
+        if let Some(p) = &self.pending {
+            if p.since.elapsed() > Duration::from_secs(cfg.launch_timeout_s) {
+                let wants = p.rule.wants_revert();
+                log(&sh, format!("{} did not start in time", p.rule.exe));
+                self.pending = None;
+                if wants && self.active.is_none() {
+                    revert(&sh);
+                }
+                if self.active.is_none() {
+                    set_status(&sh, "idle");
+                }
+            }
         }
 
         if let Some(mut a) = self.active.take() {
@@ -1205,6 +1440,7 @@ impl Engine {
                     a.proc_handle = OwnedProcess::open(*new_pid);
                     a.since = Instant::now();
                     a.applies = 0;
+                    a.window_rule_failed = false;
                     a.last_apply = None;
                     self.active = Some(a);
                     return;
@@ -1218,7 +1454,7 @@ impl Engine {
                 set_status(&sh, "idle");
                 return;
             }
-            if a.entered {
+            if a.entered && !a.window_rule_failed {
                 if let Some(w) = a.rule.window.clone() {
                     let delay = Duration::from_millis(w.delay_ms);
                     let ready = a.since.elapsed() >= delay;
@@ -1236,7 +1472,15 @@ impl Engine {
                     if initial_due || enforcing {
                         let mut candidate_pids = vec![a.pid];
                         for (pid, name) in &self.procs_buf {
-                            if *pid != a.pid && name.eq_ignore_ascii_case(&a.exe) {
+                            if *pid != a.pid
+                                && sys::process_matches_rule(
+                                    *pid,
+                                    name,
+                                    &a.exe,
+                                    a.rule.exe_path.as_deref(),
+                                    None,
+                                )
+                            {
                                 candidate_pids.push(*pid);
                             }
                         }
@@ -1270,6 +1514,7 @@ impl Engine {
                             a.last_apply = Some(Instant::now());
                         } else if let Some(e) = apply_err {
                             a.applies = 2;
+                            a.window_rule_failed = true;
                             log(&sh, format!("window rule failed: {e:#}"));
                         } else if a.since.elapsed() > delay + Duration::from_secs(90) {
                             a.applies = 2;
@@ -1302,18 +1547,6 @@ impl Engine {
                 }
             } else {
                 self.auto = Some(au);
-            }
-        }
-
-        if let Some(p) = &self.pending {
-            if p.since.elapsed() > Duration::from_secs(cfg.launch_timeout_s) {
-                let wants = p.rule.wants_revert();
-                log(&sh, format!("{} did not start in time", p.rule.exe));
-                self.pending = None;
-                if wants {
-                    revert(&sh);
-                }
-                set_status(&sh, "idle");
             }
         }
 
@@ -1477,7 +1710,13 @@ impl Engine {
             self.cand = None;
             return;
         }
-        let Some(exe) = self.names.get(&pid).cloned() else {
+        let exe = if let Some(n) = self.names.get(&pid) {
+            n.clone()
+        } else if let Some(n) = sys::process_exe_name(pid) {
+            self.names.insert(pid, n.clone());
+            n
+        } else {
+            self.cand = None;
             return;
         };
         if !fullscreen_process_allowed(&cfg.fullscreen, pid, &exe) {
@@ -1576,13 +1815,15 @@ impl Engine {
 
     fn run(mut self) {
         self.recover();
-        loop {
+        while !ENGINE_STOP.load(Ordering::Acquire) {
             self.refresh_cached_cfg();
             self.drain_cmds();
-            if let Some((prof_name, deadline)) = &self.pending_confirm {
-                if Instant::now() >= *deadline {
-                    let prof_name = prof_name.clone();
-                    self.pending_confirm = None;
+            if ENGINE_STOP.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some((prof_name, deadline)) = self.pending_confirm.clone() {
+                if Instant::now() >= deadline {
+                    self.set_pending_confirm(None);
                     if self
                         .cfg
                         .profiles
@@ -1606,10 +1847,20 @@ impl Engine {
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
             let cfg = Arc::clone(&self.cfg);
+            let confirm_deadline = self.pending_confirm.as_ref().map(|(_, d)| *d);
             if should_scan_processes(&cfg, tracked_work) {
+                let active_rule_restores_on_alt_tab = self
+                    .active
+                    .as_ref()
+                    .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
+                let scan_interval = effective_process_interval(
+                    &cfg,
+                    active_rule_restores_on_alt_tab,
+                    self.pending.is_some(),
+                    self.auto.is_some(),
+                );
                 let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
-                let due = self.last_scan.is_none()
-                    || scan_elapsed >= Duration::from_millis(cfg.poll_ms.max(250));
+                let due = self.last_scan.is_none() || scan_elapsed >= scan_interval;
                 if due {
                     self.scan(&cfg);
                     self.last_scan = Some(Instant::now());
@@ -1624,7 +1875,9 @@ impl Engine {
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
-                if focus_interval.is_some_and(|interval| self.last_fg.elapsed() >= interval || due)
+                let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
+                if focus_interval
+                    .is_some_and(|interval| fg_woken || self.last_fg.elapsed() >= interval || due)
                 {
                     self.fg_tick(&cfg);
                     self.last_fg = Instant::now();
@@ -1638,8 +1891,14 @@ impl Engine {
                     self.auto.is_some(),
                     self.last_scan.map(|t| t.elapsed()).unwrap_or_default(),
                     self.last_fg.elapsed(),
+                    self.pending_confirm.as_ref().map(|(_, d)| *d),
                 );
                 wait_until_changed_or_timeout(&self.sh, observed_revision, delay);
+            } else if let Some(deadline) = confirm_deadline {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(10));
+                wait_until_changed_or_timeout(&self.sh, observed_revision, rem);
             } else {
                 wait_until_changed(&self.sh, observed_revision);
             }
@@ -1688,6 +1947,9 @@ mod tests {
         assert!(split_hook_command(r"C:\tool.exe & calc.exe").is_none());
         assert!(split_hook_command(r"C:\tool.exe | calc.exe").is_none());
         assert!(split_hook_command(r#""C:\unclosed.exe"#).is_none());
+        assert!(has_unsafe_batch_chars("%COMSPEC%"));
+        assert!(has_unsafe_batch_chars("a & b"));
+        assert!(!has_unsafe_batch_chars("--profile=sim"));
     }
 
     #[test]
@@ -1705,6 +1967,7 @@ mod tests {
             last_apply: None,
             entered: true,
             manually_reverted: false,
+            window_rule_failed: false,
             seen_focus: true,
             focus_state: false,
             focus_since: Instant::now(),

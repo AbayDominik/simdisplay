@@ -66,6 +66,8 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
             w!("WorkerW"),
             w!("Shell_TrayWnd"),
             w!("Shell_SecondaryTrayWnd"),
+            w!("Windows.UI.Core.CoreWindow"),
+            w!("ApplicationManager_DesktopShellWindow"),
         ];
         let mut cls = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut cls).max(0) as usize;

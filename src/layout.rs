@@ -192,30 +192,66 @@ pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
-    !wanted.is_empty()
-        && current.len() == wanted.len()
-        && wanted.iter().all(|w| {
-            current.iter().any(|c| {
-                c.device_path == w.device_path
-                    && c.x == w.x
-                    && c.y == w.y
-                    && c.width == w.width
-                    && c.height == w.height
-                    && c.refresh.abs_diff(w.refresh) <= 1
-                    && match (c.refresh_exact, w.refresh_exact) {
+/// Exact refresh-rate tolerance in Hz, matching `display::HZ_TOLERANCE`.
+pub const EXACT_HZ_TOLERANCE: f64 = 0.1;
+
+/// Compare two layouts with control over whether DPI scale, exact refresh rational,
+/// and HDR state are required to match.
+pub fn same_layout_mode(
+    current: &[MonitorState],
+    wanted: &[MonitorState],
+    check_scale: bool,
+    check_exact_hz: bool,
+    check_hdr: bool,
+) -> bool {
+    if wanted.is_empty() || current.len() != wanted.len() {
+        return false;
+    }
+    let mut used = vec![false; current.len()];
+    for w in wanted {
+        let matches_props = |c: &MonitorState| -> bool {
+            c.x == w.x
+                && c.y == w.y
+                && c.width == w.width
+                && c.height == w.height
+                && c.refresh.abs_diff(w.refresh) <= 1
+                && (!check_exact_hz
+                    || match (c.refresh_exact, w.refresh_exact) {
                         (Some((cn, cd)), Some((wn, wd))) if cd > 0 && wd > 0 => {
                             ((f64::from(cn) / f64::from(cd)) - (f64::from(wn) / f64::from(wd)))
                                 .abs()
-                                < 0.01
+                                <= EXACT_HZ_TOLERANCE
                         }
                         _ => true,
-                    }
-                    && (w.scale == 0 || c.scale == 0 || c.scale == w.scale)
-                    && c.orientation == w.orientation
-                    && (w.hdr.is_none() || c.hdr == w.hdr)
-            })
-        })
+                    })
+                && (!check_scale || w.scale == 0 || c.scale == w.scale)
+                && c.orientation == w.orientation
+                && (!check_hdr || w.hdr.is_none() || c.hdr == w.hdr)
+        };
+
+        let matched = current
+            .iter()
+            .enumerate()
+            .position(|(i, c)| !used[i] && c.device_path == w.device_path && matches_props(c))
+            .or_else(|| {
+                (!w.name.is_empty()).then(|| {
+                    current
+                        .iter()
+                        .enumerate()
+                        .position(|(i, c)| !used[i] && c.name == w.name && matches_props(c))
+                })?
+            });
+
+        match matched {
+            Some(idx) => used[idx] = true,
+            None => return false,
+        }
+    }
+    true
+}
+
+pub fn same_layout(current: &[MonitorState], wanted: &[MonitorState]) -> bool {
+    same_layout_mode(current, wanted, true, true, true)
 }
 
 pub fn normalize_primary_origin(monitors: &[MonitorState]) -> Result<(Vec<MonitorState>, usize)> {
@@ -311,5 +347,58 @@ mod tests {
         assert!(!same_layout(&a, &b));
         b[0].hdr = None;
         assert!(same_layout(&a, &b));
+    }
+
+    #[test]
+    fn same_layout_mode_handles_tolerance_duplicates_and_partial_checks() {
+        let cur = vec![MonitorState {
+            device_path: "M1".into(),
+            name: "Center".into(),
+            width: 1920,
+            height: 1080,
+            refresh: 300,
+            refresh_exact: Some((299_953, 1000)),
+            scale: 150,
+            hdr: Some(false),
+            ..Default::default()
+        }];
+        let wanted = vec![MonitorState {
+            device_path: "M1-REASSIGNED".into(),
+            name: "Center".into(),
+            width: 1920,
+            height: 1080,
+            refresh: 300,
+            refresh_exact: Some((300_000, 1000)),
+            scale: 100,
+            hdr: Some(true),
+            ..Default::default()
+        }];
+
+        // 0.047 Hz difference is within 0.1 Hz tolerance, but scale & HDR differ
+        assert!(!same_layout(&cur, &wanted));
+        // Ignoring scale, exact Hz, and HDR (pre-DPI/HDR commit check) matches via friendly_name
+        assert!(same_layout_mode(&cur, &wanted, false, false, false));
+
+        // Duplicate wanted entries cannot double-match a single current monitor
+        let cur2 = vec![
+            MonitorState {
+                device_path: "A".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60,
+                scale: 100,
+                ..Default::default()
+            },
+            MonitorState {
+                device_path: "B".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60,
+                scale: 100,
+                ..Default::default()
+            },
+        ];
+        let dup_wanted = vec![cur2[0].clone(), cur2[0].clone()];
+        assert!(!same_layout(&cur2, &dup_wanted));
     }
 }
