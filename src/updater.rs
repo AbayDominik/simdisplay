@@ -240,7 +240,7 @@ mod win {
     use crate::win_acl::SecurityDescriptor;
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    use std::fs::{File, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
@@ -385,13 +385,13 @@ mod win {
             .call()
             .with_context(|| format!("HTTPS download failed for {url}"))?;
         let mut reader = resp.body_mut().as_reader();
-        let mut file: File = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dest)
-            .with_context(|| format!("create staging file {}", dest.display()))?;
+            .with_context(|| format!("create {}", dest.display()))?;
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
+        let mut buf = vec![0u8; 65536];
         let mut total = 0u64;
         loop {
             let n = reader.read(&mut buf).context("read update stream")?;
@@ -840,8 +840,11 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
                     })
                 })
                 .unwrap_or(false);
-            if (is_inst || rel.portable_url.is_none()) && rel.setup_url.is_some() {
-                let u = rel.setup_url.as_deref().unwrap();
+            if let Some(u) = rel
+                .setup_url
+                .as_deref()
+                .filter(|_| is_inst || rel.portable_url.is_none())
+            {
                 let d = stage.join("sim-display-setup.exe");
                 let sha = parse_sha256_for_asset(&sums, "sim-display-setup.exe")
                     .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?;

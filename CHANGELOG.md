@@ -1,3 +1,27 @@
+## [1.0.0] - 2026-12-15
+
+### First Stable Release — Sim Display v1.0.0
+
+Sim Display **v1.0.0** is the first stable release of the automatic Windows monitor layout manager for gaming, sim racing, and multi-monitor workstations.
+
+#### Core Capabilities
+- **Multi-Monitor Display Profiles:** Capture, save, and switch monitor layouts including resolution, exact refresh rate (batched single-pass `SetDisplayConfig`), orientation, per-monitor DPI scaling, primary monitor, HDR state (parallel settlement), and mixed-resolution triple-screen setups.
+- **Zero-Poll Event-Driven Automation:** Automatically switches layouts when configured games launch or when fullscreen apps run, isolates your active monitor by turning off other displays, handles optional Alt-Tab restore/re-apply, and waits directly on the game's Windows process handle (`WaitForMultipleObjects`) for **0 polls/sec** during gameplay and sub-millisecond restoration on exit.
+- **Window Sizing & Desktop Recovery:** Span game windows across multiple monitors or apply custom borderless/windowed rectangles, restore desktop window placements safely (verified by PID + window class), recover automatically after unexpected interruptions (`revert.json`), and restore instantly with the customizable global emergency hotkey (`Ctrl+Alt+Shift+R`).
+- **System Tray, Backup & Localization:** Lightweight resident tray daemon with a separate on-demand GUI process that exits cleanly when closed, **Settings > Backup & diagnostics** (Open data folder, Export/Import validated JSON config, Copy diagnostics), full **English & Hungarian** localization, and a companion CLI (`sim-display.exe`).
+- **Branded Installer & Cryptographic Self-Updater:** Branded Windows installer (`sim-display-setup.exe`) and portable archive (`sim-display-portable-windows-x64.zip`) with crisp Windows-standard hybrid icons across all EXEs, plus an automatic updater enforcing GitHub HTTPS host pinning, **Minisign (Ed25519)** signed checksums, and **SHA-256** verification.
+
+#### Final Hardening & Changes Since `v0.9.7`
+- **Native Windows Clipboard Fix:** Enabled `eframe`'s `clipboard` feature so **Copy diagnostics**, **Copy log**, and `Ctrl+C` / `Ctrl+V` write directly to the native Windows OS clipboard instead of egui's in-app fallback.
+- **Zero `.unwrap()` / `.expect()` Across All Production Code:** Replaced the remaining production `.unwrap()` in `updater::download_and_install` and `.expect()` in `ipc::generate_ipc_token` with explicit error propagation, moved the 64 KiB download buffer off the worker thread stack, hardened download file creation with `create_new(true)`, removed redundant clones, and tightened mutex scoping before `Condvar::notify_all()`.
+- **Up-to-Date, Leaner Dependencies:** Updated all Cargo crates to the latest versions (`eframe`/`egui` `0.38.1`, `windows` `0.101`, `ureq` `3.6`, `rfd` `0.18`, `ed25519-dalek` `3.0`, `sha2` `0.11`, `tracing` `0.1.45`), moved Windows-only `eframe` and `windows` under `[target.'cfg(windows)'.dependencies]`, and removed unused `wgpu`, `x11`, and `wayland` features.
+- **Updated Documentation:** Refreshed `README.md` and `SECURITY.md` to reflect the v1.0.0 event-driven architecture, Overlapped Named Pipe IPC, Backup & Diagnostics tools, and full updater security model.
+
+#### Downloads
+- **`sim-display-setup.exe`** — Recommended Windows x64 installer (no admin required, preserves settings on upgrade).
+- **`sim-display-portable-windows-x64.zip`** — Self-contained portable archive (`sim-display-gui.exe` + `sim-display.exe`).
+- **`sim-display-checksums.sha256` / `.minisig`** — SHA-256 checksums signed with Minisign (Ed25519).
+
 ## [0.9.7] - 2026-12-15
 
 ### Windows App Icons & Branded Installer

@@ -2953,8 +2953,8 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     engine::spawn(shared.clone());
     tray::spawn(shared.clone(), tray_ok.clone(), ui_pipe.clone());
     tray::wait_ready(Duration::from_secs(2));
-    spawn_update_worker(shared.clone(), tray_ok.clone(), updates.clone());
-    sim_display::cpu_diag::start_if_enabled(shared.clone());
+    spawn_update_worker(shared.clone(), tray_ok, updates);
+    sim_display::cpu_diag::start_if_enabled(shared);
 
     if !start_hidden {
         sys::open_ui_window(&ui_pipe, just_updated_version.as_deref());
