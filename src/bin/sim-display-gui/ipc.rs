@@ -76,18 +76,18 @@ struct OutgoingIpcRequest<'a> {
     req: &'a IpcRequest,
 }
 
-fn generate_ipc_token() -> String {
+fn generate_ipc_token() -> anyhow::Result<String> {
     let mut raw = [0u8; 32];
     unsafe {
         BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
             .ok()
-            .expect("BCryptGenRandom failed");
+            .map_err(|e| anyhow::anyhow!("BCryptGenRandom failed: {e}"))?;
     }
     let mut token = String::with_capacity(64);
     for b in raw {
         let _ = write!(token, "{b:02x}");
     }
-    token
+    Ok(token)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -267,8 +267,10 @@ fn handle_ipc_request(
             }
             if check_enabled {
                 let (lock, cvar) = &**updates;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.startup_checked = false;
+                {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.startup_checked = false;
+                }
                 cvar.notify_all();
             } else if auto_enabled {
                 updates.1.notify_all();
@@ -571,7 +573,7 @@ pub fn start_ipc_server(
     tray_ok: Arc<AtomicBool>,
     updates: UpdateHandle,
 ) -> anyhow::Result<(String, String)> {
-    let token = generate_ipc_token();
+    let token = generate_ipc_token()?;
     let pipe_name = format!(
         r"\\.\pipe\sim-display-{}-{}",
         std::process::id(),

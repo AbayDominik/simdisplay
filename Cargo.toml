@@ -1,6 +1,6 @@
 [package]
 name = "sim-display"
-version = "0.9.7"
+version = "1.0.0"
 edition = "2021"
 description = "Save and automatically switch Windows monitor layouts for games"
 license = "GPL-3.0-only"
@@ -16,9 +16,9 @@ cpu-diag = []
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 base64 = "0.23"
 blake2 = "0.11"
 ed25519-dalek = { version = "3", default-features = false }
@@ -26,7 +26,7 @@ sha2 = "0.11"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
 features = [
     "Win32_Foundation",
@@ -38,7 +38,8 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
-    "Win32_System_Pipes", "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Com",

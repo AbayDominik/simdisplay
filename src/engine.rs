@@ -1535,8 +1535,8 @@ impl Engine {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                 {
-                    let hook_sh = sh.clone();
-                    let rule_id = rule.id.clone();
+                    let hook_sh = sh;
+                    let rule_id = rule.id;
                     thread::spawn(move || {
                         run_hook_command_with_wait(
                             &hook_sh,

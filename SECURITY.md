@@ -79,7 +79,14 @@ Security-related fixes will be included in application updates and documented in
 
 Users should install updates from the official [GitHub Releases](https://github.com/AbayDominik/simdisplay/releases) page.
 
-Sim Display's automatic updater uses SHA-256 verification to check downloaded update files before applying them.
+Sim Display's built-in updater enforces the following integrity and transport controls before applying any update:
+
+- Pins update API and download requests to official GitHub HTTPS hosts (`api.github.com`, `github.com`, and `*.githubusercontent.com`) with HTTPS-only redirects.
+- Verifies release checksum files with a pinned **Minisign (Ed25519)** public key before trusting any asset hash.
+- Verifies downloaded installers and portable archives against their signed **SHA-256** checksums both on download and immediately before installation.
+- Stages downloads in ACL-restricted directories (Administrators/SYSTEM-only with protected DACLs when running elevated) and refuses symlink/reparse-point targets.
+
+Local GUI-to-daemon communication uses an authenticated, current-user-only Windows Named Pipe with per-session random bearer tokens, and elevated instances de-elevate launched games and hook commands.
 
 ## Bug Bounty
 

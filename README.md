@@ -32,18 +32,19 @@ Sim Display is a Windows utility for managing display configurations. Save your 
 
 | Feature | Description |
 |---|---|
-| Display profiles | Save and apply resolution, refresh rate, monitor position and DPI scaling. |
+| Display profiles | Save and apply resolution, exact refresh rate, orientation, HDR, monitor position, and DPI scaling. |
 | Mixed-resolution triples | Create three-monitor layouts with different resolutions, such as a 1440p center and 1080p sides. |
 | Automatic switching | Apply saved display profiles when configured games start. |
 | Monitor isolation | Turn off other monitors while a game is running. |
 | Fullscreen detection | Monitor all fullscreen applications or only selected executables. |
 | Window sizing | Span multiple displays or apply a custom window position and size. |
-| Automatic restoration | Restore your previous display configuration when a game exits. |
+| Automatic restoration | Restore your previous display configuration and desktop window positions when a game exits. |
 | Alt-Tab handling | Optionally restore displays when switching away from a game. |
 | Recovery | Recover saved display configurations after an unexpected interruption. |
+| Backup & diagnostics | Export/import JSON config backups, open the data folder, and copy troubleshooting summaries from Settings. |
 | System tray | Manage the application and access recovery options from the Windows notification area. |
 | Command line | Capture, list, apply and restore display configurations from the terminal. |
-| Automatic updates | Check GitHub Releases and verify downloaded updates using SHA-256. |
+| Automatic updates | Check GitHub Releases over pinned HTTPS hosts and verify updates with Minisign (Ed25519) and SHA-256. |
 | Localization | English and Hungarian interface, status messages and activity logs. |
 
 ## Download and installation
@@ -250,6 +251,14 @@ config.json.corrupt.*.bak
 
 The application then loads its default settings.
 
+### Backup & diagnostics
+
+Under **Settings > Backup & diagnostics**, you can:
+
+- **Open data folder:** Jump straight to `%APPDATA%\sim-display\` in File Explorer.
+- **Export config / Import config:** Save a JSON backup of your profiles, rules, and settings, or import a backup after full schema validation.
+- **Copy diagnostics:** Copy a privacy-safe summary of your displays, settings, and recent activity logs to the clipboard for bug reports.
+
 ### Uninstalling
 
 Uninstall Sim Display through **Windows Settings > Apps**.
@@ -262,16 +271,14 @@ If you choose to keep your data, reinstalling the application does not require s
 
 Sim Display runs alongside your games. It does not inject into game processes, install an overlay or capture game frames.
 
-The background engine is designed to avoid unnecessary polling when no automation is active.
+The background engine is event-driven and avoids unnecessary polling across every state:
 
-- When idle, it waits for configuration changes or commands.
-- With automation enabled, process detection runs once per second by default.
-- Focus checks run only when required for fullscreen detection or Alt-Tab handling.
-- Alt-Tab restoration waits one second by default and checks foreground focus every 100 ms while that behavior is active.
+- **Idle:** Sleeps on a condition variable until a configuration change, tray command, or foreground window event arrives.
+- **During gameplay:** Waits directly on the active game's Windows process handle (`WaitForMultipleObjects`) for zero polling overhead and sub-millisecond display restoration when the game exits.
+- **Process & focus detection:** Uses Windows' `EVENT_SYSTEM_FOREGROUND` hook for instant game detection and Alt-Tab handling, with zero-allocation UTF-16 rule matching and no process snapshots at all when only fullscreen automation is enabled.
+- **System tray & IPC:** The GUI runs in a separate process that exits completely when closed to the tray; communication uses Overlapped Named Pipe I/O and delta-only state snapshots, and the resident daemon trims its working set when idle.
 
 The optional Alt-Tab delay can be increased to ignore brief focus changes.
-
-The graphical interface also reduces its background activity when hidden in the system tray.
 
 Actual CPU and memory usage depend on the application state and enabled features. Sim Display does not add work to a game's rendering loop.
 
@@ -295,10 +302,10 @@ Sim Display includes a built-in GitHub Releases update checker.
 
 The updater can:
 
-- Check GitHub Releases for newer versions.
-- Download available updates.
-- Verify downloaded checksums with Minisign (Ed25519) and verify files with SHA-256.
-- Apply updates through the built-in self-updater.
+- Check GitHub Releases over pinned official GitHub HTTPS hosts (with HTTPS-only redirects).
+- Download available updates into an ACL-restricted staging directory.
+- Verify signed release checksums with Minisign (Ed25519) and verify downloaded installers/archives with SHA-256.
+- Apply updates automatically via the built-in self-updater while preserving custom installation directories.
 - Optionally perform automatic updates while idle.
 
 You can also check for the latest version manually on the [Releases page](https://github.com/AbayDominik/simdisplay/releases).
