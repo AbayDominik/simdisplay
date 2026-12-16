@@ -6,6 +6,4 @@
 repo-dump.txt
 snapshot.txt
 *_all_code.txt
-.gemini/
-GEMINI.md
 gha-creds-*.json
