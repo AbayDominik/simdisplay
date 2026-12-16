@@ -66,7 +66,7 @@ pub struct SavedWindow {
     pub max_pos: [i32; 2],
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WindowRule {
     #[serde(default = "yes")]
     pub borderless: bool,
