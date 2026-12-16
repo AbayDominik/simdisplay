@@ -112,6 +112,7 @@ struct App {
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
     last_monitor_error: Option<String>,
+    pending_monitor_error: Option<String>,
     pending_profile_overwrite: Option<Profile>,
     pending_profile_delete: Option<String>,
     profile_warning: Option<&'static str>,
@@ -275,6 +276,7 @@ impl App {
             monitors,
             last_monitor_refresh: Instant::now(),
             last_monitor_error: None,
+            pending_monitor_error: None,
             pending_profile_overwrite: None,
             pending_profile_delete: None,
             profile_warning: None,
@@ -412,12 +414,20 @@ impl App {
             Ok(monitors) => {
                 self.monitors = monitors;
                 self.last_monitor_error = None;
+                self.pending_monitor_error = None;
             }
             Err(e) => {
                 let error = format!("{e:#}");
-                if self.last_monitor_error.as_deref() != Some(&error) {
+                if self.last_monitor_error.as_deref() == Some(&error) {
+                    // already logged
+                } else if self.pending_monitor_error.as_deref() == Some(&error) {
+                    // Only log failures that persist across two refreshes; a single miss is
+                    // the driver rebuilding display paths and fixes itself.
                     log_msg(&self.ipc, format!("monitor refresh failed: {error}"));
                     self.last_monitor_error = Some(error);
+                    self.pending_monitor_error = None;
+                } else {
+                    self.pending_monitor_error = Some(error);
                 }
             }
         }

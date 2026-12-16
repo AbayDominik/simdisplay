@@ -723,8 +723,50 @@ fn restore_nvapi_scaling(sh: &SharedRef) {
             }
         }
     }
-    if let Some(e) = last_err {
-        log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
+    let Some(e) = last_err else { return };
+    log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
+
+    // The driver is stuck on GPU scaling for a target (typically the EDID-overridden center
+    // monitor after Surround). A display adapter restart is what clears it (same as the
+    // manual "rematch EDID" workaround), so do that and retry once.
+    if !sys::is_elevated() {
+        log(
+            sh,
+            "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
+        );
+        return;
+    }
+    log(
+        sh,
+        "restarting display adapter to clear stuck GPU scaling ...",
+    );
+    if let Err(e) = crate::edid::restart_display_adapters() {
+        log(sh, format!("display adapter restart failed: {e:#}"));
+        return;
+    }
+    // Let the driver re-enumerate displays before touching scaling again.
+    thread::sleep(Duration::from_millis(3500));
+    for attempt in 0..4 {
+        match crate::nvapi::restore_display_scaling() {
+            Ok(true) => {
+                log(
+                    sh,
+                    "restored NVIDIA display scaling mode (after adapter restart)",
+                );
+                return;
+            }
+            Ok(false) => return,
+            Err(e) => {
+                if attempt == 3 {
+                    log(
+                        sh,
+                        format!("scaling restore still failing after adapter restart: {e:#}"),
+                    );
+                } else {
+                    thread::sleep(Duration::from_millis(1000));
+                }
+            }
+        }
     }
 }
 

@@ -62,11 +62,18 @@ fn query_paths_with_flags(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
 ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
-        for _ in 0..5 {
+        // ERROR_GEN_FAILURE (31) is transient while the GPU driver rebuilds display paths
+        // (Surround enter/exit, adapter restart, mode switches), so give it a moment to settle.
+        let mut gen_failures = 0u32;
+        for _ in 0..16 {
             let (mut np, mut nm) = (0u32, 0u32);
-            GetDisplayConfigBufferSizes(flags, &mut np, &mut nm)
-                .ok()
-                .context("GetDisplayConfigBufferSizes")?;
+            let sizes = GetDisplayConfigBufferSizes(flags, &mut np, &mut nm);
+            if sizes == windows::Win32::Foundation::ERROR_GEN_FAILURE && gen_failures < 8 {
+                gen_failures += 1;
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+            sizes.ok().context("GetDisplayConfigBufferSizes")?;
             let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![zeroed(); np as usize];
             let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![zeroed(); nm as usize];
             let err = QueryDisplayConfig(
@@ -78,6 +85,11 @@ fn query_paths_with_flags(
                 None,
             );
             if err == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if err == windows::Win32::Foundation::ERROR_GEN_FAILURE && gen_failures < 8 {
+                gen_failures += 1;
+                thread::sleep(Duration::from_millis(150));
                 continue;
             }
             err.ok().context("QueryDisplayConfig")?;
