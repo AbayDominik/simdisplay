@@ -1,3 +1,12 @@
+## [1.1.7] - 2026-12-16
+
+### Complete Engine Overhaul & State-Machine Fixes
+
+- **Full Background Engine & State-Machine Overhaul ( `src/engine.rs` ):** Fixed concurrency, timer-scheduling, process-tracking, and display-state bugs across the entire background engine (`src/engine.rs`) so profile switches, window rules, and desktop restores execute reliably without getting stuck.
+- **Zero Busy-Spin Loops & Idle CPU Fixes ( `src/engine.rs` ):** Eliminated a 1,000 Hz busy-spin loop when `restore_on_alt_tab` and NVIDIA Surround were both enabled, and ensured every window scan and focus retry advances its deadline cleanly.
+- **Live Rule Edits & Alt-Tab Restore Fixes ( `src/engine.rs` ):** Reconciled mid-session rule edits immediately (including toggling `restore_on_alt_tab` on or off while a game is unfocused, or removing profiles/isolation from a running rule) and added a startup focus grace timeout for launched games that open minimized or behind a launcher.
+- **Fast Window-Title Matching & Reliable Config Reloads ( `src/engine.rs` ):** Added a bounded post-focus re-check window so games that set their window title after taking focus are detected immediately instead of waiting 5 seconds, ensured explicit config syncs reload on same-tick writes, and hardened Win32 handle lifetimes and hook validation.
+
 ## [1.1.6] - 2026-12-16
 
 ### Stuck GPU Scaling Fix & Transient Display Query Errors
