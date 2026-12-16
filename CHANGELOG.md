@@ -1,3 +1,11 @@
+## [1.1.6] - 2026-12-16
+
+### Stuck GPU Scaling Fix & Transient Display Query Errors
+
+- **Automatic Display Adapter Restart When Scaling Restore Fails (`src/engine.rs`):** On setups where the center monitor uses an `EDID_OVERRIDE` (needed for 240+ Hz Surround), the NVIDIA driver could stay locked on **GPU** scaling after Surround exit. `NvAPI_DISP_SetDisplayConfig` then failed with `-1` for every variant and the NVIDIA App greyed out the **Display (Megjelenítő)** option until a reboot or an EDID rematch. If the normal scaling restore fails and Sim Display is elevated, it now restarts the display adapter (`pnputil /restart-device`, the same step EDID matching uses), waits for the driver to re-enumerate and retries the scaling restore. The EDID override is left untouched.
+- **Clear Log When Not Elevated (`src/engine.rs`):** If the restore fails without admin rights, the log now says that running elevated is required to restart the display adapter, instead of silently leaving scaling on GPU.
+- **Fixed `monitor refresh failed: QueryDisplayConfig ... (0x8007001F)` (`src/display.rs`, `src/bin/sim-display-gui/main.rs`):** `QueryDisplayConfig` and `GetDisplayConfigBufferSizes` now retry `ERROR_GEN_FAILURE` for up to about 1.2 seconds while the GPU driver rebuilds display paths (Surround enter/exit, adapter restart, mode switches) instead of failing on the first attempt, which also makes layout switches more reliable. The GUI additionally only logs a monitor refresh failure if the same error persists across two refreshes, so transient driver hiccups no longer show up in the activity log.
+
 ## [1.1.5] - 2026-12-15
 
 ### Reliable Surround Exit & Automatic NVIDIA Display Scaling Restore
