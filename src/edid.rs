@@ -473,6 +473,13 @@ pub fn parse_pnputil_display_instance_ids(output: &str) -> Vec<String> {
     ids
 }
 
+fn nvidia_pnputil_display_instance_ids(output: &str) -> Vec<String> {
+    parse_pnputil_display_instance_ids(output)
+        .into_iter()
+        .filter(|id| id.to_ascii_uppercase().contains(r"VEN_10DE&"))
+        .collect()
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -756,7 +763,7 @@ mod win {
 
     /// Restart active Windows Display adapters via `pnputil.exe` so `EDID_OVERRIDE`
     /// takes effect immediately without a full reboot (equivalent to CRU restart64).
-    pub fn restart_display_adapters() -> Result<()> {
+    fn restart_adapters(nvidia_only: bool) -> Result<()> {
         let exe = pnputil_exe();
         let out = Command::new(&exe)
             .args(["/enum-devices", "/class", "Display", "/connected"])
@@ -764,8 +771,15 @@ mod win {
             .output()
             .context("run pnputil /enum-devices")?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let ids = parse_pnputil_display_instance_ids(&text);
+        let ids = if nvidia_only {
+            super::nvidia_pnputil_display_instance_ids(&text)
+        } else {
+            super::parse_pnputil_display_instance_ids(&text)
+        };
         if ids.is_empty() {
+            if nvidia_only {
+                bail!("no connected NVIDIA Display adapter found to restart");
+            }
             bail!(
                 "no connected Display adapter found to restart; reboot Windows to apply EDID_OVERRIDE"
             );
@@ -782,11 +796,20 @@ mod win {
         }
         Ok(())
     }
+
+    pub fn restart_display_adapters() -> Result<()> {
+        restart_adapters(false)
+    }
+
+    pub fn restart_nvidia_display_adapters() -> Result<()> {
+        restart_adapters(true)
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
-    apply_surround_edid_match, clear_edid_overrides, read_connected_edids, restart_display_adapters,
+    apply_surround_edid_match, clear_edid_overrides, read_connected_edids,
+    restart_display_adapters, restart_nvidia_display_adapters,
 };
 
 #[cfg(test)]
@@ -911,6 +934,18 @@ Osztály neve:               Display
         );
         assert_eq!(
             parse_pnputil_display_instance_ids(hu),
+            vec![r"PCI\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\4&1234&0&0008"]
+        );
+    }
+
+    #[test]
+    fn scaling_recovery_restart_filter_keeps_only_nvidia_adapters() {
+        let devices = "\
+Instance ID: PCI\\VEN_8086&DEV_1234&SUBSYS_1234&REV_01\\1&1&1
+Instance ID: PCI\\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\\4&1234&0&0008
+";
+        assert_eq!(
+            nvidia_pnputil_display_instance_ids(devices),
             vec![r"PCI\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\4&1234&0&0008"]
         );
     }
