@@ -722,8 +722,12 @@ fn scaling_result_dir_path() -> Result<std::path::PathBuf> {
     let parent = base.join("sim-display");
     let dir = parent.join("scaling-ipc");
     for path in [&base, &dir] {
-        let metadata = std::fs::symlink_metadata(path)
-            .map_err(|e| anyhow!("could not inspect scaling helper directory {}: {e}", path.display()))?;
+        let metadata = std::fs::symlink_metadata(path).map_err(|e| {
+            anyhow!(
+                "could not inspect scaling helper directory {}: {e}",
+                path.display()
+            )
+        })?;
         if metadata.file_type().is_symlink()
             || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         {
@@ -752,12 +756,13 @@ fn create_scaling_result_dir() -> Result<std::path::PathBuf> {
         FILE_ALL_ACCESS.0,
         FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
     )?;
-    let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_dir: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
-        let _ = CreateDirectoryW(
-            PCWSTR(wide_dir.as_ptr()),
-            Some(sd.as_security_attributes()),
-        );
+        let _ = CreateDirectoryW(PCWSTR(wide_dir.as_ptr()), Some(sd.as_security_attributes()));
     }
     let metadata = std::fs::symlink_metadata(&dir)
         .map_err(|e| anyhow!("could not create scaling helper result directory: {e}"))?;
@@ -1004,7 +1009,9 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
             Ok(result) => {
                 let result_value: serde_json::Value = serde_json::from_str(&result)
                     .map_err(|e| anyhow!("invalid scaling helper result: {e}"))?;
-                if result_value.get("request_id").and_then(serde_json::Value::as_str)
+                if result_value
+                    .get("request_id")
+                    .and_then(serde_json::Value::as_str)
                     == Some(request_id)
                 {
                     match std::fs::remove_file(&request_path) {
