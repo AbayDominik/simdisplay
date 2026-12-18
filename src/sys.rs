@@ -34,7 +34,7 @@ pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
 // Bump when the protected helper needs refreshing after a behavior/protocol change.
-const SCALING_RESTORE_TASK_PROTOCOL: &str = "2";
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "3";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -665,8 +665,7 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
-/// Not elevated: normal per-user Run entry.
+/// Create the protected staging directory used by the one-time SYSTEM helper task.
 fn elevated_staging_dir() -> Result<std::path::PathBuf> {
     use crate::win_acl::SecurityDescriptor;
     use std::os::windows::ffi::OsStrExt;
@@ -712,6 +711,70 @@ fn elevated_staging_dir() -> Result<std::path::PathBuf> {
     Ok(parent)
 }
 
+fn scaling_result_dir_path() -> Result<std::path::PathBuf> {
+    use crate::win_acl::SecurityDescriptor;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("ProgramData environment variable is not set"))?;
+    let parent = base.join("sim-display");
+    let dir = parent.join("scaling-ipc");
+    for path in [&base, &dir] {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| anyhow!("could not inspect scaling helper directory {}: {e}", path.display()))?;
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        {
+            bail!(
+                "refusing to use scaling helper directory through a reparse point: {}",
+                path.display()
+            );
+        }
+    }
+    SecurityDescriptor::verify_admins_or_system_owner(&dir)?;
+    Ok(dir)
+}
+
+fn create_scaling_result_dir() -> Result<std::path::PathBuf> {
+    use crate::win_acl::SecurityDescriptor;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ,
+    };
+
+    let parent = elevated_staging_dir()?;
+    let dir = parent.join("scaling-ipc");
+    let sd = SecurityDescriptor::admins_system_and_users_read(
+        FILE_ALL_ACCESS.0,
+        FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+    )?;
+    let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = CreateDirectoryW(
+            PCWSTR(wide_dir.as_ptr()),
+            Some(sd.as_security_attributes()),
+        );
+    }
+    let metadata = std::fs::symlink_metadata(&dir)
+        .map_err(|e| anyhow!("could not create scaling helper result directory: {e}"))?;
+    if metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    {
+        bail!("refusing to use scaling helper result directory through a reparse point");
+    }
+    SecurityDescriptor::verify_admins_or_system_owner(&dir)?;
+    SecurityDescriptor::enforce_admins_system_and_users_read_dir(
+        &dir,
+        FILE_ALL_ACCESS.0,
+        FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+    )?;
+    Ok(dir)
+}
+
 fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -742,10 +805,13 @@ fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
     Ok(xml_path)
 }
 
-fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
-    let user_tag = format!("<UserId>{}</UserId>", xml_escape(user));
+fn scaling_restore_task_xml(exe: &str, user_sid: &str, request_path: &str) -> String {
     let task_security_descriptor =
         format!("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{user_sid})");
+    let arguments = format!(
+        "--nvidia-scaling-helper {}",
+        xml_escape(&quote_win_arg(request_path))
+    );
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
@@ -755,8 +821,7 @@ fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
   <Triggers/>\r\n\
   <Principals>\r\n\
     <Principal id=\"Author\">\r\n\
-      {user_tag}\r\n\
-      <LogonType>InteractiveToken</LogonType>\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
       <RunLevel>HighestAvailable</RunLevel>\r\n\
     </Principal>\r\n\
   </Principals>\r\n\
@@ -771,7 +836,7 @@ fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
       <Command>{}</Command>\r\n\
-      <Arguments>--nvidia-scaling-helper</Arguments>\r\n\
+      <Arguments>{arguments}</Arguments>\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
 </Task>\r\n",
@@ -792,7 +857,7 @@ pub fn scaling_restore_task_installed() -> bool {
     matches!(
         std::fs::read_to_string(path),
         Ok(version) if version == SCALING_RESTORE_TASK_PROTOCOL
-    )
+    ) && scaling_result_dir_path().is_ok()
 }
 
 pub fn request_scaling_restore_task_setup() -> Result<()> {
@@ -859,7 +924,15 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
     }
     let user = current_user_name()?;
     let user_sid = SecurityDescriptor::current_user_sid_string()?;
-    let xml = scaling_restore_task_xml(exe, &user, &user_sid);
+    let request_path = crate::config::dir()?.join("nvapi-scaling-task-request.json");
+    let request_path = request_path
+        .to_str()
+        .ok_or_else(|| anyhow!("scaling helper request path is not valid UTF-8"))?;
+    if request_path.contains(['"', '\r', '\n', '\0']) {
+        bail!("scaling helper request path contains unsafe characters");
+    }
+    create_scaling_result_dir()?;
+    let xml = scaling_restore_task_xml(exe, &user_sid, request_path);
     let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
         .chain(xml.encode_utf16())
         .flat_map(|u| u.to_le_bytes())
@@ -872,6 +945,8 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
         SCALING_RESTORE_TASK,
         "/XML",
         &xml_str,
+        "/RU",
+        "SYSTEM",
         "/F",
     ]);
     let _ = std::fs::remove_file(&xml_path);
@@ -901,14 +976,19 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
     if !scaling_restore_task_installed() {
         bail!("one-time administrator setup for automatic scaling recovery is required");
     }
+    let request_value: serde_json::Value = serde_json::from_slice(request)
+        .map_err(|e| anyhow!("invalid scaling helper request: {e}"))?;
+    let request_id = request_value
+        .get("request_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("scaling helper request has no request ID"))?;
     let result_path = scaling_restore_task_result_path()?;
     let request_path = scaling_restore_task_request_path()?;
-    for path in [&result_path, &request_path] {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => bail!("could not clear a previous scaling helper file: {e}"),
-        }
+    match std::fs::remove_file(&request_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("could not clear a previous scaling helper request: {e}"),
     }
     crate::config::write_atomic(&request_path, request)?;
     let output = run_schtasks(&["/Run", "/TN", SCALING_RESTORE_TASK])?;
@@ -922,12 +1002,20 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
     loop {
         match std::fs::read_to_string(&result_path) {
             Ok(result) => {
-                match std::fs::remove_file(&request_path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => bail!("could not clear the completed scaling helper request: {e}"),
+                let result_value: serde_json::Value = serde_json::from_str(&result)
+                    .map_err(|e| anyhow!("invalid scaling helper result: {e}"))?;
+                if result_value.get("request_id").and_then(serde_json::Value::as_str)
+                    == Some(request_id)
+                {
+                    match std::fs::remove_file(&request_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            bail!("could not clear the completed scaling helper request: {e}")
+                        }
+                    }
+                    return Ok(result);
                 }
-                return Ok(result);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => bail!("could not read scaling recovery result: {e}"),
@@ -940,11 +1028,15 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
 }
 
 pub(crate) fn scaling_restore_task_result_path() -> Result<std::path::PathBuf> {
-    Ok(crate::config::dir()?.join("nvapi-scaling-task-result.json"))
+    Ok(scaling_result_dir_path()?.join("result.json"))
 }
 
 pub(crate) fn scaling_restore_task_request_path() -> Result<std::path::PathBuf> {
     Ok(crate::config::dir()?.join("nvapi-scaling-task-request.json"))
+}
+
+pub(crate) fn scaling_restore_task_pending_path() -> Result<std::path::PathBuf> {
+    Ok(scaling_result_dir_path()?.join("restart-pending"))
 }
 
 fn scaling_restore_task_protocol_path() -> Result<std::path::PathBuf> {
@@ -1150,13 +1242,14 @@ mod tests {
     fn scaling_restore_task_is_manual_and_uses_only_the_protected_helper() {
         let xml = scaling_restore_task_xml(
             r"C:\ProgramData\sim-display\sim-display-scaling-helper.exe",
-            r"MYDOMAIN\user&name",
             "S-1-5-21-1-2-3-1000",
+            r"C:\Users\Display User\AppData\Roaming\sim-display\nvapi-scaling-task-request.json",
         );
         assert!(xml.contains("<Triggers/>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("<Arguments>--nvidia-scaling-helper</Arguments>"));
-        assert!(xml.contains(r"<UserId>MYDOMAIN\user&amp;name</UserId>"));
+        assert!(!xml.contains("<LogonType>"));
+        assert!(xml.contains(r#"--nvidia-scaling-helper &quot;C:\Users\Display User\AppData\Roaming\sim-display\nvapi-scaling-task-request.json&quot;"#));
         assert!(xml.contains("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;S-1-5-21-1-2-3-1000)"));
         assert!(!xml.contains("GW;;;S-1-5-21-1-2-3-1000"));
         assert!(!xml.contains("<LogonTrigger>"));

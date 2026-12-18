@@ -480,11 +480,11 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "EDID override changes still require administrator access." => {
             "Az EDID-felülírások módosításához továbbra is rendszergazdai jogosultság szükséges."
         }
-        "Set up automatic scaling recovery once to enable Surround without running Sim Display as administrator." => {
-            "Állítsd be egyszer az automatikus méretezés-visszaállítást, hogy a Surround rendszergazdai Sim Display nélkül is használható legyen."
+        "Set up the SYSTEM scaling helper once to enable Surround without running Sim Display as administrator." => {
+            "Állítsd be egyszer a SYSTEM méretezési segédprogramot, hogy a Surround a Sim Display rendszergazdaként való futtatása nélkül is használható legyen."
         }
-        "The helper runs only for a restore; it does not run or poll during gameplay." => {
-            "A segédprogram csak visszaállításkor fut; játék közben nem fut és nem kérdez le semmit."
+        "After setup, the helper runs only for scaling capture or restore—not in the background or during gameplay." => {
+            "A segédprogram beállítás után csak a méretezési állapot mentésekor vagy visszaállításakor fut; nem fut a háttérben és játék közben sem."
         }
         "Set up once" => "Egyszeri beállítás",
         "Approve the one-time Windows administrator prompt." => {
