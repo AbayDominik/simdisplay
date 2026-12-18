@@ -34,7 +34,7 @@ pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
 // Bump when the protected helper needs refreshing after a behavior/protocol change.
-const SCALING_RESTORE_TASK_PROTOCOL: &str = "1";
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "2";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -771,7 +771,7 @@ fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
       <Command>{}</Command>\r\n\
-      <Arguments>--restore-nvidia-scaling-helper</Arguments>\r\n\
+      <Arguments>--nvidia-scaling-helper</Arguments>\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
 </Task>\r\n",
@@ -897,16 +897,20 @@ fn current_user_name() -> Result<String> {
     }
 }
 
-pub fn run_scaling_restore_task() -> Result<String> {
+pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
     if !scaling_restore_task_installed() {
         bail!("one-time administrator setup for automatic scaling recovery is required");
     }
     let result_path = scaling_restore_task_result_path()?;
-    match std::fs::remove_file(&result_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => bail!("could not clear the previous scaling recovery result: {e}"),
+    let request_path = scaling_restore_task_request_path()?;
+    for path in [&result_path, &request_path] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("could not clear a previous scaling helper file: {e}"),
+        }
     }
+    crate::config::write_atomic(&request_path, request)?;
     let output = run_schtasks(&["/Run", "/TN", SCALING_RESTORE_TASK])?;
     if !output.status.success() {
         bail!(
@@ -917,7 +921,14 @@ pub fn run_scaling_restore_task() -> Result<String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         match std::fs::read_to_string(&result_path) {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                match std::fs::remove_file(&request_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bail!("could not clear the completed scaling helper request: {e}"),
+                }
+                return Ok(result);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => bail!("could not read scaling recovery result: {e}"),
         }
@@ -930,6 +941,10 @@ pub fn run_scaling_restore_task() -> Result<String> {
 
 pub(crate) fn scaling_restore_task_result_path() -> Result<std::path::PathBuf> {
     Ok(crate::config::dir()?.join("nvapi-scaling-task-result.json"))
+}
+
+pub(crate) fn scaling_restore_task_request_path() -> Result<std::path::PathBuf> {
+    Ok(crate::config::dir()?.join("nvapi-scaling-task-request.json"))
 }
 
 fn scaling_restore_task_protocol_path() -> Result<std::path::PathBuf> {
@@ -1140,7 +1155,7 @@ mod tests {
         );
         assert!(xml.contains("<Triggers/>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("<Arguments>--restore-nvidia-scaling-helper</Arguments>"));
+        assert!(xml.contains("<Arguments>--nvidia-scaling-helper</Arguments>"));
         assert!(xml.contains(r"<UserId>MYDOMAIN\user&amp;name</UserId>"));
         assert!(xml.contains("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;S-1-5-21-1-2-3-1000)"));
         assert!(!xml.contains("GW;;;S-1-5-21-1-2-3-1000"));
