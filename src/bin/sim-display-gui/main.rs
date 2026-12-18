@@ -2363,7 +2363,7 @@ impl eframe::App for App {
                                     ui.horizontal(|ui| {
                                         ui.label(i18n::text(
                                             language,
-                                            "Set up automatic scaling recovery once to enable Surround without running Sim Display as administrator.",
+                                            "Set up the SYSTEM scaling helper once to enable Surround without running Sim Display as administrator.",
                                         ));
                                         if ui
                                             .add_enabled(
@@ -2400,7 +2400,7 @@ impl eframe::App for App {
                                     });
                                     ui.small(i18n::text(
                                         language,
-                                        "The helper runs only for a restore; it does not run or poll during gameplay.",
+                                        "After setup, the helper runs only for scaling capture or restore—not in the background or during gameplay.",
                                     ));
                                 }
                             }
@@ -3528,8 +3528,17 @@ fn main() -> Result<(), eframe::Error> {
         }
         return Ok(());
     }
-    if args.iter().any(|arg| arg == "--nvidia-scaling-helper") {
-        if let Err(e) = sim_display::nvapi::run_scaling_helper() {
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--nvidia-scaling-helper")
+    {
+        let request_path = args
+            .get(index + 1)
+            .map(|path| std::path::Path::new(path.as_str()));
+        let result = request_path
+            .ok_or_else(|| anyhow::anyhow!("NVIDIA scaling helper request path is missing"))
+            .and_then(sim_display::nvapi::run_scaling_helper);
+        if let Err(e) = result {
             sys::show_error_dialog(&format!("Automatic NVIDIA scaling helper failed:\n\n{e:#}"));
         }
         return Ok(());

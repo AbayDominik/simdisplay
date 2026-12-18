@@ -1,11 +1,8 @@
-## [1.1.9] - 2026-12-18
-
-### Hotfix — Capture NVIDIA Scaling State with Elevation
-
-- **Fixed Surround Preflight Access Denied (`src/nvapi.rs`, `src/sys.rs`):** The pre-Surround `ScalingConfig` snapshot is now captured by the restricted elevated helper, because Windows can deny the normal app access to NVIDIA's protected registry key. A failed capture still aborts before changing display topology and reports the helper error.
-- **Refresh the One-Time Helper (`src/sys.rs`, `src/bin/sim-display-gui/main.rs`):** The helper protocol now supports both capture-before-Surround and restore-after-Surround. Existing v1.1.8 setups must be approved once again after updating; later captures/restores remain on-demand with no gameplay polling.
-
 ## [1.1.8] - 2026-12-18
+
+### Hotfix
+
+- **Fixed NVIDIA scaling restore permissions:** The one-time helper now runs as SYSTEM for protected driver registry writes and adapter recovery, with a protected result channel. Setup must be approved once again after reinstall; subsequent recovery runs on demand.
 
 ### One-Time NVIDIA Scaling Recovery
 

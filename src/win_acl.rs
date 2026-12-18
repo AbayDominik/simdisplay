@@ -245,6 +245,105 @@ impl SecurityDescriptor {
         Self::from_entries(&entries, vec![admin_owned, system_owned], Vec::new())
     }
 
+    /// Build an inheritable DACL granting full access to Administrators and SYSTEM,
+    /// and read access to BUILTIN\Users.
+    pub fn admins_system_and_users_read(
+        full_access_mask: u32,
+        users_read_mask: u32,
+    ) -> Result<Self> {
+        let mut admin_sid = PSID::default();
+        let mut system_sid = PSID::default();
+        let mut users_sid = PSID::default();
+        unsafe {
+            AllocateAndInitializeSid(
+                &SECURITY_NT_AUTHORITY,
+                2,
+                0x0000_0020,
+                0x0000_0220,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut admin_sid,
+            )
+            .context("AllocateAndInitializeSid(Administrators) failed")?;
+            AllocateAndInitializeSid(
+                &SECURITY_NT_AUTHORITY,
+                1,
+                0x0000_0012,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut system_sid,
+            )
+            .context("AllocateAndInitializeSid(SYSTEM) failed")?;
+            AllocateAndInitializeSid(
+                &SECURITY_NT_AUTHORITY,
+                2,
+                0x0000_0020,
+                0x0000_0221,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut users_sid,
+            )
+            .context("AllocateAndInitializeSid(Users) failed")?;
+        }
+        let admin_owned = OwnedSid(admin_sid);
+        let system_owned = OwnedSid(system_sid);
+        let users_owned = OwnedSid(users_sid);
+        let entries = [
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: full_access_mask,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: PWSTR(admin_owned.0 .0.cast::<u16>()),
+                    ..Default::default()
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: full_access_mask,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: PWSTR(system_owned.0 .0.cast::<u16>()),
+                    ..Default::default()
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: users_read_mask,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: PWSTR(users_owned.0 .0.cast::<u16>()),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        Self::from_entries(
+            &entries,
+            vec![admin_owned, system_owned, users_owned],
+            Vec::new(),
+        )
+    }
+
     pub fn verify_admins_or_system_owner(path: &Path) -> Result<()> {
         let wide = encode_wide_path(path);
         let mut owner_sid = PSID::default();
@@ -333,6 +432,35 @@ impl SecurityDescriptor {
     pub fn enforce_admins_and_system_dir(path: &Path, access_mask: u32) -> Result<()> {
         Self::verify_admins_or_system_owner(path)?;
         let sd = Self::admins_and_system_only(access_mask)?;
+        let wide = encode_wide_path(path);
+        let err = unsafe {
+            SetNamedSecurityInfoW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(sd._acl.0),
+                None,
+            )
+        };
+        if err.0 != 0 {
+            bail!(
+                "SetNamedSecurityInfoW failed for {} ({})",
+                path.display(),
+                err.0
+            );
+        }
+        Ok(())
+    }
+
+    pub fn enforce_admins_system_and_users_read_dir(
+        path: &Path,
+        full_access_mask: u32,
+        users_read_mask: u32,
+    ) -> Result<()> {
+        Self::verify_admins_or_system_owner(path)?;
+        let sd = Self::admins_system_and_users_read(full_access_mask, users_read_mask)?;
         let wide = encode_wide_path(path);
         let err = unsafe {
             SetNamedSecurityInfoW(

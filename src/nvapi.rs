@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::mem::{size_of, transmute};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -32,6 +32,7 @@ struct SavedScalingConfig {
 
 #[derive(Deserialize, Serialize)]
 struct ScalingRestoreTaskResult {
+    request_id: String,
     restarted_adapter: bool,
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,14 +42,39 @@ struct ScalingRestoreTaskResult {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum ScalingHelperRequest {
-    Capture { hardware_ids: Vec<String> },
-    Restore,
+    Capture {
+        request_id: String,
+        hardware_ids: Vec<String>,
+    },
+    Restore {
+        request_id: String,
+        saved: Vec<SavedScalingConfig>,
+        force_restart: bool,
+    },
+}
+
+impl ScalingHelperRequest {
+    fn request_id(&self) -> &str {
+        match self {
+            Self::Capture { request_id, .. } | Self::Restore { request_id, .. } => request_id,
+        }
+    }
 }
 
 static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
 static SAVED_DISPLAY_MODES: OnceLock<Mutex<Vec<SavedDisplayMode>>> = OnceLock::new();
 static LAST_SCALING_RESTORE_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static SCALING_HELPER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn scaling_helper_request_id() -> String {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = SCALING_HELPER_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{time}-{counter}", std::process::id())
+}
 
 fn saved_modes_store() -> &'static Mutex<Vec<SavedDisplayMode>> {
     SAVED_DISPLAY_MODES.get_or_init(|| Mutex::new(Vec::new()))
@@ -79,6 +105,7 @@ const DISPLAY_DATABASE_KEY: &str =
 const DISPLAY_DATABASE_PREFIX: &str =
     r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\nvlddmkm\State\DisplayDatabase\";
 const NO_WINDOW: u32 = 0x0800_0000;
+const MAX_SCALING_HELPER_REQUEST_BYTES: u64 = 1024 * 1024;
 
 fn reg_exe() -> std::path::PathBuf {
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -212,6 +239,7 @@ fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
     if hardware_ids.is_empty() {
         bail!("could not identify connected NVIDIA displays for scaling-state backup");
     }
+    ensure_surround_inactive()?;
     let saved = if crate::sys::is_elevated() {
         snapshot_scaling_config_elevated(&hardware_ids)?
     } else {
@@ -221,12 +249,11 @@ fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
             );
         }
         request_scaling_helper(ScalingHelperRequest::Capture {
+            request_id: scaling_helper_request_id(),
             hardware_ids: hardware_ids.clone(),
         })?
         .captured_scaling_config
-        .ok_or_else(|| {
-            anyhow!("elevated NVIDIA scaling capture completed without returning a snapshot")
-        })?
+        .ok_or_else(|| anyhow!("elevated NVIDIA scaling capture returned no snapshot"))?
     };
     validate_scaling_config_for_hardware_ids(&saved, &hardware_ids)?;
     crate::config::write_atomic(&path, &serde_json::to_vec(&saved)?)?;
@@ -246,18 +273,6 @@ fn snapshot_scaling_config_elevated(hardware_ids: &[String]) -> Result<Vec<Saved
         })
     {
         bail!("invalid connected NVIDIA display hardware ID in scaling capture request");
-    }
-    let path = saved_scaling_config_path()
-        .ok_or_else(|| anyhow!("could not locate Sim Display configuration directory"))?;
-    if path.exists() {
-        bail!(
-            "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
-            path.display()
-        );
-    }
-    let nv = NvApiSession::open()?;
-    if nv.enum_grids()?.iter().any(|grid| grid.display_count > 1) {
-        bail!("refusing to capture NVIDIA scaling while Surround is active");
     }
     let saved = read_scaling_config_values(hardware_ids)?;
     if saved.is_empty() {
@@ -290,73 +305,17 @@ fn validate_scaling_config_for_hardware_ids(
     validate_scaling_config_entries(saved)
 }
 
-/// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
-/// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
-pub fn restore_scaling_config() -> Result<bool> {
-    if !has_scaling_config_snapshot() {
-        return Ok(false);
+fn ensure_surround_inactive() -> Result<()> {
+    let nv = NvApiSession::open()?;
+    if nv.enum_grids()?.iter().any(|grid| grid.display_count > 1) {
+        bail!("refusing NVIDIA scaling recovery while Surround is active");
     }
-    if crate::sys::is_elevated() {
-        return restore_scaling_config_elevated();
-    }
-    let result = request_scaling_helper(ScalingHelperRequest::Restore)?;
-    Ok(result.restarted_adapter)
-}
-
-fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
-    let response = crate::sys::run_scaling_helper_task(&serde_json::to_vec(&request)?)?;
-    let result: ScalingRestoreTaskResult = serde_json::from_str(&response)
-        .map_err(|e| anyhow!("invalid automatic scaling recovery result: {e}"))?;
-    if let Some(error) = result.error {
-        bail!("automatic NVIDIA scaling helper failed: {error}");
-    }
-    Ok(result)
-}
-
-pub fn run_scaling_helper() -> Result<()> {
-    let result = match run_scaling_helper_operation() {
-        Ok(result) => result,
-        Err(e) => ScalingRestoreTaskResult {
-            restarted_adapter: false,
-            error: Some(format!("{e:#}")),
-            captured_scaling_config: None,
-        },
-    };
-    let path = crate::sys::scaling_restore_task_result_path()?;
-    crate::config::write_atomic(&path, &serde_json::to_vec(&result)?)?;
     Ok(())
 }
 
-fn run_scaling_helper_operation() -> Result<ScalingRestoreTaskResult> {
-    if !crate::sys::is_elevated() {
-        bail!("administrator privileges are required for NVIDIA scaling recovery");
-    }
-    let request_path = crate::sys::scaling_restore_task_request_path()?;
-    let request_bytes = std::fs::read(&request_path)
-        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
-    let request: ScalingHelperRequest = serde_json::from_slice(&request_bytes)
-        .map_err(|e| anyhow!("invalid NVIDIA scaling helper request: {e}"))?;
-    match request {
-        ScalingHelperRequest::Capture { hardware_ids } => {
-            let captured_scaling_config = snapshot_scaling_config_elevated(&hardware_ids)?;
-            Ok(ScalingRestoreTaskResult {
-                restarted_adapter: false,
-                error: None,
-                captured_scaling_config: Some(captured_scaling_config),
-            })
-        }
-        ScalingHelperRequest::Restore => Ok(ScalingRestoreTaskResult {
-            restarted_adapter: restore_scaling_config_elevated()?,
-            error: None,
-            captured_scaling_config: None,
-        }),
-    }
-}
-
-fn restore_scaling_config_elevated() -> Result<bool> {
-    if !crate::sys::is_elevated() {
-        bail!("administrator privileges are required to restore NVIDIA scaling");
-    }
+/// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
+/// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
+pub fn restore_scaling_config() -> Result<bool> {
     let Some(path) = saved_scaling_config_path() else {
         return Ok(false);
     };
@@ -372,10 +331,130 @@ fn restore_scaling_config_elevated() -> Result<bool> {
         return Ok(false);
     }
     validate_scaling_config_entries(&saved)?;
-    let nv = NvApiSession::open()?;
-    if nv.enum_grids()?.iter().any(|grid| grid.display_count > 1) {
-        bail!("refusing to restore NVIDIA scaling while Surround is active");
+    ensure_surround_inactive()?;
+    let legacy_pending = scaling_restore_pending_path().is_some_and(|path| path.exists());
+    if crate::sys::is_elevated() && !crate::sys::scaling_restore_task_installed() {
+        let restarted = restore_scaling_config_entries_elevated(
+            &saved,
+            &scaling_restore_pending_path()
+                .ok_or_else(|| anyhow!("could not locate NVIDIA scaling recovery state"))?,
+            false,
+        )?;
+        std::fs::remove_file(path)?;
+        return Ok(restarted);
     }
+    let result = request_scaling_helper(ScalingHelperRequest::Restore {
+        request_id: scaling_helper_request_id(),
+        saved,
+        force_restart: legacy_pending,
+    })?;
+    if let Some(pending_path) = scaling_restore_pending_path() {
+        match std::fs::remove_file(pending_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("could not clear the previous NVIDIA scaling restart marker: {e}"),
+        }
+    }
+    std::fs::remove_file(path)?;
+    Ok(result.restarted_adapter)
+}
+
+fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
+    let request_id = request.request_id().to_string();
+    let response = crate::sys::run_scaling_helper_task(&serde_json::to_vec(&request)?)?;
+    let result: ScalingRestoreTaskResult = serde_json::from_str(&response)
+        .map_err(|e| anyhow!("invalid automatic scaling recovery result: {e}"))?;
+    if result.request_id != request_id {
+        bail!("automatic NVIDIA scaling helper returned a stale result");
+    }
+    if let Some(error) = result.error {
+        bail!("automatic NVIDIA scaling helper failed: {error}");
+    }
+    Ok(result)
+}
+
+pub fn run_scaling_helper(request_path: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+
+    let request_file = std::fs::File::open(request_path)
+        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
+    let mut request_bytes = Vec::new();
+    request_file
+        .take(MAX_SCALING_HELPER_REQUEST_BYTES + 1)
+        .read_to_end(&mut request_bytes)
+        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
+    if request_bytes.len() as u64 > MAX_SCALING_HELPER_REQUEST_BYTES {
+        bail!("NVIDIA scaling helper request is too large");
+    }
+    let request: ScalingHelperRequest = serde_json::from_slice(&request_bytes)
+        .map_err(|e| anyhow!("invalid NVIDIA scaling helper request: {e}"))?;
+    let request_id = request.request_id().to_string();
+    let result = match run_scaling_helper_operation(request) {
+        Ok(mut result) => {
+            result.request_id = request_id;
+            result
+        }
+        Err(e) => ScalingRestoreTaskResult {
+            request_id,
+            restarted_adapter: false,
+            error: Some(format!("{e:#}")),
+            captured_scaling_config: None,
+        },
+    };
+    let path = crate::sys::scaling_restore_task_result_path()?;
+    crate::config::write_atomic(&path, &serde_json::to_vec(&result)?)?;
+    Ok(())
+}
+
+fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
+    if !crate::sys::is_elevated() {
+        bail!("administrator privileges are required for NVIDIA scaling recovery");
+    }
+    match request {
+        ScalingHelperRequest::Capture {
+            request_id,
+            hardware_ids,
+        } => {
+            let captured_scaling_config = snapshot_scaling_config_elevated(&hardware_ids)?;
+            Ok(ScalingRestoreTaskResult {
+                request_id,
+                restarted_adapter: false,
+                error: None,
+                captured_scaling_config: Some(captured_scaling_config),
+            })
+        }
+        ScalingHelperRequest::Restore {
+            request_id,
+            saved,
+            force_restart,
+        } => {
+            let pending_path = crate::sys::scaling_restore_task_pending_path()?;
+            Ok(ScalingRestoreTaskResult {
+                request_id,
+                restarted_adapter: restore_scaling_config_entries_elevated(
+                    &saved,
+                    &pending_path,
+                    force_restart,
+                )?,
+                error: None,
+                captured_scaling_config: None,
+            })
+        }
+    }
+}
+
+fn restore_scaling_config_entries_elevated(
+    saved: &[SavedScalingConfig],
+    pending_path: &std::path::Path,
+    force_restart: bool,
+) -> Result<bool> {
+    if !crate::sys::is_elevated() {
+        bail!("administrator privileges are required to restore NVIDIA scaling");
+    }
+    if saved.is_empty() {
+        return Ok(false);
+    }
+    validate_scaling_config_entries(saved)?;
 
     let all_hardware_ids: Vec<String> = saved
         .iter()
@@ -398,15 +477,12 @@ fn restore_scaling_config_elevated() -> Result<bool> {
             changed.push(entry);
         }
     }
-    let pending_path = scaling_restore_pending_path()
-        .ok_or_else(|| anyhow!("could not locate NVIDIA scaling recovery state"))?;
-    if changed.is_empty() && !pending_path.exists() {
-        std::fs::remove_file(path)?;
+    if changed.is_empty() && !pending_path.exists() && !force_restart {
         return Ok(false);
     }
 
     if !pending_path.exists() {
-        crate::config::write_atomic(&pending_path, b"restart required")?;
+        crate::config::write_atomic(pending_path, b"restart required")?;
     }
     for entry in changed {
         let hex = entry
@@ -453,12 +529,11 @@ fn restore_scaling_config_elevated() -> Result<bool> {
             );
         }
     }
-    match std::fs::remove_file(&pending_path) {
+    match std::fs::remove_file(pending_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => bail!("could not clear NVIDIA scaling restart marker: {e}"),
     }
-    std::fs::remove_file(path)?;
     Ok(true)
 }
 
@@ -1602,22 +1677,39 @@ mod tests {
     #[test]
     fn scaling_helper_request_round_trips_capture_and_restore_operations() {
         let capture = ScalingHelperRequest::Capture {
+            request_id: "capture-1".into(),
             hardware_ids: vec!["AUS271D".into(), "AOCB4922".into()],
         };
         let capture_json = serde_json::to_string(&capture).unwrap();
         assert_eq!(
             capture_json,
-            r#"{"operation":"capture","hardware_ids":["AUS271D","AOCB4922"]}"#
+            r#"{"operation":"capture","request_id":"capture-1","hardware_ids":["AUS271D","AOCB4922"]}"#
         );
         assert!(matches!(
             serde_json::from_str::<ScalingHelperRequest>(&capture_json).unwrap(),
-            ScalingHelperRequest::Capture { hardware_ids } if hardware_ids.len() == 2
+            ScalingHelperRequest::Capture { request_id, hardware_ids }
+                if request_id == "capture-1" && hardware_ids.len() == 2
         ));
-        let restore = serde_json::to_string(&ScalingHelperRequest::Restore).unwrap();
-        assert_eq!(restore, r#"{"operation":"restore"}"#);
+        let restore_request = ScalingHelperRequest::Restore {
+            request_id: "restore-2".into(),
+            saved: vec![SavedScalingConfig {
+                key: "AUS271D_18_07EA_FA".into(),
+                data: vec![0xdb, 0x01],
+            }],
+            force_restart: true,
+        };
+        let restore = serde_json::to_string(&restore_request).unwrap();
+        assert_eq!(
+            restore,
+            r#"{"operation":"restore","request_id":"restore-2","saved":[{"key":"AUS271D_18_07EA_FA","data":[219,1]}],"force_restart":true}"#
+        );
         assert!(matches!(
             serde_json::from_str::<ScalingHelperRequest>(&restore).unwrap(),
-            ScalingHelperRequest::Restore
+            ScalingHelperRequest::Restore {
+                request_id,
+                saved,
+                force_restart,
+            } if request_id == "restore-2" && saved.len() == 1 && force_restart
         ));
     }
 
