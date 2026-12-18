@@ -540,36 +540,36 @@ impl eframe::App for App {
         }
 
         let sr = ctx.content_rect();
-        if self.scaling_restore_task_setup_pending {
-            if self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(500) {
-                self.last_scaling_restore_task_check = Instant::now();
-                self.scaling_restore_task_ready = sys::scaling_restore_task_installed();
-                if self.scaling_restore_task_ready {
-                    self.scaling_restore_task_setup_pending = false;
-                    self.scaling_restore_task_setup_started = None;
-                    self.surround_feedback = Some((
-                        true,
-                        i18n::text(
-                            self.cached_cfg.language,
-                            "Automatic scaling recovery is set up.",
-                        )
-                        .to_string(),
-                    ));
-                } else if self
-                    .scaling_restore_task_setup_started
-                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(90))
-                {
-                    self.scaling_restore_task_setup_pending = false;
-                    self.scaling_restore_task_setup_started = None;
-                    self.surround_feedback = Some((
-                        false,
-                        i18n::text(
-                            self.cached_cfg.language,
-                            "Automatic scaling recovery setup did not complete.",
-                        )
-                        .to_string(),
-                    ));
-                }
+        if self.scaling_restore_task_setup_pending
+            && self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(500)
+        {
+            self.last_scaling_restore_task_check = Instant::now();
+            self.scaling_restore_task_ready = sys::scaling_restore_task_installed();
+            if self.scaling_restore_task_ready {
+                self.scaling_restore_task_setup_pending = false;
+                self.scaling_restore_task_setup_started = None;
+                self.surround_feedback = Some((
+                    true,
+                    i18n::text(
+                        self.cached_cfg.language,
+                        "Automatic scaling recovery is set up.",
+                    )
+                    .to_string(),
+                ));
+            } else if self
+                .scaling_restore_task_setup_started
+                .is_some_and(|started| started.elapsed() >= Duration::from_secs(90))
+            {
+                self.scaling_restore_task_setup_pending = false;
+                self.scaling_restore_task_setup_started = None;
+                self.surround_feedback = Some((
+                    false,
+                    i18n::text(
+                        self.cached_cfg.language,
+                        "Automatic scaling recovery setup did not complete.",
+                    )
+                    .to_string(),
+                ));
             }
         }
         let ppp = ctx.pixels_per_point();
