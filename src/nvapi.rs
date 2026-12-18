@@ -4,8 +4,11 @@
 //! or startup cost.
 
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CString};
 use std::mem::{size_of, transmute};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{s, w};
@@ -19,6 +22,18 @@ struct SavedDisplayMode {
     height: u32,
     freq: u32,
     scaling: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct SavedScalingConfig {
+    key: String,
+    data: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ScalingRestoreTaskResult {
+    restarted_adapter: bool,
+    error: Option<String>,
 }
 
 static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
@@ -36,6 +51,321 @@ fn saved_modes_path() -> Option<std::path::PathBuf> {
     crate::config::dir()
         .ok()
         .map(|dir| dir.join("nvapi-scaling.txt"))
+}
+
+fn saved_scaling_config_path() -> Option<std::path::PathBuf> {
+    crate::config::dir()
+        .ok()
+        .map(|dir| dir.join("nvapi-scaling-config.json"))
+}
+
+fn scaling_restore_pending_path() -> Option<std::path::PathBuf> {
+    crate::config::dir()
+        .ok()
+        .map(|dir| dir.join("nvapi-scaling-restart-pending"))
+}
+
+const DISPLAY_DATABASE_KEY: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\State\DisplayDatabase";
+const DISPLAY_DATABASE_PREFIX: &str =
+    r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\nvlddmkm\State\DisplayDatabase\";
+const NO_WINDOW: u32 = 0x0800_0000;
+
+fn reg_exe() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let path = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("reg.exe");
+        if path.is_file() {
+            return path;
+        }
+    }
+    std::path::PathBuf::from("reg.exe")
+}
+
+fn monitor_registry_hardware_id(device_path: &str) -> Option<&str> {
+    let mut parts = device_path.trim_start_matches(r"\\?\").split('#');
+    (parts.next()?.eq_ignore_ascii_case("DISPLAY"))
+        .then(|| parts.next())
+        .flatten()
+}
+
+fn read_scaling_config_values(
+    hardware_ids: &[String],
+) -> Result<Vec<SavedScalingConfig>> {
+    let output = Command::new(reg_exe())
+        .args(["query", DISPLAY_DATABASE_KEY, "/s", "/v", "ScalingConfig"])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|e| anyhow!("could not query NVIDIA scaling registry values: {e}"))?;
+    if !output.status.success() {
+        bail!(
+            "could not query NVIDIA scaling registry values: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    parse_scaling_config_values(&String::from_utf8_lossy(&output.stdout), hardware_ids)
+}
+
+fn parse_scaling_config_values(
+    text: &str,
+    hardware_ids: &[String],
+) -> Result<Vec<SavedScalingConfig>> {
+    let mut current_key: Option<String> = None;
+    let mut saved = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(relative) = line.strip_prefix(DISPLAY_DATABASE_PREFIX) {
+            current_key = Some(relative.to_string());
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if !fields
+            .next()
+            .is_some_and(|field| field.eq_ignore_ascii_case("ScalingConfig"))
+            || !fields
+                .next()
+                .is_some_and(|field| field.eq_ignore_ascii_case("REG_BINARY"))
+        {
+            continue;
+        }
+        let Some(key) = current_key.as_ref() else {
+            continue;
+        };
+        let Some(hardware_id) = key.split('\\').next() else {
+            continue;
+        };
+        if !hardware_ids.iter().any(|id| {
+            hardware_id
+                .get(..id.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(id))
+        }) {
+            continue;
+        }
+        let hex: String = fields.collect();
+        if hex.is_empty() || hex.len() % 2 != 0 {
+            bail!("invalid ScalingConfig registry value for {key}");
+        }
+        let data = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow!("invalid ScalingConfig registry value for {key}: {e}"))?;
+        saved.push(SavedScalingConfig {
+            key: key.clone(),
+            data,
+        });
+    }
+    saved.sort_by(|a, b| a.key.cmp(&b.key));
+    saved.dedup_by(|a, b| a.key.eq_ignore_ascii_case(&b.key));
+    Ok(saved)
+}
+
+fn validate_scaling_config_entries(saved: &[SavedScalingConfig]) -> Result<()> {
+    if saved.is_empty() {
+        bail!("NVIDIA scaling recovery snapshot contains no values");
+    }
+    for entry in saved {
+        if entry.key.is_empty()
+            || entry.key.len() > 255
+            || !entry
+                .key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || entry.data.is_empty()
+            || entry.data.len() > 256
+        {
+            bail!("invalid NVIDIA scaling recovery entry '{}'", entry.key);
+        }
+    }
+    Ok(())
+}
+
+pub fn has_scaling_config_snapshot() -> bool {
+    saved_scaling_config_path().is_some_and(|path| path.is_file())
+}
+
+fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
+    if !crate::sys::is_elevated() && !crate::sys::scaling_restore_task_installed() {
+        bail!(
+            "set up automatic scaling recovery once in the Surround settings before enabling Surround"
+        );
+    }
+    let path = saved_scaling_config_path()
+        .ok_or_else(|| anyhow!("could not locate Sim Display configuration directory"))?;
+    if path.exists() {
+        bail!(
+            "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+            path.display()
+        );
+    }
+    let mut hardware_ids: Vec<String> = device_paths
+        .iter()
+        .filter_map(|path| monitor_registry_hardware_id(path))
+        .map(str::to_string)
+        .collect();
+    hardware_ids.sort_unstable();
+    hardware_ids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    if hardware_ids.is_empty() {
+        bail!("could not identify connected NVIDIA displays for scaling-state backup");
+    }
+    let saved = read_scaling_config_values(&hardware_ids)?;
+    if saved.is_empty() {
+        bail!(
+            "NVIDIA ScalingConfig values were not found for connected monitors; refusing to enable Surround without a scaling recovery snapshot"
+        );
+    }
+    validate_scaling_config_entries(&saved)?;
+    let data = serde_json::to_vec(&saved)?;
+    crate::config::write_atomic(&path, &data)?;
+    Ok(())
+}
+
+/// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
+/// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
+pub fn restore_scaling_config() -> Result<bool> {
+    if !has_scaling_config_snapshot() {
+        return Ok(false);
+    }
+    if crate::sys::is_elevated() {
+        return restore_scaling_config_elevated();
+    }
+    let result = crate::sys::run_scaling_restore_task()?;
+    let result: ScalingRestoreTaskResult = serde_json::from_str(&result)
+        .map_err(|e| anyhow!("invalid automatic scaling recovery result: {e}"))?;
+    if let Some(error) = result.error {
+        bail!("automatic scaling recovery failed: {error}");
+    }
+    Ok(result.restarted_adapter)
+}
+
+pub fn run_scaling_restore_helper() -> Result<()> {
+    let result = match restore_scaling_config_elevated() {
+        Ok(restarted_adapter) => ScalingRestoreTaskResult {
+            restarted_adapter,
+            error: None,
+        },
+        Err(e) => ScalingRestoreTaskResult {
+            restarted_adapter: false,
+            error: Some(format!("{e:#}")),
+        },
+    };
+    let path = crate::sys::scaling_restore_task_result_path()?;
+    crate::config::write_atomic(&path, &serde_json::to_vec(&result)?)?;
+    Ok(())
+}
+
+fn restore_scaling_config_elevated() -> Result<bool> {
+    if !crate::sys::is_elevated() {
+        bail!("administrator privileges are required to restore NVIDIA scaling");
+    }
+    let Some(path) = saved_scaling_config_path() else {
+        return Ok(false);
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => bail!("could not read NVIDIA scaling recovery snapshot: {e}"),
+    };
+    let saved: Vec<SavedScalingConfig> = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("invalid NVIDIA scaling recovery snapshot: {e}"))?;
+    if saved.is_empty() {
+        std::fs::remove_file(path)?;
+        return Ok(false);
+    }
+    validate_scaling_config_entries(&saved)?;
+    let nv = NvApiSession::open()?;
+    if nv
+        .enum_grids()?
+        .iter()
+        .any(|grid| grid.display_count > 1)
+    {
+        bail!("refusing to restore NVIDIA scaling while Surround is active");
+    }
+
+    let all_hardware_ids: Vec<String> = saved
+        .iter()
+        .filter_map(|entry| entry.key.split('\\').next())
+        .map(str::to_string)
+        .collect();
+    let current = read_scaling_config_values(&all_hardware_ids)?;
+    let mut changed = Vec::new();
+    for entry in &saved {
+        let Some(current_entry) = current
+            .iter()
+            .find(|current_entry| current_entry.key.eq_ignore_ascii_case(&entry.key))
+        else {
+            bail!(
+                "NVIDIA scaling registry entry '{}' disappeared; recovery snapshot retained",
+                entry.key
+            );
+        };
+        if current_entry.data != entry.data {
+            changed.push(entry);
+        }
+    }
+    let pending_path = scaling_restore_pending_path()
+        .ok_or_else(|| anyhow!("could not locate NVIDIA scaling recovery state"))?;
+    if changed.is_empty() && !pending_path.exists() {
+        std::fs::remove_file(path)?;
+        return Ok(false);
+    }
+
+    if !pending_path.exists() {
+        crate::config::write_atomic(&pending_path, b"restart required")?;
+    }
+    for entry in changed {
+        let hex = entry
+            .data
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<String>();
+        let key = format!(r"{DISPLAY_DATABASE_KEY}\{}", entry.key);
+        let output = Command::new(reg_exe())
+            .args([
+                "add",
+                &key,
+                "/v",
+                "ScalingConfig",
+                "/t",
+                "REG_BINARY",
+                "/d",
+                &hex,
+                "/f",
+            ])
+            .creation_flags(NO_WINDOW)
+            .output()
+            .map_err(|e| anyhow!("could not restore NVIDIA scaling registry value: {e}"))?;
+        if !output.status.success() {
+            bail!(
+                "could not restore NVIDIA scaling registry value '{}': {}",
+                entry.key,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+
+    crate::edid::restart_nvidia_display_adapters()?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let restored = read_scaling_config_values(&all_hardware_ids)?;
+    for entry in &saved {
+        if !restored.iter().any(|actual| {
+            actual.key.eq_ignore_ascii_case(&entry.key) && actual.data == entry.data
+        }) {
+            bail!(
+                "NVIDIA scaling registry value '{}' did not remain restored after adapter restart; recovery snapshot retained",
+                entry.key
+            );
+        }
+    }
+    match std::fs::remove_file(&pending_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("could not clear NVIDIA scaling restart marker: {e}"),
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
 }
 
 fn serialize_saved_modes(modes: &[SavedDisplayMode]) -> String {
@@ -66,6 +396,14 @@ fn parse_saved_modes(text: &str) -> Vec<SavedDisplayMode> {
                 scaling,
             })
         })
+        .collect()
+}
+
+fn missing_scaling_display_ids(wanted: &[(u32, u32)], present: &[u32]) -> Vec<u32> {
+    wanted
+        .iter()
+        .filter(|(display_id, _)| !present.contains(display_id))
+        .map(|(display_id, _)| *display_id)
         .collect()
 }
 
@@ -569,7 +907,7 @@ impl NvApiSession {
         })
     }
 
-    fn snapshot_display_modes(&self) {
+    fn snapshot_display_modes(&self) -> Result<()> {
         if LAST_SCALING_RESTORE_FAILED.load(Ordering::Relaxed)
             && !saved_modes_store()
                 .lock()
@@ -577,7 +915,7 @@ impl NvApiSession {
                 .is_empty()
         {
             // Keep the earlier pre-Surround snapshot instead of recording a stuck GPU-scaling state.
-            return;
+            return Ok(());
         }
         // Never overwrite the pre-Surround snapshot with a combined Surround topology's
         // forced GPU-scaling state (e.g. if Enable Surround is triggered twice).
@@ -586,10 +924,13 @@ impl NvApiSession {
             .map(|grids| grids.iter().any(|g| g.display_count > 1))
             .unwrap_or(false)
         {
-            return;
+            return Ok(());
         }
+        let monitors = crate::display::capture()?;
+        let device_paths: Vec<String> = monitors.iter().map(|m| m.device_path.clone()).collect();
+        snapshot_scaling_config(&device_paths)?;
         let Ok(cfg) = self.read_display_config() else {
-            return;
+            return Ok(());
         };
         let mut entries = Vec::new();
         for (i, (targets, details)) in cfg
@@ -622,6 +963,7 @@ impl NvApiSession {
                 .unwrap_or_else(|e| e.into_inner()) = entries.clone();
             store_saved_modes(&entries);
         }
+        Ok(())
     }
 
     fn set_grids(&self, grids: &[NvMosaicGridTopoV2]) -> Result<()> {
@@ -731,7 +1073,7 @@ pub fn enable_surround(
 
     // Remember each monitor's pre-Surround native mode and NV_SCALING (Display vs GPU scaling)
     // so exiting Surround restores native modes and Display scaling ("Megjelenítő") cleanly.
-    nv.snapshot_display_modes();
+    nv.snapshot_display_modes()?;
 
     let mut grid = NvMosaicGridTopoV2 {
         rows: 1,
@@ -922,22 +1264,37 @@ pub fn disable_surround() -> Result<bool> {
     )
 }
 
-/// Wait up to `timeout` using a single NVAPI session until Surround reports inactive
-/// and Windows `QueryDisplayConfig` succeeds cleanly.
-pub fn wait_until_surround_inactive(timeout: std::time::Duration) {
+/// Wait until NVAPI reports Surround inactive and Windows `QueryDisplayConfig` succeeds.
+/// Returns an error rather than allowing scaling restoration to run on an unconfirmed topology.
+pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    let nv = NvApiSession::open().ok();
-    while std::time::Instant::now() < deadline {
-        let still_surround = nv
-            .as_ref()
-            .and_then(|s| s.enum_grids().ok())
-            .is_some_and(|grids| grids.iter().any(|g| g.display_count > 1));
-        if !still_surround && crate::display::capture().is_ok() {
+    std::thread::sleep(timeout.min(std::time::Duration::from_millis(800)));
+    let nv = NvApiSession::open()?;
+    let mut last_error = None;
+
+    loop {
+        match nv.enum_grids() {
+            Ok(grids) if grids.iter().any(|g| g.display_count > 1) => last_error = None,
+            Ok(_) => match crate::display::capture() {
+                Ok(_) => return Ok(()),
+                Err(e) => last_error = Some(format!("Windows display query failed: {e:#}")),
+            },
+            Err(e) => last_error = Some(format!("NVAPI grid enumeration failed: {e:#}")),
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(
+            std::time::Duration::from_millis(250).min(deadline.saturating_duration_since(now)),
+        );
     }
+
+    if let Some(error) = last_error {
+        bail!("timed out waiting for NVIDIA Surround to become inactive ({error})");
+    }
+    bail!("timed out waiting for NVIDIA Surround to become inactive")
 }
 
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
@@ -1012,6 +1369,24 @@ pub fn restore_display_scaling() -> Result<bool> {
 
     let try_write = |sanitize: bool, zero_source: bool, strip_source_mode: bool| -> Result<bool> {
         let mut cfg = nv.read_display_config()?;
+        let target_ids: Vec<u32> = cfg
+            .target_vecs
+            .iter()
+            .flatten()
+            .map(|target| target.display_id)
+            .collect();
+        let missing = missing_scaling_display_ids(&wanted, &target_ids);
+        if !missing.is_empty() {
+            bail!(
+                "saved scaling displays are missing from the current display config ({})",
+                missing
+                    .iter()
+                    .map(|display_id| display_id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+
         let mut changed = false;
         for (targets, details) in cfg.target_vecs.iter_mut().zip(cfg.detail_vecs.iter_mut()) {
             for (t, d) in targets.iter_mut().zip(details.iter_mut()) {
@@ -1104,11 +1479,14 @@ pub fn restore_display_scaling() -> Result<bool> {
                 }
                 Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
             },
-            Ok(false) => {
-                LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
-                clear_saved_modes();
-                return Ok(false);
-            }
+            Ok(false) => match verify(name) {
+                Ok(()) => {
+                    LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
+                    clear_saved_modes();
+                    return Ok(false);
+                }
+                Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
+            },
             Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
         }
     }
@@ -1122,6 +1500,50 @@ pub fn restore_display_scaling() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_config_parser_matches_connected_hardware_ids() {
+        let output = concat!(
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\State\\DisplayDatabase\\AUS271DW6LMAS030323_18_07EA_FA\n",
+            "    ScalingConfig    REG_BINARY    DB0200001000000000010100EF000000\n\n",
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\State\\DisplayDatabase\\AOCB4922S5S6HA012772_19_07EA_01\n",
+            "    ScalingConfig    REG_BINARY    DB0200001000000000010000EE000000\n",
+        );
+        let ids = vec!["AUS271D".to_string()];
+        let parsed = parse_scaling_config_values(output, &ids).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].key, "AUS271DW6LMAS030323_18_07EA_FA");
+        assert_eq!(
+            parsed[0].data.as_slice(),
+            &[
+                0xDB, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0xEF,
+                0x00, 0x00, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn monitor_registry_hardware_id_comes_from_display_device_path() {
+        assert_eq!(
+            monitor_registry_hardware_id(r"\\?\DISPLAY#AUS271DW6LMAS030323#5&1234&0&UID4352"),
+            Some("AUS271DW6LMAS030323")
+        );
+        assert_eq!(monitor_registry_hardware_id(r"\\?\OTHER#DISPLAY#id"), None);
+    }
+
+    #[test]
+    fn scaling_config_validation_rejects_registry_path_components() {
+        assert!(validate_scaling_config_entries(&[SavedScalingConfig {
+            key: "AUS271D_18_07EA_FA".into(),
+            data: vec![0xDB; 16],
+        }])
+        .is_ok());
+        assert!(validate_scaling_config_entries(&[SavedScalingConfig {
+            key: r"..\Run".into(),
+            data: vec![0xDB; 16],
+        }])
+        .is_err());
+    }
 
     #[test]
     fn saved_display_modes_round_trip() {
@@ -1159,5 +1581,12 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].display_id, 42);
         assert_eq!(parsed[0].scaling, 7);
+    }
+
+    #[test]
+    fn missing_scaling_display_ids_only_returns_unmatched_ids() {
+        let wanted = [(10, 1), (20, 6), (30, 7)];
+        assert_eq!(missing_scaling_display_ids(&wanted, &[10, 30]), vec![20]);
+        assert!(missing_scaling_display_ids(&wanted, &[10, 20, 30]).is_empty());
     }
 }

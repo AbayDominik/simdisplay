@@ -32,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WINDOW_TITLE: &str = "Sim Display";
 pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
+const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
+// Bump when the protected helper needs refreshing after a behavior/protocol change.
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "1";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("SimDisplay");
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -88,6 +91,19 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
         bail!("ShellExecute failed (code {code})");
     }
     Ok(())
+}
+
+pub fn show_error_dialog(message: &str) {
+    let title = wide(WINDOW_TITLE);
+    let message = wide(message);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 /// Open an exe / shortcut / URL with optional arguments.
@@ -563,6 +579,21 @@ fn run_quiet(cmd: &str, args: &[&str]) -> Result<Output> {
         .output()?)
 }
 
+fn run_schtasks(args: &[&str]) -> Result<Output> {
+    let exe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("SystemRoot environment variable is not set"))?
+        .join("System32")
+        .join("schtasks.exe");
+    if !exe.is_file() {
+        bail!("schtasks.exe was not found at {}", exe.display());
+    }
+    Ok(Command::new(exe)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()?)
+}
+
 fn ok(cmd: &str, args: &[&str]) -> bool {
     run_quiet(cmd, args)
         .map(|o| o.status.success())
@@ -636,15 +667,10 @@ fn xml_escape(s: &str) -> String {
 
 /// Elevated: scheduled task with highest privileges (starts as admin without a UAC prompt).
 /// Not elevated: normal per-user Run entry.
-fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
+fn elevated_staging_dir() -> Result<std::path::PathBuf> {
     use crate::win_acl::SecurityDescriptor;
-    use std::fmt::Write as _;
-    use std::io::Write as _;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Security::Cryptography::{
-        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-    };
     use windows::Win32::Storage::FileSystem::{
         CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
     };
@@ -683,7 +709,16 @@ fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
         bail!("staging parent became a reparse point");
     }
     SecurityDescriptor::enforce_admins_and_system_dir(&parent, FILE_ALL_ACCESS.0)?;
+    Ok(parent)
+}
 
+fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let parent = elevated_staging_dir()?;
     let mut rand = [0u8; 8];
     unsafe {
         BCryptGenRandom(None, &mut rand, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
@@ -705,6 +740,207 @@ fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
     file.write_all(utf16_bytes)?;
     file.flush()?;
     Ok(xml_path)
+}
+
+fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
+    let user_tag = format!("<UserId>{}</UserId>", xml_escape(user));
+    let task_security_descriptor = format!(
+        "O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{user_sid})"
+    );
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <SecurityDescriptor>{}</SecurityDescriptor>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers/>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      {user_tag}\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\r\n\
+    <Enabled>true</Enabled>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{}</Command>\r\n\
+      <Arguments>--restore-nvidia-scaling-helper</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        task_security_descriptor,
+        xml_escape(exe)
+    )
+}
+
+pub fn scaling_restore_task_installed() -> bool {
+    if !run_schtasks(&["/Query", "/TN", SCALING_RESTORE_TASK])
+        .is_ok_and(|output| output.status.success())
+    {
+        return false;
+    }
+    let Ok(path) = scaling_restore_task_protocol_path() else {
+        return false;
+    };
+    matches!(
+        std::fs::read_to_string(path),
+        Ok(version) if version == SCALING_RESTORE_TASK_PROTOCOL
+    )
+}
+
+pub fn request_scaling_restore_task_setup() -> Result<()> {
+    let user = current_user_name()?;
+    if is_elevated() {
+        return install_scaling_restore_task(&user);
+    }
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| anyhow!("executable path is not valid UTF-8"))?;
+    let params = format!(
+        "--setup-scaling-restore-task {}",
+        quote_win_arg(&user)
+    );
+    shell_execute(
+        "runas",
+        exe,
+        Some(&params),
+        None,
+    )
+    .map_err(|e| anyhow!("{e} (administrator setup cancelled?)"))
+}
+
+pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
+    use crate::win_acl::SecurityDescriptor;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    if !is_elevated() {
+        bail!("administrator privileges are required to install scaling recovery");
+    }
+    let elevated_user = current_user_name()?;
+    if !elevated_user.eq_ignore_ascii_case(expected_user) {
+        bail!(
+            "automatic scaling recovery must be installed with the same Windows account that runs Sim Display (current account: {elevated_user})"
+        );
+    }
+    let dir = elevated_staging_dir()?;
+    let helper = dir.join(format!(
+        "sim-display-scaling-helper-{SCALING_RESTORE_TASK_PROTOCOL}.exe"
+    ));
+    if std::fs::symlink_metadata(&helper)
+        .map(|metadata| {
+            metadata.file_type().is_symlink()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        })
+        .unwrap_or(false)
+    {
+        bail!("refusing to replace scaling helper through a reparse point");
+    }
+    if helper.exists() && SecurityDescriptor::verify_admins_or_system_owner(&helper).is_err() {
+        std::fs::remove_file(&helper)?;
+    }
+    if !helper.exists() {
+        let source = std::env::current_exe()?;
+        std::fs::copy(&source, &helper).map_err(|e| {
+            anyhow!(
+                "could not install protected scaling helper at {}: {e}",
+                helper.display()
+            )
+        })?;
+        SecurityDescriptor::set_admins_owner(&helper)?;
+    }
+    SecurityDescriptor::enforce_admins_and_system_dir(&helper, FILE_ALL_ACCESS.0)?;
+
+    let exe = helper
+        .to_str()
+        .ok_or_else(|| anyhow!("scaling helper path is not valid UTF-8"))?;
+    if exe.contains(['"', '\r', '\n', '\0']) {
+        bail!("scaling helper path contains unsafe characters");
+    }
+    let user = current_user_name()?;
+    let user_sid = SecurityDescriptor::current_user_sid_string()?;
+    let xml = scaling_restore_task_xml(exe, &user, &user_sid);
+    let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain(xml.encode_utf16())
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let xml_path = write_elevated_task_xml(&utf16_bytes)?;
+    let xml_str = xml_path.to_string_lossy().into_owned();
+    let output = run_schtasks(
+        &["/Create", "/TN", SCALING_RESTORE_TASK, "/XML", &xml_str, "/F"],
+    );
+    let _ = std::fs::remove_file(&xml_path);
+    let output = output?;
+    if !output.status.success() {
+        bail!(
+            "could not register automatic scaling recovery task: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let protocol_path = scaling_restore_task_protocol_path()?;
+    crate::config::write_atomic(
+        &protocol_path,
+        SCALING_RESTORE_TASK_PROTOCOL.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn current_user_name() -> Result<String> {
+    match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(domain), Ok(username)) if !domain.is_empty() && !username.is_empty() => {
+            Ok(format!("{domain}\\{username}"))
+        }
+        (_, Ok(username)) if !username.is_empty() => Ok(username),
+        _ => bail!("could not identify the Windows user"),
+    }
+}
+
+pub fn run_scaling_restore_task() -> Result<String> {
+    if !scaling_restore_task_installed() {
+        bail!("one-time administrator setup for automatic scaling recovery is required");
+    }
+    let result_path = scaling_restore_task_result_path()?;
+    match std::fs::remove_file(&result_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("could not clear the previous scaling recovery result: {e}"),
+    }
+    let output = run_schtasks(&["/Run", "/TN", SCALING_RESTORE_TASK])?;
+    if !output.status.success() {
+        bail!(
+            "could not start automatic scaling recovery task: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::read_to_string(&result_path) {
+            Ok(result) => return Ok(result),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("could not read scaling recovery result: {e}"),
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("timed out waiting for automatic scaling recovery task");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub(crate) fn scaling_restore_task_result_path() -> Result<std::path::PathBuf> {
+    Ok(crate::config::dir()?.join("nvapi-scaling-task-result.json"))
+}
+
+fn scaling_restore_task_protocol_path() -> Result<std::path::PathBuf> {
+    Ok(crate::config::dir()?.join("nvapi-scaling-task-protocol.txt"))
 }
 
 fn task_query_state() -> Result<bool> {
@@ -896,4 +1132,25 @@ pub fn process_matches_rule(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_restore_task_is_manual_and_uses_only_the_protected_helper() {
+        let xml = scaling_restore_task_xml(
+            r"C:\ProgramData\sim-display\sim-display-scaling-helper.exe",
+            r"MYDOMAIN\user&name",
+            "S-1-5-21-1-2-3-1000",
+        );
+        assert!(xml.contains("<Triggers/>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Arguments>--restore-nvidia-scaling-helper</Arguments>"));
+        assert!(xml.contains(r"<UserId>MYDOMAIN\user&amp;name</UserId>"));
+        assert!(xml.contains("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;S-1-5-21-1-2-3-1000)"));
+        assert!(!xml.contains("GW;;;S-1-5-21-1-2-3-1000"));
+        assert!(!xml.contains("<LogonTrigger>"));
+    }
 }

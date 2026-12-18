@@ -477,8 +477,24 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         }
         "Enable Surround now" => "Surround bekapcsolása most",
         "Exit Surround / Restore" => "Kilépés a Surroundból / Visszaállítás",
-        "Run Sim Display as Administrator (in Settings) to write or reset EDID overrides." => {
-            "Futtasd a Sim Displayt rendszergazdaként (Beállítások) az EDID felülírások írásához vagy törléséhez."
+        "EDID override changes still require administrator access." => {
+            "Az EDID-felülírások módosításához továbbra is rendszergazdai jogosultság szükséges."
+        }
+        "Set up automatic scaling recovery once to enable Surround without running Sim Display as administrator." => {
+            "Állítsd be egyszer az automatikus méretezés-visszaállítást, hogy a Surround rendszergazdai Sim Display nélkül is használható legyen."
+        }
+        "The helper runs only for a restore; it does not run or poll during gameplay." => {
+            "A segédprogram csak visszaállításkor fut; játék közben nem fut és nem kérdez le semmit."
+        }
+        "Set up once" => "Egyszeri beállítás",
+        "Approve the one-time Windows administrator prompt." => {
+            "Fogadd el az egyszeri Windows-rendszergazdai kérést."
+        }
+        "Automatic scaling recovery is set up." => {
+            "Az automatikus méretezés-visszaállítás be van állítva."
+        }
+        "Automatic scaling recovery setup did not complete." => {
+            "Az automatikus méretezés-visszaállítás beállítása nem fejeződött be."
         }
         "All monitors match — ready for NVIDIA Surround!" => {
             "Minden monitor illeszkedik – kész az NVIDIA Surroundra!"
@@ -567,6 +583,10 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "Nincs mentett elrendezés – minden kijelző bekapcsolása",
         ),
         ("all monitors on", "Minden kijelző bekapcsolva"),
+        (
+            "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
+            "Az NVIDIA kijelző/GPU méretezési beállítása visszaállítva a Surround előtti mentésből",
+        ),
         ("window rule applied", "Ablakszabály alkalmazva"),
         (
             "no window found for that process yet",
@@ -719,6 +739,14 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                     "A futó játékok ellenőrzése nem sikerült; a helyreállítási elrendezés megőrzése: ",
                 ),
                 (
+                    "could not confirm NVIDIA Surround is inactive; keeping recovery state: ",
+                    "Nem sikerült megerősíteni az NVIDIA Surround kikapcsolását; a helyreállítási állapot megőrzése: ",
+                ),
+                (
+                    "could not restore NVIDIA Display/GPU scaling selection: ",
+                    "Nem sikerült visszaállítani az NVIDIA kijelző/GPU méretezési beállítását: ",
+                ),
+                (
                     "could not check whether ",
                     "Nem sikerült ellenőrizni, hogy fut-e: ",
                 ),
@@ -808,6 +836,13 @@ mod tests {
         assert_eq!(
             log_line(Language::Hungarian, "12:34:56  detected game.exe (pid 42)"),
             "12:34:56  Észlelve: game.exe (pid 42)"
+        );
+        assert_eq!(
+            log_line(
+                Language::Hungarian,
+                "12:34:56  could not confirm NVIDIA Surround is inactive; keeping recovery state: timeout"
+            ),
+            "12:34:56  Nem sikerült megerősíteni az NVIDIA Surround kikapcsolását; a helyreállítási állapot megőrzése: timeout"
         );
         assert_eq!(
             log_line(

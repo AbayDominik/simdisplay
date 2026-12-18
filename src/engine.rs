@@ -903,14 +903,53 @@ pub fn has_valid_revert() -> bool {
 
 /// Restores NVIDIA display scaling mode. Returns `true` if a display adapter restart was performed.
 fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
+    let finish = |restarted_adapter: bool, scaling_config_restored: bool| {
+        if scaling_config_restored || !restarted_adapter {
+            return restarted_adapter;
+        }
+        match crate::nvapi::restore_scaling_config() {
+            Ok(true) => {
+                log(
+                    sh,
+                    "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
+                );
+                true
+            }
+            Ok(false) => restarted_adapter,
+            Err(e) => {
+                log(
+                    sh,
+                    format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
+                );
+                restarted_adapter
+            }
+        }
+    };
+    let mut restarted_adapter = false;
+    let mut scaling_config_restored = false;
+    match crate::nvapi::restore_scaling_config() {
+        Ok(true) => {
+            restarted_adapter = true;
+            scaling_config_restored = true;
+            log(
+                sh,
+                "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
+            );
+        }
+        Ok(false) => scaling_config_restored = true,
+        Err(e) => log(
+            sh,
+            format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
+        ),
+    }
     let mut last_err = None;
     for attempt in 0..3 {
         match crate::nvapi::restore_display_scaling() {
             Ok(true) => {
                 log(sh, "restored NVIDIA display scaling mode");
-                return false;
+                return finish(restarted_adapter, scaling_config_restored);
             }
-            Ok(false) => return false,
+            Ok(false) => return finish(restarted_adapter, scaling_config_restored),
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 2 {
@@ -925,21 +964,29 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
     // The driver is stuck on GPU scaling for a target (typically the EDID-overridden center
     // monitor after Surround). A display adapter restart is what clears it (same as the
     // manual "rematch EDID" workaround), so do that and retry once.
+    if restarted_adapter {
+        log(
+            sh,
+            "NVIDIA scaling mode is still stuck after restoring the saved scaling state and restarting the adapter",
+        );
+        return finish(true, scaling_config_restored);
+    }
     if !sys::is_elevated() {
         log(
             sh,
             "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
         );
-        return false;
+        return finish(false, scaling_config_restored);
     }
     log(
         sh,
         "restarting display adapter to clear stuck GPU scaling ...",
     );
-    if let Err(e) = crate::edid::restart_display_adapters() {
+    if let Err(e) = crate::edid::restart_nvidia_display_adapters() {
         log(sh, format!("display adapter restart failed: {e:#}"));
-        return false;
+        return finish(false, scaling_config_restored);
     }
+    restarted_adapter = true;
     // Let the driver re-enumerate displays before touching scaling again.
     thread::sleep(Duration::from_millis(3500));
     for attempt in 0..4 {
@@ -949,9 +996,9 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
                     sh,
                     "restored NVIDIA display scaling mode (after adapter restart)",
                 );
-                return true;
+                return finish(true, scaling_config_restored);
             }
-            Ok(false) => return true,
+            Ok(false) => return finish(true, scaling_config_restored),
             Err(e) => {
                 if attempt == 3 {
                     log(
@@ -964,7 +1011,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
             }
         }
     }
-    true
+    finish(true, scaling_config_restored)
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
@@ -976,22 +1023,34 @@ pub(crate) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
 pub fn revert(sh: &SharedRef) {
     let gen = bump_restore_generation();
     let mut exited_surround = false;
+    let mut surround_known_inactive = false;
     match crate::nvapi::disable_surround() {
         Ok(true) => {
-            exited_surround = true;
             log(sh, "exiting NVIDIA Surround...");
-            crate::nvapi::wait_until_surround_inactive(Duration::from_secs(4));
+            if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(4)) {
+                log(
+                    sh,
+                    format!(
+                        "could not confirm NVIDIA Surround is inactive; keeping recovery state: {e:#}"
+                    ),
+                );
+                return;
+            }
+            exited_surround = true;
+            surround_known_inactive = true;
             log(sh, "NVIDIA Surround disabled");
         }
-        Ok(false) => {}
+        Ok(false) => surround_known_inactive = true,
         Err(e) => {
             if crate::nvapi::is_surround_active() {
                 log(sh, format!("could not exit NVIDIA Surround: {e:#}"));
             }
         }
     }
+    let should_restore_scaling = exited_surround
+        || (surround_known_inactive && crate::nvapi::has_scaling_config_snapshot());
     let Ok(path) = config::revert_path() else {
-        if exited_surround {
+        if should_restore_scaling {
             let _ = restore_nvapi_scaling(sh);
         }
         return;
@@ -1001,7 +1060,7 @@ pub fn revert(sh: &SharedRef) {
             log(sh, "restoring previous layout...");
             match display::apply_best_effort(&rf.profile) {
                 Ok(_) => {
-                    let restarted_adapter = if exited_surround {
+                    let restarted_adapter = if should_restore_scaling {
                         restore_nvapi_scaling(sh)
                     } else {
                         false
@@ -1010,7 +1069,7 @@ pub fn revert(sh: &SharedRef) {
                         let _ = display::apply_best_effort(&rf.profile);
                     }
                     if !rf.windows.is_empty() {
-                        if exited_surround {
+                        if should_restore_scaling {
                             // Give Explorer/DWM a moment to relocate the taskbar back to the
                             // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
                             let settle_ms = if restarted_adapter { 1200 } else { 600 };
@@ -1037,7 +1096,7 @@ pub fn revert(sh: &SharedRef) {
                 }
                 Err(e) => {
                     log(sh, format!("restore failed: {e:#} (revert.json kept)"));
-                    if exited_surround {
+                    if should_restore_scaling {
                         let _ = restore_nvapi_scaling(sh);
                     }
                 }
@@ -1048,18 +1107,18 @@ pub fn revert(sh: &SharedRef) {
                 sh,
                 format!("revert.json is owned by another running Sim Display process (pid {pid})"),
             );
-            if exited_surround {
+            if should_restore_scaling {
                 let _ = restore_nvapi_scaling(sh);
             }
         }
         RevertRead::Expired | RevertRead::Missing => {
-            if exited_surround {
+            if should_restore_scaling {
                 let _ = restore_nvapi_scaling(sh);
             }
         }
         RevertRead::Unreadable => {
             log(sh, "revert.json unreadable");
-            if exited_surround {
+            if should_restore_scaling {
                 let _ = restore_nvapi_scaling(sh);
             }
         }
@@ -1842,6 +1901,9 @@ impl Engine {
         match read_revert_state(true) {
             RevertRead::Expired => {
                 remove_revert_file();
+                if crate::nvapi::has_scaling_config_snapshot() {
+                    self.recover_scaling_snapshot();
+                }
             }
             RevertRead::Valid(_) => {
                 let cfg = lock(&self.sh).cfg.clone();
@@ -1863,7 +1925,34 @@ impl Engine {
                     ),
                 }
             }
+            RevertRead::Missing if crate::nvapi::has_scaling_config_snapshot() => {
+                self.recover_scaling_snapshot();
+            }
             RevertRead::OwnedByOther(_) | RevertRead::Missing | RevertRead::Unreadable => {}
+        }
+    }
+
+    fn recover_scaling_snapshot(&mut self) {
+        let cfg = lock(&self.sh).cfg.clone();
+        match processes() {
+            Ok(processes) if has_running_enabled_rule(&cfg, &processes) => log(
+                &self.sh,
+                "an enabled game is still running; keeping the NVIDIA scaling recovery snapshot",
+            ),
+            Ok(_) => {
+                log(
+                    &self.sh,
+                    "found an NVIDIA scaling recovery snapshot from a previous session",
+                );
+                self.set_pending_confirm(None);
+                revert(&self.sh);
+            }
+            Err(e) => log(
+                &self.sh,
+                format!(
+                    "could not verify running games; keeping NVIDIA scaling recovery snapshot: {e:#}"
+                ),
+            ),
         }
     }
 

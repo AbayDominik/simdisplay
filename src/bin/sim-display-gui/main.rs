@@ -108,6 +108,10 @@ struct App {
     cached_cfg_rev: u64,
     cached_status: String,
     elevated: bool,
+    scaling_restore_task_ready: bool,
+    scaling_restore_task_setup_pending: bool,
+    scaling_restore_task_setup_started: Option<Instant>,
+    last_scaling_restore_task_check: Instant,
     page: Page,
     monitors: Vec<MonitorState>,
     last_monitor_refresh: Instant,
@@ -272,6 +276,10 @@ impl App {
             cached_cfg_rev: initial.config_saved_revision,
             cached_status: initial.status,
             elevated: initial.elevated,
+            scaling_restore_task_ready: sys::scaling_restore_task_installed(),
+            scaling_restore_task_setup_pending: false,
+            scaling_restore_task_setup_started: None,
+            last_scaling_restore_task_check: Instant::now(),
             page: Page::Overview,
             monitors,
             last_monitor_refresh: Instant::now(),
@@ -532,6 +540,38 @@ impl eframe::App for App {
         }
 
         let sr = ctx.content_rect();
+        if self.scaling_restore_task_setup_pending {
+            if self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(500) {
+                self.last_scaling_restore_task_check = Instant::now();
+                self.scaling_restore_task_ready = sys::scaling_restore_task_installed();
+                if self.scaling_restore_task_ready {
+                    self.scaling_restore_task_setup_pending = false;
+                    self.scaling_restore_task_setup_started = None;
+                    self.surround_feedback = Some((
+                        true,
+                        i18n::text(
+                            self.cached_cfg.language,
+                            "Automatic scaling recovery is set up.",
+                        )
+                        .to_string(),
+                    ));
+                } else if self
+                    .scaling_restore_task_setup_started
+                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(90))
+                {
+                    self.scaling_restore_task_setup_pending = false;
+                    self.scaling_restore_task_setup_started = None;
+                    self.surround_feedback = Some((
+                        false,
+                        i18n::text(
+                            self.cached_cfg.language,
+                            "Automatic scaling recovery setup did not complete.",
+                        )
+                        .to_string(),
+                    ));
+                }
+            }
+        }
         let ppp = ctx.pixels_per_point();
         if self.last_ppp <= 0.0 {
             self.last_ppp = ppp;
@@ -548,7 +588,9 @@ impl eframe::App for App {
         }
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        let repaint_after = if self.pending_confirm.is_some() || self.ipc_failures > 0 {
+        let repaint_after = if self.scaling_restore_task_setup_pending {
+            Duration::from_millis(500)
+        } else if self.pending_confirm.is_some() || self.ipc_failures > 0 {
             Duration::from_secs(1)
         } else {
             idle_repaint_interval(focused)
@@ -2276,7 +2318,9 @@ impl eframe::App for App {
                                 }
                                 if ui
                                     .add_enabled(
-                                        self.nvapi_available && self.monitors.len() >= 2,
+                                        (elevated || self.scaling_restore_task_ready)
+                                            && self.nvapi_available
+                                            && self.monitors.len() >= 2,
                                         egui::Button::new(i18n::text(
                                             language,
                                             "Enable Surround now",
@@ -2310,10 +2354,55 @@ impl eframe::App for App {
                                 }
                             });
                             if !elevated {
-                                ui.small(i18n::text(
-                                    language,
-                                    "Run Sim Display as Administrator (in Settings) to write or reset EDID overrides.",
-                                ));
+                                if self.scaling_restore_task_ready {
+                                    ui.small(i18n::text(
+                                        language,
+                                        "EDID override changes still require administrator access.",
+                                    ));
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(i18n::text(
+                                            language,
+                                            "Set up automatic scaling recovery once to enable Surround without running Sim Display as administrator.",
+                                        ));
+                                        if ui
+                                            .add_enabled(
+                                                !self.scaling_restore_task_setup_pending,
+                                                egui::Button::new(i18n::text(
+                                                    language,
+                                                    "Set up once",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            match sys::request_scaling_restore_task_setup() {
+                                                Ok(()) => {
+                                                    self.scaling_restore_task_setup_pending = true;
+                                                    self.scaling_restore_task_setup_started =
+                                                        Some(Instant::now());
+                                                    self.last_scaling_restore_task_check =
+                                                        Instant::now();
+                                                    self.surround_feedback = Some((
+                                                        true,
+                                                        i18n::text(
+                                                            language,
+                                                            "Approve the one-time Windows administrator prompt.",
+                                                        )
+                                                        .to_string(),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.surround_feedback =
+                                                        Some((false, format!("{e:#}")));
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.small(i18n::text(
+                                        language,
+                                        "The helper runs only for a restore; it does not run or poll during gameplay.",
+                                    ));
+                                }
                             }
                             if let Some((ok, msg)) = &self.surround_feedback {
                                 let color = if *ok {
@@ -3427,6 +3516,25 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
 fn main() -> Result<(), eframe::Error> {
     sim_display::init_process();
     let args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--setup-scaling-restore-task")
+    {
+        let expected_user = args.get(index + 1).map(String::as_str).unwrap_or_default();
+        if let Err(e) = sys::install_scaling_restore_task(expected_user) {
+            sys::show_error_dialog(&format!("Could not set up automatic scaling recovery:\n\n{e:#}"));
+        }
+        return Ok(());
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--restore-nvidia-scaling-helper")
+    {
+        if let Err(e) = sim_display::nvapi::run_scaling_restore_helper() {
+            sys::show_error_dialog(&format!("Automatic scaling recovery failed:\n\n{e:#}"));
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--ui") {
         sim_display::cpu_diag::register_current_thread("gui-ui");
         run_ui_process(&args)

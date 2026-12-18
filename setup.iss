@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.1.7"
+#define AppVersion "1.1.8"
 #endif
 
 #define AppName "Sim Display"
@@ -80,6 +80,8 @@ begin
   begin
     if FileExists(ExpandConstant('{win}\System32\Tasks\SimDisplay')) or (Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplay', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then
       ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplay /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplayScalingRestore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplayScalingRestore /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end
   else if CurUninstallStep = usPostUninstall then
   begin

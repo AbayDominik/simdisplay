@@ -142,7 +142,7 @@ fn main() -> Result<()> {
         ["restore"] => {
             let exited_surround = match sim_display::nvapi::disable_surround() {
                 Ok(true) => {
-                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(4));
+                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(4))?;
                     true
                 }
                 Ok(false) => false,
