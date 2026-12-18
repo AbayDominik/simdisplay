@@ -3528,10 +3528,7 @@ fn main() -> Result<(), eframe::Error> {
         }
         return Ok(());
     }
-    if let Some(index) = args
-        .iter()
-        .position(|arg| arg == "--nvidia-scaling-helper")
-    {
+    if let Some(index) = args.iter().position(|arg| arg == "--nvidia-scaling-helper") {
         let request_path = args
             .get(index + 1)
             .map(|path| std::path::Path::new(path.as_str()));
