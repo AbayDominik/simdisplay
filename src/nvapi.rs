@@ -1270,7 +1270,15 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
     loop {
         match nv.enum_grids() {
             Ok(grids) if grids.iter().any(|g| g.display_count > 1) => {
-                last_error = Some("NVIDIA Surround is still active".to_string());
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    bail!("timed out waiting for NVIDIA Surround to become inactive");
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(250)
+                        .min(deadline.saturating_duration_since(now)),
+                );
+                continue;
             }
             Ok(_) => match crate::display::capture() {
                 Ok(_) => return Ok(()),
