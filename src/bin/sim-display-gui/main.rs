@@ -3522,7 +3522,9 @@ fn main() -> Result<(), eframe::Error> {
     {
         let expected_user = args.get(index + 1).map(String::as_str).unwrap_or_default();
         if let Err(e) = sys::install_scaling_restore_task(expected_user) {
-            sys::show_error_dialog(&format!("Could not set up automatic scaling recovery:\n\n{e:#}"));
+            sys::show_error_dialog(&format!(
+                "Could not set up automatic scaling recovery:\n\n{e:#}"
+            ));
         }
         return Ok(());
     }

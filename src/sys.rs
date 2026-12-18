@@ -744,9 +744,8 @@ fn write_elevated_task_xml(utf16_bytes: &[u8]) -> Result<std::path::PathBuf> {
 
 fn scaling_restore_task_xml(exe: &str, user: &str, user_sid: &str) -> String {
     let user_tag = format!("<UserId>{}</UserId>", xml_escape(user));
-    let task_security_descriptor = format!(
-        "O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{user_sid})"
-    );
+    let task_security_descriptor =
+        format!("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{user_sid})");
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
@@ -805,17 +804,9 @@ pub fn request_scaling_restore_task_setup() -> Result<()> {
     let exe = exe
         .to_str()
         .ok_or_else(|| anyhow!("executable path is not valid UTF-8"))?;
-    let params = format!(
-        "--setup-scaling-restore-task {}",
-        quote_win_arg(&user)
-    );
-    shell_execute(
-        "runas",
-        exe,
-        Some(&params),
-        None,
-    )
-    .map_err(|e| anyhow!("{e} (administrator setup cancelled?)"))
+    let params = format!("--setup-scaling-restore-task {}", quote_win_arg(&user));
+    shell_execute("runas", exe, Some(&params), None)
+        .map_err(|e| anyhow!("{e} (administrator setup cancelled?)"))
 }
 
 pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
@@ -875,9 +866,14 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
         .collect();
     let xml_path = write_elevated_task_xml(&utf16_bytes)?;
     let xml_str = xml_path.to_string_lossy().into_owned();
-    let output = run_schtasks(
-        &["/Create", "/TN", SCALING_RESTORE_TASK, "/XML", &xml_str, "/F"],
-    );
+    let output = run_schtasks(&[
+        "/Create",
+        "/TN",
+        SCALING_RESTORE_TASK,
+        "/XML",
+        &xml_str,
+        "/F",
+    ]);
     let _ = std::fs::remove_file(&xml_path);
     let output = output?;
     if !output.status.success() {
@@ -887,10 +883,7 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
         );
     }
     let protocol_path = scaling_restore_task_protocol_path()?;
-    crate::config::write_atomic(
-        &protocol_path,
-        SCALING_RESTORE_TASK_PROTOCOL.as_bytes(),
-    )?;
+    crate::config::write_atomic(&protocol_path, SCALING_RESTORE_TASK_PROTOCOL.as_bytes())?;
     Ok(())
 }
 
