@@ -986,7 +986,6 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
         log(sh, format!("display adapter restart failed: {e:#}"));
         return finish(false, scaling_config_restored);
     }
-    restarted_adapter = true;
     // Let the driver re-enumerate displays before touching scaling again.
     thread::sleep(Duration::from_millis(3500));
     for attempt in 0..4 {
