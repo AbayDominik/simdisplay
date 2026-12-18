@@ -463,7 +463,7 @@ fn restore_scaling_config_entries_elevated(
         .collect();
     let current = read_scaling_config_values(&all_hardware_ids)?;
     let mut changed = Vec::new();
-    for entry in &saved {
+    for entry in saved {
         let Some(current_entry) = current
             .iter()
             .find(|current_entry| current_entry.key.eq_ignore_ascii_case(&entry.key))
@@ -518,7 +518,7 @@ fn restore_scaling_config_entries_elevated(
     crate::edid::restart_nvidia_display_adapters()?;
     std::thread::sleep(std::time::Duration::from_secs(3));
     let restored = read_scaling_config_values(&all_hardware_ids)?;
-    for entry in &saved {
+    for entry in saved {
         if !restored
             .iter()
             .any(|actual| actual.key.eq_ignore_ascii_case(&entry.key) && actual.data == entry.data)
