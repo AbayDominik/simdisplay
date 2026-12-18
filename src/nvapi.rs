@@ -90,9 +90,7 @@ fn monitor_registry_hardware_id(device_path: &str) -> Option<&str> {
         .flatten()
 }
 
-fn read_scaling_config_values(
-    hardware_ids: &[String],
-) -> Result<Vec<SavedScalingConfig>> {
+fn read_scaling_config_values(hardware_ids: &[String]) -> Result<Vec<SavedScalingConfig>> {
     let output = Command::new(reg_exe())
         .args(["query", DISPLAY_DATABASE_KEY, "/s", "/v", "ScalingConfig"])
         .creation_flags(NO_WINDOW)
@@ -276,11 +274,7 @@ fn restore_scaling_config_elevated() -> Result<bool> {
     }
     validate_scaling_config_entries(&saved)?;
     let nv = NvApiSession::open()?;
-    if nv
-        .enum_grids()?
-        .iter()
-        .any(|grid| grid.display_count > 1)
-    {
+    if nv.enum_grids()?.iter().any(|grid| grid.display_count > 1) {
         bail!("refusing to restore NVIDIA scaling while Surround is active");
     }
 
@@ -350,9 +344,10 @@ fn restore_scaling_config_elevated() -> Result<bool> {
     std::thread::sleep(std::time::Duration::from_secs(3));
     let restored = read_scaling_config_values(&all_hardware_ids)?;
     for entry in &saved {
-        if !restored.iter().any(|actual| {
-            actual.key.eq_ignore_ascii_case(&entry.key) && actual.data == entry.data
-        }) {
+        if !restored
+            .iter()
+            .any(|actual| actual.key.eq_ignore_ascii_case(&entry.key) && actual.data == entry.data)
+        {
             bail!(
                 "NVIDIA scaling registry value '{}' did not remain restored after adapter restart; recovery snapshot retained",
                 entry.key
@@ -1516,8 +1511,8 @@ mod tests {
         assert_eq!(
             parsed[0].data.as_slice(),
             &[
-                0xDB, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0xEF,
-                0x00, 0x00, 0x00
+                0xDB, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0xEF, 0x00,
+                0x00, 0x00
             ]
         );
     }

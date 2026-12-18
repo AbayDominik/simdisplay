@@ -1047,8 +1047,8 @@ pub fn revert(sh: &SharedRef) {
             }
         }
     }
-    let should_restore_scaling = exited_surround
-        || (surround_known_inactive && crate::nvapi::has_scaling_config_snapshot());
+    let should_restore_scaling =
+        exited_surround || (surround_known_inactive && crate::nvapi::has_scaling_config_snapshot());
     let Ok(path) = config::revert_path() else {
         if should_restore_scaling {
             let _ = restore_nvapi_scaling(sh);
