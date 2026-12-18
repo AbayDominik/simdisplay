@@ -278,19 +278,13 @@ fn validate_scaling_config_for_hardware_ids(
     }
     for hardware_id in hardware_ids {
         if !saved.iter().any(|entry| {
-            entry
-                .key
-                .split('\\')
-                .next()
-                .is_some_and(|key_id| {
-                    key_id
-                        .get(..hardware_id.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hardware_id))
-                })
+            entry.key.split('\\').next().is_some_and(|key_id| {
+                key_id
+                    .get(..hardware_id.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hardware_id))
+            })
         }) {
-            bail!(
-                "NVIDIA ScalingConfig values were not found for connected monitor {hardware_id}"
-            );
+            bail!("NVIDIA ScalingConfig values were not found for connected monitor {hardware_id}");
         }
     }
     validate_scaling_config_entries(saved)

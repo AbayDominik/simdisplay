@@ -3528,10 +3528,7 @@ fn main() -> Result<(), eframe::Error> {
         }
         return Ok(());
     }
-    if args
-        .iter()
-        .any(|arg| arg == "--nvidia-scaling-helper")
-    {
+    if args.iter().any(|arg| arg == "--nvidia-scaling-helper") {
         if let Err(e) = sim_display::nvapi::run_scaling_helper() {
             sys::show_error_dialog(&format!("Automatic NVIDIA scaling helper failed:\n\n{e:#}"));
         }
