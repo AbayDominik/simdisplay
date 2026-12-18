@@ -34,6 +34,15 @@ struct SavedScalingConfig {
 struct ScalingRestoreTaskResult {
     restarted_adapter: bool,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captured_scaling_config: Option<Vec<SavedScalingConfig>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum ScalingHelperRequest {
+    Capture { hardware_ids: Vec<String> },
+    Restore,
 }
 
 static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
@@ -185,11 +194,6 @@ pub fn has_scaling_config_snapshot() -> bool {
 }
 
 fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
-    if !crate::sys::is_elevated() && !crate::sys::scaling_restore_task_installed() {
-        bail!(
-            "set up automatic scaling recovery once in the Surround settings before enabling Surround"
-        );
-    }
     let path = saved_scaling_config_path()
         .ok_or_else(|| anyhow!("could not locate Sim Display configuration directory"))?;
     if path.exists() {
@@ -208,16 +212,88 @@ fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
     if hardware_ids.is_empty() {
         bail!("could not identify connected NVIDIA displays for scaling-state backup");
     }
-    let saved = read_scaling_config_values(&hardware_ids)?;
+    let saved = if crate::sys::is_elevated() {
+        snapshot_scaling_config_elevated(&hardware_ids)?
+    } else {
+        if !crate::sys::scaling_restore_task_installed() {
+            bail!(
+                "set up automatic scaling recovery once in the Surround settings before enabling Surround"
+            );
+        }
+        request_scaling_helper(ScalingHelperRequest::Capture {
+            hardware_ids: hardware_ids.clone(),
+        })?
+        .captured_scaling_config
+        .ok_or_else(|| {
+            anyhow!("elevated NVIDIA scaling capture completed without returning a snapshot")
+        })?
+    };
+    validate_scaling_config_for_hardware_ids(&saved, &hardware_ids)?;
+    crate::config::write_atomic(&path, &serde_json::to_vec(&saved)?)?;
+    Ok(())
+}
+
+fn snapshot_scaling_config_elevated(hardware_ids: &[String]) -> Result<Vec<SavedScalingConfig>> {
+    if !crate::sys::is_elevated() {
+        bail!("administrator privileges are required to capture NVIDIA scaling");
+    }
+    if hardware_ids.is_empty()
+        || hardware_ids.iter().any(|id| {
+            id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        bail!("invalid connected NVIDIA display hardware ID in scaling capture request");
+    }
+    let path = saved_scaling_config_path()
+        .ok_or_else(|| anyhow!("could not locate Sim Display configuration directory"))?;
+    if path.exists() {
+        bail!(
+            "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+            path.display()
+        );
+    }
+    let nv = NvApiSession::open()?;
+    if nv.enum_grids()?.iter().any(|grid| grid.display_count > 1) {
+        bail!("refusing to capture NVIDIA scaling while Surround is active");
+    }
+    let saved = read_scaling_config_values(hardware_ids)?;
     if saved.is_empty() {
         bail!(
             "NVIDIA ScalingConfig values were not found for connected monitors; refusing to enable Surround without a scaling recovery snapshot"
         );
     }
-    validate_scaling_config_entries(&saved)?;
-    let data = serde_json::to_vec(&saved)?;
-    crate::config::write_atomic(&path, &data)?;
-    Ok(())
+    validate_scaling_config_for_hardware_ids(&saved, hardware_ids)?;
+    Ok(saved)
+}
+
+fn validate_scaling_config_for_hardware_ids(
+    saved: &[SavedScalingConfig],
+    hardware_ids: &[String],
+) -> Result<()> {
+    if saved.is_empty() {
+        bail!("NVIDIA ScalingConfig values were not found for connected monitors");
+    }
+    for hardware_id in hardware_ids {
+        if !saved.iter().any(|entry| {
+            entry
+                .key
+                .split('\\')
+                .next()
+                .is_some_and(|key_id| {
+                    key_id
+                        .get(..hardware_id.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hardware_id))
+                })
+        }) {
+            bail!(
+                "NVIDIA ScalingConfig values were not found for connected monitor {hardware_id}"
+            );
+        }
+    }
+    validate_scaling_config_entries(saved)
 }
 
 /// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
@@ -229,29 +305,58 @@ pub fn restore_scaling_config() -> Result<bool> {
     if crate::sys::is_elevated() {
         return restore_scaling_config_elevated();
     }
-    let result = crate::sys::run_scaling_restore_task()?;
-    let result: ScalingRestoreTaskResult = serde_json::from_str(&result)
-        .map_err(|e| anyhow!("invalid automatic scaling recovery result: {e}"))?;
-    if let Some(error) = result.error {
-        bail!("automatic scaling recovery failed: {error}");
-    }
+    let result = request_scaling_helper(ScalingHelperRequest::Restore)?;
     Ok(result.restarted_adapter)
 }
 
-pub fn run_scaling_restore_helper() -> Result<()> {
-    let result = match restore_scaling_config_elevated() {
-        Ok(restarted_adapter) => ScalingRestoreTaskResult {
-            restarted_adapter,
-            error: None,
-        },
+fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
+    let response = crate::sys::run_scaling_helper_task(&serde_json::to_vec(&request)?)?;
+    let result: ScalingRestoreTaskResult = serde_json::from_str(&response)
+        .map_err(|e| anyhow!("invalid automatic scaling recovery result: {e}"))?;
+    if let Some(error) = result.error {
+        bail!("automatic NVIDIA scaling helper failed: {error}");
+    }
+    Ok(result)
+}
+
+pub fn run_scaling_helper() -> Result<()> {
+    let result = match run_scaling_helper_operation() {
+        Ok(result) => result,
         Err(e) => ScalingRestoreTaskResult {
             restarted_adapter: false,
             error: Some(format!("{e:#}")),
+            captured_scaling_config: None,
         },
     };
     let path = crate::sys::scaling_restore_task_result_path()?;
     crate::config::write_atomic(&path, &serde_json::to_vec(&result)?)?;
     Ok(())
+}
+
+fn run_scaling_helper_operation() -> Result<ScalingRestoreTaskResult> {
+    if !crate::sys::is_elevated() {
+        bail!("administrator privileges are required for NVIDIA scaling recovery");
+    }
+    let request_path = crate::sys::scaling_restore_task_request_path()?;
+    let request_bytes = std::fs::read(&request_path)
+        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
+    let request: ScalingHelperRequest = serde_json::from_slice(&request_bytes)
+        .map_err(|e| anyhow!("invalid NVIDIA scaling helper request: {e}"))?;
+    match request {
+        ScalingHelperRequest::Capture { hardware_ids } => {
+            let captured_scaling_config = snapshot_scaling_config_elevated(&hardware_ids)?;
+            Ok(ScalingRestoreTaskResult {
+                restarted_adapter: false,
+                error: None,
+                captured_scaling_config: Some(captured_scaling_config),
+            })
+        }
+        ScalingHelperRequest::Restore => Ok(ScalingRestoreTaskResult {
+            restarted_adapter: restore_scaling_config_elevated()?,
+            error: None,
+            captured_scaling_config: None,
+        }),
+    }
 }
 
 fn restore_scaling_config_elevated() -> Result<bool> {
@@ -1499,6 +1604,28 @@ pub fn restore_display_scaling() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_helper_request_round_trips_capture_and_restore_operations() {
+        let capture = ScalingHelperRequest::Capture {
+            hardware_ids: vec!["AUS271D".into(), "AOCB4922".into()],
+        };
+        let capture_json = serde_json::to_string(&capture).unwrap();
+        assert_eq!(
+            capture_json,
+            r#"{"operation":"capture","hardware_ids":["AUS271D","AOCB4922"]}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<ScalingHelperRequest>(&capture_json).unwrap(),
+            ScalingHelperRequest::Capture { hardware_ids } if hardware_ids.len() == 2
+        ));
+        let restore = serde_json::to_string(&ScalingHelperRequest::Restore).unwrap();
+        assert_eq!(restore, r#"{"operation":"restore"}"#);
+        assert!(matches!(
+            serde_json::from_str::<ScalingHelperRequest>(&restore).unwrap(),
+            ScalingHelperRequest::Restore
+        ));
+    }
 
     #[test]
     fn scaling_config_parser_matches_connected_hardware_ids() {
