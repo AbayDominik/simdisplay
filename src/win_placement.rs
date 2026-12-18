@@ -18,6 +18,13 @@ fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
+fn is_shell_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+    )
+}
+
 pub fn capture_all() -> Vec<SavedWindow> {
     let mut list = Vec::new();
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -44,6 +51,10 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
         return BOOL(1);
     }
+    let class_name = window_class_name(hwnd);
+    if is_shell_window_class(&class_name) {
+        return BOOL(1);
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 || pid == *self_pid {
@@ -59,7 +70,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             list.push(SavedWindow {
                 hwnd: hwnd.0 as isize,
                 pid,
-                class_name: window_class_name(hwnd),
+                class_name,
                 show_cmd: wp.showCmd,
                 normal_rect: [r.left, r.top, r.right, r.bottom],
                 min_pos: [wp.ptMinPosition.x, wp.ptMinPosition.y],
@@ -73,6 +84,9 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 pub fn restore_all(saved: &[SavedWindow]) -> usize {
     let mut restored = 0usize;
     for item in saved {
+        if is_shell_window_class(&item.class_name) {
+            continue;
+        }
         let hwnd = HWND(item.hwnd as *mut std::ffi::c_void);
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
@@ -127,4 +141,22 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
         }
     }
     restored
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_shell_window_class;
+
+    #[test]
+    fn shell_windows_are_not_repositioned_as_application_windows() {
+        for class_name in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Progman",
+            "WorkerW",
+        ] {
+            assert!(is_shell_window_class(class_name));
+        }
+        assert!(!is_shell_window_class("ApplicationFrameWindow"));
+    }
 }

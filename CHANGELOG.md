@@ -1,3 +1,14 @@
+## [1.2.0] - 2026-12-18
+
+### Desktop Restore & Recovery Reliability
+
+- **Protect Windows taskbars during restore (`src/win_placement.rs`):** Explorer taskbar and desktop shell windows are no longer captured or moved as ordinary application windows, preventing Sim Display from restoring them onto the wrong monitor.
+- **Faster adapter-restart recovery (`src/nvapi.rs`, `src/display.rs`):** Replaced the unconditional three-second post-restart wait with a bounded wait for displays to become active and stable.
+- **Accurate NVIDIA restore status (`src/engine.rs`, `src/nvapi.rs`):** Report incomplete scaling recovery honestly and retain recovery state instead of logging full success when NVIDIA scaling could not be restored.
+- **Safer scaling helper setup (`src/sys.rs`):** Verify the protected helper and scheduled-task action before reporting setup as ready; refuse to replace a machine-wide task owned by another Windows account.
+- **Visible updater failures (`src/updater.rs`, `src/bin/sim-display-gui/main.rs`):** Report installer and portable-update failures in the activity log after the app relaunches.
+- **Protect newer configuration files (`src/config.rs`):** Detect unsupported future config schemas and refuse to move or overwrite those files.
+
 ## [1.1.8] - 2026-12-18
 
 ### Hotfix

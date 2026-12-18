@@ -576,6 +576,10 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "Előző elrendezés visszaállítása...",
         ),
         ("previous layout restored", "Előző elrendezés visszaállítva"),
+        (
+            "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
+            "Az előző elrendezés visszaállt, de az NVIDIA méretezés helyreállítása nem teljes; a helyreállítási állapot megmaradt",
+        ),
         ("other monitors switched off", "A többi kijelző kikapcsolva"),
         ("revert.json unreadable", "A revert.json fájl nem olvasható"),
         (

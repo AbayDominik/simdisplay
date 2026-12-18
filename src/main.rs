@@ -174,8 +174,11 @@ fn main() -> Result<()> {
             };
             if exited_surround {
                 match sim_display::nvapi::restore_display_scaling() {
-                    Ok(true) => println!("restored NVIDIA display scaling mode"),
-                    Ok(false) => {}
+                    Ok(Some(true)) => println!("restored NVIDIA display scaling mode"),
+                    Ok(Some(false)) => {}
+                    Ok(None) => eprintln!(
+                        "could not restore NVIDIA scaling mode: the driver does not expose a display scaling setter"
+                    ),
                     Err(e) => eprintln!("could not restore NVIDIA scaling mode: {e:#}"),
                 }
             }
