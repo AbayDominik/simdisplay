@@ -927,7 +927,6 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
     if exe.contains(['"', '\r', '\n', '\0']) {
         bail!("scaling helper path contains unsafe characters");
     }
-    let user = current_user_name()?;
     let user_sid = SecurityDescriptor::current_user_sid_string()?;
     let request_path = crate::config::dir()?.join("nvapi-scaling-task-request.json");
     let request_path = request_path
