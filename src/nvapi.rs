@@ -1265,10 +1265,9 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
     let deadline = std::time::Instant::now() + timeout;
     std::thread::sleep(timeout.min(std::time::Duration::from_millis(800)));
     let nv = NvApiSession::open()?;
-    let mut last_error = None;
 
     loop {
-        match nv.enum_grids() {
+        let error = match nv.enum_grids() {
             Ok(grids) if grids.iter().any(|g| g.display_count > 1) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
@@ -1282,24 +1281,19 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
             }
             Ok(_) => match crate::display::capture() {
                 Ok(_) => return Ok(()),
-                Err(e) => last_error = Some(format!("Windows display query failed: {e:#}")),
+                Err(e) => format!("Windows display query failed: {e:#}"),
             },
-            Err(e) => last_error = Some(format!("NVAPI grid enumeration failed: {e:#}")),
-        }
+            Err(e) => format!("NVAPI grid enumeration failed: {e:#}"),
+        };
 
         let now = std::time::Instant::now();
         if now >= deadline {
-            break;
+            bail!("timed out waiting for NVIDIA Surround to become inactive ({error})");
         }
         std::thread::sleep(
             std::time::Duration::from_millis(250).min(deadline.saturating_duration_since(now)),
         );
     }
-
-    if let Some(error) = last_error {
-        bail!("timed out waiting for NVIDIA Surround to become inactive ({error})");
-    }
-    bail!("timed out waiting for NVIDIA Surround to become inactive")
 }
 
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
