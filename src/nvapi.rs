@@ -142,7 +142,7 @@ fn parse_scaling_config_values(
             continue;
         }
         let hex: String = fields.collect();
-        if hex.is_empty() || hex.len() % 2 != 0 {
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
             bail!("invalid ScalingConfig registry value for {key}");
         }
         let data = (0..hex.len())
@@ -1269,7 +1269,9 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
 
     loop {
         match nv.enum_grids() {
-            Ok(grids) if grids.iter().any(|g| g.display_count > 1) => last_error = None,
+            Ok(grids) if grids.iter().any(|g| g.display_count > 1) => {
+                last_error = Some("NVIDIA Surround is still active".to_string());
+            }
             Ok(_) => match crate::display::capture() {
                 Ok(_) => return Ok(()),
                 Err(e) => last_error = Some(format!("Windows display query failed: {e:#}")),
