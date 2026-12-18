@@ -2,15 +2,7 @@
 
 ### Hotfix
 
-- **Fixed NVIDIA scaling restore permissions:** The one-time helper now runs as SYSTEM for protected driver registry writes and adapter recovery, with a protected result channel. Setup must be approved once again after reinstall; subsequent recovery runs on demand.
-
-### One-Time NVIDIA Scaling Recovery
-
-- **Automatic Scaling-Device Recovery After Surround (`src/nvapi.rs`, `src/engine.rs`):** Saves the exact NVIDIA `ScalingConfig` registry bytes before enabling Surround and attempts to restore them after Surround exits. The restore verifies registry readback, keeps recovery data on failure, and retries interrupted recovery on the next launch.
-- **One-Time Elevated Setup (`src/sys.rs`, `src/win_acl.rs`, `src/bin/sim-display-gui/main.rs`):** Adds an administrator-approved, restricted Task Scheduler helper so normal Sim Display can request recovery without another UAC prompt. The helper is on-demand only, with no startup trigger or gameplay polling.
-- **NVIDIA-Only Recovery Restart (`src/edid.rs`):** Limits this recovery path's adapter restart to NVIDIA devices; existing EDID operations keep their prior behavior.
-- **Read-Only Scaling Diagnostics (`scripts/nvapi-scaling-diag.ps1`):** Adds a diagnostic script for inspecting live scaling modes and NVIDIA scaling capabilities without changing display settings.
-- **Driver Limitation:** NVIDIA's `ScalingConfig` data is undocumented, and restoring the registry bytes does not guarantee every driver version applies the Display scaling selection. Adapter restart may briefly disrupt displays after the game exits.
+- Updated the one-time NVIDIA scaling recovery helper to run as SYSTEM for protected registry restoration and adapter recovery. Reapprove setup once after reinstall; recovery stays on-demand.
 
 ## [1.1.7] - 2026-12-16
 
