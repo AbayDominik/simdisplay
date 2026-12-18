@@ -851,6 +851,17 @@ fn scaling_restore_task_xml(exe: &str, user_sid: &str, request_path: &str) -> St
 }
 
 pub fn scaling_restore_task_installed() -> bool {
+    let Ok(helper) = scaling_restore_helper_path(SCALING_RESTORE_TASK_PROTOCOL) else {
+        return false;
+    };
+    let Ok(request_path) = scaling_restore_task_request_path() else {
+        return false;
+    };
+    if !scaling_restore_helper_is_ready(&helper)
+        || !scaling_task_action_matches(&helper, &request_path)
+    {
+        return false;
+    }
     if !run_schtasks(&["/Query", "/TN", SCALING_RESTORE_TASK])
         .is_ok_and(|output| output.status.success())
     {
@@ -863,6 +874,95 @@ pub fn scaling_restore_task_installed() -> bool {
         std::fs::read_to_string(path),
         Ok(version) if version == SCALING_RESTORE_TASK_PROTOCOL
     ) && scaling_result_dir_path().is_ok()
+}
+
+fn scaling_restore_helper_path(protocol: &str) -> Result<std::path::PathBuf> {
+    let dir = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("ProgramData environment variable is not set"))?
+        .join("sim-display");
+    Ok(dir.join(format!("sim-display-scaling-helper-{protocol}.exe")))
+}
+
+fn scaling_restore_helper_is_ready(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.is_file()
+        && !metadata.file_type().is_symlink()
+        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+        && crate::win_acl::SecurityDescriptor::verify_admins_or_system_owner(path).is_ok()
+}
+
+fn scaling_task_action_matches(
+    helper: &std::path::Path,
+    request_path: &std::path::Path,
+) -> bool {
+    let Ok(xml) = scaling_task_xml(SCALING_RESTORE_TASK) else {
+        return false;
+    };
+    helper
+        .to_str()
+        .is_some_and(|expected| task_xml_command_matches(&xml, expected))
+        && request_path
+            .to_str()
+            .is_some_and(|expected| task_xml_arguments_match(&xml, expected))
+}
+
+fn task_xml_command_matches(xml: &str, expected: &str) -> bool {
+    xml.split_once("<Command>")
+        .and_then(|(_, rest)| rest.split_once("</Command>").map(|(command, _)| command.trim()))
+        .is_some_and(|command| command.eq_ignore_ascii_case(&xml_escape(expected)))
+}
+
+fn task_xml_arguments_match(xml: &str, request_path: &str) -> bool {
+    let expected = format!(
+        "--nvidia-scaling-helper {}",
+        xml_escape(&quote_win_arg(request_path))
+    );
+    xml.split_once("<Arguments>")
+        .and_then(|(_, rest)| {
+            rest.split_once("</Arguments>")
+                .map(|(arguments, _)| arguments.trim())
+        })
+        .is_some_and(|arguments| arguments.eq_ignore_ascii_case(&expected))
+}
+
+fn scaling_task_xml(task_name: &str) -> Result<String> {
+    let output = run_schtasks(&["/Query", "/TN", task_name, "/XML"])?;
+    if !output.status.success() {
+        bail!("could not query the automatic scaling recovery task");
+    }
+    if output.stdout.starts_with(&[0xFF, 0xFE]) {
+        let wide: Vec<u16> = output.stdout[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&wide))
+    } else {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+fn scaling_task_belongs_to_user(task_name: &str, user_sid: &str, request_path: &str) -> bool {
+    let Ok(xml) = scaling_task_xml(task_name) else {
+        return false;
+    };
+    task_xml_belongs_to_user(&xml, user_sid, request_path)
+}
+
+fn task_xml_belongs_to_user(xml: &str, user_sid: &str, request_path: &str) -> bool {
+    let descriptor_matches = xml
+        .split_once("<SecurityDescriptor>")
+        .and_then(|(_, rest)| rest.split_once("</SecurityDescriptor>"))
+        .map(|(descriptor, _)| descriptor.contains(&format!(";;;{user_sid})")));
+    match descriptor_matches {
+        Some(matches) => matches,
+        None => task_xml_arguments_match(&xml, request_path),
+    }
 }
 
 pub fn request_scaling_restore_task_setup() -> Result<()> {
@@ -935,6 +1035,15 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
     if request_path.contains(['"', '\r', '\n', '\0']) {
         bail!("scaling helper request path contains unsafe characters");
     }
+    let task_exists = run_schtasks(&["/Query", "/TN", SCALING_RESTORE_TASK])
+        .is_ok_and(|output| output.status.success());
+    if task_exists
+        && !scaling_task_belongs_to_user(SCALING_RESTORE_TASK, &user_sid, request_path)
+    {
+        bail!(
+            "automatic scaling recovery is already set up for another Windows account; refusing to replace its machine-wide task"
+        );
+    }
     create_scaling_result_dir()?;
     let xml = scaling_restore_task_xml(exe, &user_sid, request_path);
     let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
@@ -943,7 +1052,7 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
         .collect();
     let xml_path = write_elevated_task_xml(&utf16_bytes)?;
     let xml_str = xml_path.to_string_lossy().into_owned();
-    let output = run_schtasks(&[
+    let mut create_args = vec![
         "/Create",
         "/TN",
         SCALING_RESTORE_TASK,
@@ -951,8 +1060,11 @@ pub fn install_scaling_restore_task(expected_user: &str) -> Result<()> {
         &xml_str,
         "/RU",
         "SYSTEM",
-        "/F",
-    ]);
+    ];
+    if task_exists {
+        create_args.push("/F");
+    }
+    let output = run_schtasks(&create_args);
     let _ = std::fs::remove_file(&xml_path);
     let output = output?;
     if !output.status.success() {
@@ -1259,5 +1371,27 @@ mod tests {
         assert!(xml.contains("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;S-1-5-21-1-2-3-1000)"));
         assert!(!xml.contains("GW;;;S-1-5-21-1-2-3-1000"));
         assert!(!xml.contains("<LogonTrigger>"));
+    }
+
+    #[test]
+    fn scaling_task_validation_checks_its_helper_and_user_scope() {
+        let expected = r"C:\ProgramData\sim-display\helper.exe";
+        let request_path =
+            r"C:\Users\Display User\AppData\Roaming\sim-display\nvapi-scaling-task-request.json";
+        let arguments = format!(
+            "--nvidia-scaling-helper {}",
+            xml_escape(&quote_win_arg(request_path))
+        );
+        let xml = format!(
+            "<Task><SecurityDescriptor>O:BAG:SYD:P(A;;GRGX;;;S-1-5-21-1)</SecurityDescriptor><Command>{}</Command><Arguments>{arguments}</Arguments></Task>",
+            xml_escape(expected),
+        );
+        assert!(task_xml_command_matches(&xml, expected));
+        assert!(!task_xml_command_matches(&xml, r"C:\Temp\helper.exe"));
+        assert!(task_xml_arguments_match(&xml, request_path));
+        assert!(!task_xml_arguments_match(&xml, r"C:\Temp\request.json"));
+        assert!(task_xml_belongs_to_user(&xml, "S-1-5-21-1", "unused"));
+        assert!(!task_xml_belongs_to_user(&xml, "S-1-5-21-2", "unused"));
+        assert!(!task_xml_belongs_to_user(&xml, "S-1-5-21-10", "unused"));
     }
 }

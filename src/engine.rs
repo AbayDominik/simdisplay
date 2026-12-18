@@ -901,12 +901,21 @@ pub fn has_valid_revert() -> bool {
     matches!(read_revert_state(false), RevertRead::Valid(_))
 }
 
-/// Restores NVIDIA display scaling mode. Returns `true` if a display adapter restart was performed.
-fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
-    let finish = |restarted_adapter: bool, scaling_config_restored: bool| {
-        if scaling_config_restored || !restarted_adapter {
-            return restarted_adapter;
-        }
+#[derive(Clone, Copy)]
+struct ScalingRestoreOutcome {
+    restarted_adapter: bool,
+    complete: bool,
+}
+
+fn finish_scaling_restore(
+    sh: &SharedRef,
+    restarted_adapter: bool,
+    scaling_config_restored: bool,
+    display_scaling_restored: bool,
+) -> ScalingRestoreOutcome {
+    let config_restored = if scaling_config_restored || !restarted_adapter {
+        scaling_config_restored
+    } else {
         match crate::nvapi::restore_scaling_config() {
             Ok(true) => {
                 log(
@@ -915,16 +924,29 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
                 );
                 true
             }
-            Ok(false) => restarted_adapter,
+            Ok(false) => false,
             Err(e) => {
                 log(
                     sh,
                     format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
                 );
-                restarted_adapter
+                false
             }
         }
     };
+    ScalingRestoreOutcome {
+        restarted_adapter,
+        complete: display_scaling_restored && config_restored,
+    }
+}
+
+fn restore_display_scaling_once() -> anyhow::Result<bool> {
+    crate::nvapi::restore_display_scaling()?
+        .ok_or_else(|| anyhow::anyhow!("the NVIDIA driver does not expose a display scaling setter"))
+}
+
+/// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
+fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
     let mut restarted_adapter = false;
     let mut scaling_config_restored = false;
     match crate::nvapi::restore_scaling_config() {
@@ -937,19 +959,33 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
             );
         }
         Ok(false) => scaling_config_restored = true,
-        Err(e) => log(
-            sh,
-            format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
-        ),
+        Err(e) => {
+            log(
+                sh,
+                format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
+            );
+        }
     }
     let mut last_err = None;
     for attempt in 0..3 {
-        match crate::nvapi::restore_display_scaling() {
+        match restore_display_scaling_once() {
             Ok(true) => {
                 log(sh, "restored NVIDIA display scaling mode");
-                return finish(restarted_adapter, scaling_config_restored);
+                return finish_scaling_restore(
+                    sh,
+                    restarted_adapter,
+                    scaling_config_restored,
+                    true,
+                );
             }
-            Ok(false) => return finish(restarted_adapter, scaling_config_restored),
+            Ok(false) => {
+                return finish_scaling_restore(
+                    sh,
+                    restarted_adapter,
+                    scaling_config_restored,
+                    true,
+                )
+            }
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 2 {
@@ -958,7 +994,14 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
             }
         }
     }
-    let Some(e) = last_err else { return false };
+    let Some(e) = last_err else {
+        return finish_scaling_restore(
+            sh,
+            restarted_adapter,
+            scaling_config_restored,
+            false,
+        );
+    };
     log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
 
     // The driver is stuck on GPU scaling for a target (typically the EDID-overridden center
@@ -969,14 +1012,14 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
             sh,
             "NVIDIA scaling mode is still stuck after restoring the saved scaling state and restarting the adapter",
         );
-        return finish(true, scaling_config_restored);
+        return finish_scaling_restore(sh, true, scaling_config_restored, false);
     }
     if !sys::is_elevated() {
         log(
             sh,
             "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
         );
-        return finish(false, scaling_config_restored);
+        return finish_scaling_restore(sh, false, scaling_config_restored, false);
     }
     log(
         sh,
@@ -984,20 +1027,22 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
     );
     if let Err(e) = crate::edid::restart_nvidia_display_adapters() {
         log(sh, format!("display adapter restart failed: {e:#}"));
-        return finish(false, scaling_config_restored);
+        return finish_scaling_restore(sh, false, scaling_config_restored, false);
     }
     // Let the driver re-enumerate displays before touching scaling again.
     thread::sleep(Duration::from_millis(3500));
     for attempt in 0..4 {
-        match crate::nvapi::restore_display_scaling() {
+        match restore_display_scaling_once() {
             Ok(true) => {
                 log(
                     sh,
                     "restored NVIDIA display scaling mode (after adapter restart)",
                 );
-                return finish(true, scaling_config_restored);
+                return finish_scaling_restore(sh, true, scaling_config_restored, true);
             }
-            Ok(false) => return finish(true, scaling_config_restored),
+            Ok(false) => {
+                return finish_scaling_restore(sh, true, scaling_config_restored, true)
+            }
             Err(e) => {
                 if attempt == 3 {
                     log(
@@ -1010,7 +1055,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> bool {
             }
         }
     }
-    finish(true, scaling_config_restored)
+    finish_scaling_restore(sh, true, scaling_config_restored, false)
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
@@ -1059,20 +1104,31 @@ pub fn revert(sh: &SharedRef) {
             log(sh, "restoring previous layout...");
             match display::apply_best_effort(&rf.profile) {
                 Ok(_) => {
-                    let restarted_adapter = if should_restore_scaling {
+                    let scaling_outcome = if should_restore_scaling {
                         restore_nvapi_scaling(sh)
                     } else {
-                        false
+                        ScalingRestoreOutcome {
+                            restarted_adapter: false,
+                            complete: true,
+                        }
                     };
-                    if restarted_adapter {
+                    if scaling_outcome.restarted_adapter {
                         let _ = display::apply_best_effort(&rf.profile);
                     }
                     if !rf.windows.is_empty() {
                         if should_restore_scaling {
                             // Give Explorer/DWM a moment to relocate the taskbar back to the
                             // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
-                            let settle_ms = if restarted_adapter { 1200 } else { 600 };
-                            let followup_ms = if restarted_adapter { 2000 } else { 1200 };
+                            let settle_ms = if scaling_outcome.restarted_adapter {
+                                1200
+                            } else {
+                                600
+                            };
+                            let followup_ms = if scaling_outcome.restarted_adapter {
+                                2000
+                            } else {
+                                1200
+                            };
                             thread::sleep(Duration::from_millis(settle_ms));
                             if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
                                 let _ = win_placement::restore_all(&rf.windows);
@@ -1088,9 +1144,16 @@ pub fn revert(sh: &SharedRef) {
                             let _ = win_placement::restore_all(&rf.windows);
                         }
                     }
-                    log(sh, "previous layout restored");
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        log(sh, format!("could not remove recovery file: {e:#}"));
+                    if scaling_outcome.complete {
+                        log(sh, "previous layout restored");
+                        if let Err(e) = std::fs::remove_file(&path) {
+                            log(sh, format!("could not remove recovery file: {e:#}"));
+                        }
+                    } else {
+                        log(
+                            sh,
+                            "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
+                        );
                     }
                 }
                 Err(e) => {

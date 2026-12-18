@@ -3484,6 +3484,14 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     if let Some(ver) = &just_updated_version {
         engine::log(&shared, format!("updated to v{ver}"));
     }
+    match updater::take_update_result() {
+        Ok(Some(result)) if !result.success => engine::log(
+            &shared,
+            format!("update to v{} failed: {}", result.version, result.message),
+        ),
+        Ok(Some(_)) | Ok(None) => {}
+        Err(e) => engine::log(&shared, format!("could not read update result: {e:#}")),
+    }
     let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     let tray_ok = Arc::new(AtomicBool::new(false));
     let updates = new_update_handle();

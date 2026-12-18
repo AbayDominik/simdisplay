@@ -30,6 +30,13 @@ pub struct ReleaseInfo {
     pub checksums_sig_url: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct UpdateResult {
+    pub version: String,
+    pub success: bool,
+    pub message: String,
+}
+
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let core = v
         .trim()
@@ -73,8 +80,34 @@ fn take_post_update_banner_in(dir: &Path, current_version: &str) -> Option<Strin
     (!recorded.is_empty() && recorded == current).then(|| recorded.to_string())
 }
 
+fn take_update_result_in(dir: &Path) -> Result<Option<UpdateResult>> {
+    let path = dir.join("update_result.json");
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    std::fs::remove_file(&path)?;
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    Ok(Some(
+        serde_json::from_slice(raw).context("invalid update result marker")?,
+    ))
+}
+
+fn clear_update_result_in(dir: &Path) -> Result<()> {
+    match std::fs::remove_file(dir.join("update_result.json")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn take_post_update_banner() -> Option<String> {
     take_post_update_banner_in(&marker_dir(), CURRENT_VERSION)
+}
+
+pub fn take_update_result() -> Result<Option<UpdateResult>> {
+    take_update_result_in(&marker_dir())
 }
 
 pub fn parse_github_release(json_str: &str) -> Result<ReleaseInfo> {
@@ -520,6 +553,7 @@ mod win {
         expected_sha: &str,
         stage: &Path,
         reopen_gui: bool,
+        version: &str,
     ) -> Result<()> {
         let exe = std::env::current_exe()?;
         let dest = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
@@ -540,6 +574,8 @@ $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
 $installDir = $env:UPD_DEST
+$updateSuccess = $false
+$updateMessage = 'The installer did not complete.'
 try {
     $targetPid = 0
     [void][int]::TryParse($env:UPD_PID, [ref]$targetPid)
@@ -568,11 +604,27 @@ try {
     }
     $proc = Start-Process -FilePath $env:UPD_FILE -ArgumentList $setupArgs -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
-        Log-Msg "Installer exited with code $($proc.ExitCode)"
+        throw "Installer exited with code $($proc.ExitCode)"
     }
+    $updateSuccess = $true
+    $updateMessage = 'The installer completed successfully.'
 } catch {
-    Log-Msg "Install failed: $_"
+    $updateMessage = "Install failed: $_"
+    Log-Msg $updateMessage
 } finally {
+    try {
+        $resultDir = Split-Path -Parent $env:UPD_RESULT
+        New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+        $result = @{
+            version = $env:UPD_VERSION
+            success = $updateSuccess
+            message = $updateMessage
+        } | ConvertTo-Json -Compress
+        $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+        [System.IO.File]::WriteAllText($env:UPD_RESULT, $result, $utf8NoBom)
+    } catch {
+        Log-Msg "Could not write update result: $_"
+    }
     Remove-Item Env:UPD_* -ErrorAction SilentlyContinue
     try {
         if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
@@ -607,13 +659,21 @@ try {
             .env("UPD_EXE", &exe)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
+            .env("UPD_VERSION", version)
+            .env("UPD_RESULT", marker_dir().join("update_result.json"))
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch update helper")?;
         Ok(())
     }
 
-    pub fn run_zip(zip: &Path, expected_sha: &str, stage: &Path, reopen_gui: bool) -> Result<()> {
+    pub fn run_zip(
+        zip: &Path,
+        expected_sha: &str,
+        stage: &Path,
+        reopen_gui: bool,
+        version: &str,
+    ) -> Result<()> {
         let ext = stage.join("ext");
         let backup = stage.join("backup");
         let exe = std::env::current_exe()?;
@@ -645,6 +705,8 @@ function Invoke-WithRetry([scriptblock]$action) {
 $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
+$updateSuccess = $false
+$updateMessage = 'The portable update did not complete.'
 try {
     $targetPid = 0
     [void][int]::TryParse($env:UPD_PID, [ref]$targetPid)
@@ -696,9 +758,25 @@ try {
         }
         throw
     }
+    $updateSuccess = $true
+    $updateMessage = 'The portable update completed successfully.'
 } catch {
-    Log-Msg "Portable update failed: $_"
+    $updateMessage = "Portable update failed: $_"
+    Log-Msg $updateMessage
 } finally {
+    try {
+        $resultDir = Split-Path -Parent $env:UPD_RESULT
+        New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+        $result = @{
+            version = $env:UPD_VERSION
+            success = $updateSuccess
+            message = $updateMessage
+        } | ConvertTo-Json -Compress
+        $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+        [System.IO.File]::WriteAllText($env:UPD_RESULT, $result, $utf8NoBom)
+    } catch {
+        Log-Msg "Could not write update result: $_"
+    }
     Remove-Item Env:UPD_* -ErrorAction SilentlyContinue
     try {
         if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
@@ -735,6 +813,8 @@ try {
             .env("UPD_EXE", &exe)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)
+            .env("UPD_VERSION", version)
+            .env("UPD_RESULT", marker_dir().join("update_result.json"))
             .creation_flags(NO_WIN)
             .spawn()
             .context("launch portable update helper")?;
@@ -849,16 +929,18 @@ pub fn download_and_install(rel: &ReleaseInfo, reopen_gui: bool) -> Result<()> {
                 let sha = parse_sha256_for_asset(&sums, "sim-display-setup.exe")
                     .ok_or_else(|| anyhow!("missing SHA-256 for setup"))?;
                 win::dl(u, &d, &sha)?;
+                clear_update_result_in(&marker_dir())?;
                 let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-                return win::run_setup(&d, &sha, &stage, reopen_gui);
+                return win::run_setup(&d, &sha, &stage, reopen_gui, &rel.version);
             }
             if let Some(u) = rel.portable_url.as_deref() {
                 let d = stage.join("sim-display-portable-windows-x64.zip");
                 let sha = parse_sha256_for_asset(&sums, "sim-display-portable-windows-x64.zip")
                     .ok_or_else(|| anyhow!("missing SHA-256 for zip"))?;
                 win::dl(u, &d, &sha)?;
+                clear_update_result_in(&marker_dir())?;
                 let _ = write_post_update_marker_in(&marker_dir(), &rel.version);
-                return win::run_zip(&d, &sha, &stage, reopen_gui);
+                return win::run_zip(&d, &sha, &stage, reopen_gui, &rel.version);
             }
             bail!("release {} has no Windows assets", rel.tag)
         })();
@@ -955,6 +1037,27 @@ mod tests {
             Some("0.6.3")
         );
         assert_eq!(take_post_update_banner_in(&dir, "0.6.3"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_result_marker_is_consumed_and_reports_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "sim-display-update-result-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("update_result.json"),
+            r#"{"version":"1.2.0","success":false,"message":"installer failed"}"#,
+        )
+        .unwrap();
+        let result = take_update_result_in(&dir).unwrap().unwrap();
+        assert_eq!(result.version, "1.2.0");
+        assert!(!result.success);
+        assert_eq!(result.message, "installer failed");
+        assert!(take_update_result_in(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

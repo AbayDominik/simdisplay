@@ -456,11 +456,13 @@ fn restore_scaling_config_entries_elevated(
     }
     validate_scaling_config_entries(saved)?;
 
-    let all_hardware_ids: Vec<String> = saved
+    let mut all_hardware_ids: Vec<String> = saved
         .iter()
         .filter_map(|entry| entry.key.split('\\').next())
-        .map(str::to_string)
+        .map(str::to_ascii_uppercase)
         .collect();
+    all_hardware_ids.sort_unstable();
+    all_hardware_ids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let current = read_scaling_config_values(&all_hardware_ids)?;
     let mut changed = Vec::new();
     for entry in saved {
@@ -516,7 +518,12 @@ fn restore_scaling_config_entries_elevated(
     }
 
     crate::edid::restart_nvidia_display_adapters()?;
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    if !crate::display::wait_for_active_monitor_count(
+        all_hardware_ids.len(),
+        std::time::Duration::from_secs(3),
+    ) {
+        bail!("timed out waiting for displays to return after restarting the NVIDIA adapter");
+    }
     let restored = read_scaling_config_values(&all_hardware_ids)?;
     for entry in saved {
         if !restored
@@ -1471,8 +1478,8 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
 }
 
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
-/// instead of GPU scaling that NVIDIA Surround flips on). Returns `Ok(true)` if any display was updated.
-pub fn restore_display_scaling() -> Result<bool> {
+/// instead of GPU scaling that NVIDIA Surround flips on). `None` means the driver lacks the setter.
+pub fn restore_display_scaling() -> Result<Option<bool>> {
     let mut saved = saved_modes_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1481,7 +1488,7 @@ pub fn restore_display_scaling() -> Result<bool> {
         // Recover the pre-Surround snapshot written by an earlier process (crash recovery).
         saved = load_saved_modes_from_disk();
         if saved.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         *saved_modes_store()
             .lock()
@@ -1497,7 +1504,7 @@ pub fn restore_display_scaling() -> Result<bool> {
         .collect();
     if wanted.is_empty() {
         clear_saved_modes();
-        return Ok(false);
+        return Ok(Some(false));
     }
 
     let nv = match NvApiSession::open() {
@@ -1508,7 +1515,7 @@ pub fn restore_display_scaling() -> Result<bool> {
         }
     };
     let Some(set_cfg) = nv.set_display_config else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let verify = |label: &str| -> Result<()> {
@@ -1648,7 +1655,7 @@ pub fn restore_display_scaling() -> Result<bool> {
                 Ok(()) => {
                     LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
                     clear_saved_modes();
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
                 Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
             },
@@ -1656,7 +1663,7 @@ pub fn restore_display_scaling() -> Result<bool> {
                 Ok(()) => {
                     LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
                     clear_saved_modes();
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
                 Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
             },

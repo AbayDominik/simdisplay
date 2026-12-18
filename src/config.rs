@@ -818,9 +818,22 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 pub fn parse_and_normalize(bytes: &[u8]) -> Result<Config> {
+    if let Some(version) = future_schema_version(bytes) {
+        anyhow::bail!(
+            "config schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        );
+    }
     let mut cfg = serde_json::from_slice::<Config>(bytes)?;
     cfg.normalize();
     Ok(cfg)
+}
+
+fn future_schema_version(bytes: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()?
+        .get("schema_version")?
+        .as_u64()
+        .filter(|&version| version > u64::from(CURRENT_SCHEMA_VERSION))
 }
 
 pub fn load() -> Result<Config> {
@@ -831,6 +844,11 @@ pub fn load() -> Result<Config> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(err) => return Err(err).with_context(|| format!("read {}", p.display())),
     };
+    if let Some(version) = future_schema_version(&bytes) {
+        anyhow::bail!(
+            "config schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}; the file was left unchanged"
+        );
+    }
     match parse_and_normalize(&bytes) {
         Ok(cfg) => Ok(cfg),
         Err(parse_err) => {
@@ -855,6 +873,20 @@ pub fn load() -> Result<Config> {
 pub fn save(c: &Config) -> Result<()> {
     let p = config_path()?;
     let _lock = acquire_config_lock()?;
+    if c.schema_version > CURRENT_SCHEMA_VERSION {
+        anyhow::bail!(
+            "refusing to save config schema version {} with support for version {}",
+            c.schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+    if let Ok(existing) = fs::read(&p) {
+        if let Some(version) = future_schema_version(&existing) {
+            anyhow::bail!(
+                "refusing to overwrite config schema version {version} with support for version {CURRENT_SCHEMA_VERSION}"
+            );
+        }
+    }
     let mut normalized = c.clone();
     normalized.normalize();
     let body = serde_json::to_vec_pretty(&normalized)?;
@@ -896,6 +928,17 @@ pub fn app_version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_config_schema_is_rejected_without_normalizing_away_its_version() {
+        let newer = format!(r#"{{"schema_version":{}}}"#, CURRENT_SCHEMA_VERSION + 1);
+        let err = parse_and_normalize(newer.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("newer than supported version"));
+        assert_eq!(
+            future_schema_version(newer.as_bytes()),
+            Some(u64::from(CURRENT_SCHEMA_VERSION + 1))
+        );
+    }
 
     #[test]
     fn hotkey_parser_supports_modifiers_arrows_and_numpad() {

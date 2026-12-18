@@ -716,6 +716,36 @@ pub fn enumerate() -> Result<Vec<Active>> {
     Ok(out)
 }
 
+pub(crate) fn wait_for_active_monitor_count(expected: usize, timeout: Duration) -> bool {
+    if expected == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut previous_count = None;
+    let mut stable_samples = 0;
+    loop {
+        if let Ok(active) = enumerate() {
+            let count = active.len();
+            if count >= expected && previous_count == Some(count) {
+                stable_samples += 1;
+                if stable_samples >= 2 {
+                    return true;
+                }
+            } else {
+                stable_samples = 0;
+            }
+            previous_count = Some(count);
+        } else {
+            previous_count = None;
+            stable_samples = 0;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn capture_from_active(active: &[Active], include_dpi_and_hdr: bool) -> Result<Vec<MonitorState>> {
     let mut v = Vec::with_capacity(active.len());
     for m in active {
