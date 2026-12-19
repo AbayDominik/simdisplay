@@ -1,4 +1,4 @@
-# Sim Display v1.2.1
+# Sim Display v1.2.2
 
 ### Polish & Fixes
 
