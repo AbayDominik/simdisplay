@@ -86,7 +86,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                     Ok(()) => {
                         sys::close_ui_window();
                         if tray_ok.load(Ordering::Acquire) {
-                            tray::request_quit();
+                            tray::request_quit_without_revert();
                             tray::wait_for_shutdown(Duration::from_secs(5));
                         }
                         std::process::exit(0);
