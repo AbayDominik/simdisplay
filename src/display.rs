@@ -1092,9 +1092,32 @@ fn apply_inner(
                     for (m, t, is_primary, target_hz) in &plan {
                         let _ = queue_mode(m, t, *is_primary, *target_hz);
                     }
-                    let _ = unsafe {
+                    for (idx, extra) in cur.iter().enumerate() {
+                        if resolved_indices.contains(&idx) {
+                            continue;
+                        }
+                        let mut dm: DEVMODEW = unsafe { zeroed() };
+                        dm.dmSize = size_of::<DEVMODEW>() as u16;
+                        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                        dm.dmPelsWidth = 0;
+                        dm.dmPelsHeight = 0;
+                        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+                        let _ = with_wide(&extra.gdi, |name| unsafe {
+                            ChangeDisplaySettingsExW(
+                                name,
+                                Some(&dm as *const DEVMODEW),
+                                None,
+                                CDS_UPDATEREGISTRY | CDS_NORESET,
+                                None,
+                            )
+                        });
+                    }
+                    let retry_rc = unsafe {
                         ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
                     };
+                    if retry_rc != DISP_CHANGE_SUCCESSFUL {
+                        flush_pending_display_changes();
+                    }
                     wait_until_displays(Duration::from_millis(2000), |active| {
                         active.len() == wanted_monitors.len()
                             && resolve_monitors(active, &wanted_monitors)

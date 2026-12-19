@@ -249,21 +249,23 @@ fn handle_ipc_request(
         ))),
         IpcRequest::ModifyConfig(mut new_cfg) => {
             new_cfg.normalize();
-            let (cfg_to_save, hotkey_changed, check_enabled, auto_enabled) = {
+            let arc_cfg = Arc::new(new_cfg);
+            if let Err(e) = config::save(&arc_cfg) {
+                engine::log(shared, format!("save failed: {e:#}"));
+                return IpcResponse::State(Box::new(build_snapshot(
+                    shared, tray_ok, updates, false, 0, None,
+                )));
+            }
+            let (hotkey_changed, check_enabled, auto_enabled) = {
                 let mut g = engine::lock(shared);
-                let hotkey_changed = g.cfg.restore_hotkey != new_cfg.restore_hotkey;
-                let check_enabled = !g.cfg.check_updates && new_cfg.check_updates;
-                let auto_enabled = !g.cfg.auto_update && new_cfg.auto_update;
-                let arc_cfg = Arc::new(new_cfg);
+                let hotkey_changed = g.cfg.restore_hotkey != arc_cfg.restore_hotkey;
+                let check_enabled = !g.cfg.check_updates && arc_cfg.check_updates;
+                let auto_enabled = !g.cfg.auto_update && arc_cfg.auto_update;
                 g.cfg = Arc::clone(&arc_cfg);
                 g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                (arc_cfg, hotkey_changed, check_enabled, auto_enabled)
+                (hotkey_changed, check_enabled, auto_enabled)
             };
-            let save_res = config::save(&cfg_to_save);
             engine::notify_changed(shared);
-            if let Err(e) = save_res {
-                engine::log(shared, format!("save failed: {e:#}"));
-            }
             if hotkey_changed {
                 tray::reload_hotkey();
             }
@@ -765,11 +767,12 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
 }
 
 pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
-    let next_cfg = {
-        let mut cfg = ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut cfg);
-        cfg.clone()
-    };
+    let mut next_cfg = ipc
+        .latest_cfg
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    f(&mut next_cfg);
     if let Some(IpcResponse::State(snap)) = ipc_call(ipc, &IpcRequest::ModifyConfig(next_cfg)) {
         if let Some(cfg) = snap.cfg {
             *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;

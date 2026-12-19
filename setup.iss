@@ -80,8 +80,13 @@ begin
   begin
     if FileExists(ExpandConstant('{win}\System32\Tasks\SimDisplay')) or (Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplay', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then
       ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplay /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplayScalingRestore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplayScalingRestore /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if DirExists(ExpandConstant('{commonappdata}\sim-display')) or FileExists(ExpandConstant('{win}\System32\Tasks\SimDisplayScalingRestore')) or (Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN SimDisplayScalingRestore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)) then
+    begin
+      if FileExists(ExpandConstant('{app}\sim-display-gui.exe')) then
+        ShellExec('runas', ExpandConstant('{app}\sim-display-gui.exe'), '--remove-scaling-restore-task', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      else
+        ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN SimDisplayScalingRestore /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
   end
   else if CurUninstallStep = usPostUninstall then
   begin

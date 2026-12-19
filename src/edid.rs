@@ -440,7 +440,9 @@ pub fn device_path_to_reg_subkey(device_path: &str) -> Option<String> {
     let bus = parts.next()?;
     let hw = parts.next()?;
     let inst = parts.next()?;
-    if !bus.eq_ignore_ascii_case("DISPLAY") || hw.is_empty() || inst.is_empty() {
+    let valid_part =
+        |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['\\', '/', '\0']);
+    if !bus.eq_ignore_ascii_case("DISPLAY") || !valid_part(hw) || !valid_part(inst) {
         return None;
     }
     Some(format!(
@@ -656,6 +658,9 @@ mod win {
         unsafe {
             let _ = RegCloseKey(ov_key);
         }
+        if res.is_err() {
+            let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
+        }
         res
     }
 
@@ -682,7 +687,7 @@ mod win {
             )
         })?;
 
-        let mut patched_count = 0usize;
+        let mut pending_writes: Vec<(String, Vec<[u8; 128]>)> = Vec::new();
         for (mon_edid, check) in edids.iter().zip(report.monitors.iter()) {
             match &check.status {
                 MonitorMatchStatus::Matched => continue,
@@ -695,11 +700,14 @@ mod win {
                     let base_blocks = read_original_hardware_edid(&mon_edid.device_path)
                         .unwrap_or_else(|| mon_edid.blocks.clone());
                     let new_blocks = patch_edid_for_timing(&base_blocks, ref_timing)?;
-                    write_override_blocks(&mon_edid.device_path, &new_blocks)?;
-                    patched_count += 1;
+                    pending_writes.push((mon_edid.device_path.clone(), new_blocks));
                 }
             }
         }
+        for (device_path, new_blocks) in &pending_writes {
+            write_override_blocks(device_path, new_blocks)?;
+        }
+        let patched_count = pending_writes.len();
         if patched_count > 0 {
             restart_display_adapters()?;
         }
@@ -770,6 +778,18 @@ mod win {
             .creation_flags(NO_WIN)
             .output()
             .context("run pnputil /enum-devices")?;
+        if !out.status.success() {
+            let code = out
+                .status
+                .code()
+                .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+            let detail = String::from_utf8_lossy(&out.stderr);
+            let detail = detail.trim();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = stdout.trim();
+            let msg = if !detail.is_empty() { detail } else { stdout };
+            bail!("pnputil /enum-devices failed (exit {code}: {msg})");
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         let ids = if nvidia_only {
             super::nvidia_pnputil_display_instance_ids(&text)
@@ -785,13 +805,29 @@ mod win {
             );
         }
         for id in ids {
-            let status = Command::new(&exe)
+            let out = Command::new(&exe)
                 .args(["/restart-device", &id])
                 .creation_flags(NO_WIN)
-                .status()
+                .output()
                 .with_context(|| format!("restart display adapter {id}"))?;
-            if !status.success() {
-                bail!("pnputil /restart-device failed for {id}; reboot Windows to apply EDID_OVERRIDE");
+            if !out.status.success() {
+                let code = out
+                    .status
+                    .code()
+                    .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                let detail = String::from_utf8_lossy(&out.stderr);
+                let detail = detail.trim();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stdout = stdout.trim();
+                let msg = if !detail.is_empty() { detail } else { stdout };
+                if msg.is_empty() {
+                    bail!(
+                        "pnputil /restart-device failed for {id} (exit {code}); reboot Windows to apply EDID_OVERRIDE"
+                    );
+                }
+                bail!(
+                    "pnputil /restart-device failed for {id} (exit {code}: {msg}); reboot Windows to apply EDID_OVERRIDE"
+                );
             }
         }
         Ok(())
@@ -912,6 +948,8 @@ mod tests {
             )
         );
         assert_eq!(device_path_to_reg_subkey(r"\\?\USB#VID_1234#1234"), None);
+        assert_eq!(device_path_to_reg_subkey(r"\\?\DISPLAY#..#inst"), None);
+        assert_eq!(device_path_to_reg_subkey(r"\\?\DISPLAY#AUS271D#a\b"), None);
     }
 
     #[test]

@@ -288,7 +288,18 @@ mod win {
         CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
+    use ureq::ResponseExt as _;
+
     const NO_WIN: u32 = 0x0800_0000;
+
+    fn ensure_https_response(resp: &ureq::http::Response<ureq::Body>) -> Result<()> {
+        if let Some(history) = resp.get_redirect_history() {
+            for uri in history {
+                ensure_https(&uri.to_string())?;
+            }
+        }
+        ensure_https(&resp.get_uri().to_string())
+    }
 
     pub(super) fn ensure_https(url: &str) -> Result<()> {
         let Some(rest) = url.strip_prefix("https://") else {
@@ -342,12 +353,13 @@ mod win {
     }
 
     pub fn is_reparse_point(path: &Path) -> bool {
-        std::fs::symlink_metadata(path)
-            .map(|m| {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => {
                 m.file_type().is_symlink()
                     || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
-            })
-            .unwrap_or(false)
+            }
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     fn read_capped_string(
@@ -370,10 +382,12 @@ mod win {
             .header("Accept", "application/vnd.github+json")
             .config()
             .https_only(true)
+            .save_redirect_history(true)
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .call()
             .with_context(|| format!("HTTPS GET failed for {url}"))?;
+        ensure_https_response(&resp)?;
         read_capped_string(resp, MAX_TEXT_RESPONSE_BYTES)
     }
 
@@ -387,6 +401,7 @@ mod win {
             .header("Accept", "application/vnd.github+json")
             .config()
             .https_only(true)
+            .save_redirect_history(true)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         if let Some(tag) = etag {
@@ -395,6 +410,7 @@ mod win {
         let resp = req
             .call()
             .with_context(|| format!("HTTPS GET failed for {url}"))?;
+        ensure_https_response(&resp)?;
         if resp.status().as_u16() == 304 {
             return Ok((None, etag.map(str::to_string)));
         }
@@ -413,10 +429,12 @@ mod win {
             .header("User-Agent", &format!("sim-display/{CURRENT_VERSION}"))
             .config()
             .https_only(true)
+            .save_redirect_history(true)
             .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .call()
             .with_context(|| format!("HTTPS download failed for {url}"))?;
+        ensure_https_response(&resp)?;
         let mut reader = resp.body_mut().as_reader();
         let mut file = OpenOptions::new()
             .write(true)
@@ -485,7 +503,13 @@ mod win {
                 base.display()
             );
         }
-        let parent = base.join("sim-display");
+        // Keep elevated updater staging separate from %ProgramData%\sim-display, which
+        // grants BUILTIN\Users read/execute access for the scaling recovery helper.
+        let parent = if elevated {
+            base.join("sim-display-updates")
+        } else {
+            base.join("sim-display")
+        };
         if is_reparse_point(&parent) {
             bail!(
                 "refusing to stage update under reparse point {}",
@@ -829,6 +853,7 @@ pub fn cleanup_stale_stage_dirs() {
         roots.push(PathBuf::from(local).join("sim-display"));
     }
     if let Some(pd) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(&pd).join("sim-display-updates"));
         roots.push(PathBuf::from(pd).join("sim-display"));
     }
     for root in roots {
@@ -853,7 +878,7 @@ pub fn cleanup_stale_stage_dirs() {
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
-                    .is_none_or(|age| age > std::time::Duration::from_secs(600));
+                    .is_some_and(|age| age > std::time::Duration::from_secs(600));
                 if old_enough {
                     let _ = std::fs::remove_dir_all(&path);
                 }

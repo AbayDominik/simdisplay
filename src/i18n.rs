@@ -480,8 +480,8 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "EDID override changes still require administrator access." => {
             "Az EDID-felülírások módosításához továbbra is rendszergazdai jogosultság szükséges."
         }
-        "Set up the SYSTEM scaling helper once to enable Surround without running Sim Display as administrator." => {
-            "Állítsd be egyszer a SYSTEM méretezési segédprogramot, hogy a Surround a Sim Display rendszergazdaként való futtatása nélkül is használható legyen."
+        "Set up the elevated scaling helper once to enable Surround without running Sim Display as administrator." => {
+            "Állítsd be egyszer az emelt jogosultságú méretezési segédprogramot, hogy a Surround a Sim Display rendszergazdaként való futtatása nélkül is használható legyen."
         }
         "After setup, the helper runs only for scaling capture or restore—not in the background or during gameplay." => {
             "A segédprogram beállítás után csak a méretezési állapot mentésekor vagy visszaállításakor fut; nem fut a háttérben és játék közben sem."
@@ -541,6 +541,9 @@ pub fn status(language: Language, value: &str) -> Cow<'_, str> {
     if value == "idle" {
         return Cow::Borrowed("Készenlét");
     }
+    if value == "NVIDIA Surround active" {
+        return Cow::Borrowed("NVIDIA Surround aktív");
+    }
     if let Some(name) = value
         .strip_prefix("waiting for ")
         .and_then(|value| value.strip_suffix(" focus"))
@@ -558,6 +561,15 @@ pub fn status(language: Language, value: &str) -> Cow<'_, str> {
     }
     if let Some(name) = value.strip_suffix(" in background") {
         return Cow::Owned(format!("{name} a háttérben"));
+    }
+    if let Some(name) = value.strip_suffix(" paused") {
+        return Cow::Owned(format!("{name} szüneteltetve"));
+    }
+    if let Some(name) = value.strip_suffix(" (display switch failed)") {
+        return Cow::Owned(format!("{name} (sikertelen kijelzőváltás)"));
+    }
+    if let Some(name) = value.strip_suffix(" (profile timed out)") {
+        return Cow::Owned(format!("{name} (a profil megerősítése lejárt)"));
     }
     Cow::Borrowed(value)
 }
@@ -587,6 +599,8 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "Nincs mentett elrendezés – minden kijelző bekapcsolása",
         ),
         ("all monitors on", "Minden kijelző bekapcsolva"),
+        ("exiting NVIDIA Surround...", "Kilépés az NVIDIA Surroundból..."),
+        ("NVIDIA Surround disabled", "NVIDIA Surround kikapcsolva"),
         (
             "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
             "Az NVIDIA kijelző/GPU méretezési beállítása visszaállítva a Surround előtti mentésből",
@@ -745,6 +759,14 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                 (
                     "could not confirm NVIDIA Surround is inactive; keeping recovery state: ",
                     "Nem sikerült megerősíteni az NVIDIA Surround kikapcsolását; a helyreállítási állapot megőrzése: ",
+                ),
+                (
+                    "could not exit NVIDIA Surround; keeping recovery state: ",
+                    "Nem sikerült kilépni az NVIDIA Surroundból; a helyreállítási állapot megőrzése: ",
+                ),
+                (
+                    "re-applying layout after adapter restart failed: ",
+                    "Az elrendezés újbóli alkalmazása a videokártya újraindítása után sikertelen: ",
                 ),
                 (
                     "could not restore NVIDIA Display/GPU scaling selection: ",

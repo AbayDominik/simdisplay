@@ -285,7 +285,7 @@ Actual CPU and memory usage depend on the application state and enabled features
 
 ### CPU diagnostics
 
-For optional per-thread CPU sampling, set the following environment variable before launching the GUI:
+When built with `--features cpu-diag`, enable optional per-thread CPU sampling by setting the following environment variable before launching the GUI:
 
 ```text
 SIM_DISPLAY_CPU_DIAGNOSTICS=1

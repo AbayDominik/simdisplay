@@ -48,6 +48,7 @@ enum ScalingHelperRequest {
     },
     Restore {
         request_id: String,
+        #[serde(default)]
         saved: Vec<SavedScalingConfig>,
         force_restart: bool,
     },
@@ -216,18 +217,49 @@ fn validate_scaling_config_entries(saved: &[SavedScalingConfig]) -> Result<()> {
     Ok(())
 }
 
+fn is_regular_non_reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x0000_0400;
+    m.file_type().is_file()
+        && !m.file_type().is_symlink()
+        && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_FLAG == 0
+}
+
+fn is_regular_non_reparse_path(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| is_regular_non_reparse(&m))
+}
+
 pub fn has_scaling_config_snapshot() -> bool {
-    saved_scaling_config_path().is_some_and(|path| path.is_file())
+    crate::sys::scaling_snapshot_path().is_ok_and(|path| is_regular_non_reparse_path(&path))
+        || saved_scaling_config_path().is_some_and(|path| is_regular_non_reparse_path(&path))
 }
 
 fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
-    let path = saved_scaling_config_path()
-        .ok_or_else(|| anyhow!("could not locate Sim Display configuration directory"))?;
-    if path.exists() {
-        bail!(
-            "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
-            path.display()
-        );
+    if let Ok(path) = crate::sys::scaling_snapshot_path() {
+        match path.symlink_metadata() {
+            Ok(_) => bail!(
+                "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!(
+                "could not inspect NVIDIA scaling recovery snapshot {}: {e}",
+                path.display()
+            ),
+        }
+    }
+    if let Some(legacy_path) = saved_scaling_config_path() {
+        match legacy_path.symlink_metadata() {
+            Ok(_) => bail!(
+                "a legacy NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+                legacy_path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!(
+                "could not inspect legacy NVIDIA scaling recovery snapshot {}: {e}",
+                legacy_path.display()
+            ),
+        }
     }
     let mut hardware_ids: Vec<String> = device_paths
         .iter()
@@ -240,23 +272,33 @@ fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
         bail!("could not identify connected NVIDIA displays for scaling-state backup");
     }
     ensure_surround_inactive()?;
-    let saved = if crate::sys::is_elevated() {
-        snapshot_scaling_config_elevated(&hardware_ids)?
+    if crate::sys::is_elevated() {
+        let dir = crate::sys::create_scaling_result_dir()?;
+        let snapshot_path = dir.join("snapshot.json");
+        match snapshot_path.symlink_metadata() {
+            Ok(_) => bail!(
+                "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+                snapshot_path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!(
+                "could not inspect NVIDIA scaling recovery snapshot {}: {e}",
+                snapshot_path.display()
+            ),
+        }
+        let saved = snapshot_scaling_config_elevated(&hardware_ids)?;
+        crate::sys::write_scaling_state_file(&snapshot_path, &serde_json::to_vec(&saved)?)?;
     } else {
         if !crate::sys::scaling_restore_task_installed() {
             bail!(
                 "set up automatic scaling recovery once in the Surround settings before enabling Surround"
             );
         }
-        request_scaling_helper(ScalingHelperRequest::Capture {
+        let _ = request_scaling_helper(ScalingHelperRequest::Capture {
             request_id: scaling_helper_request_id(),
-            hardware_ids: hardware_ids.clone(),
-        })?
-        .captured_scaling_config
-        .ok_or_else(|| anyhow!("elevated NVIDIA scaling capture returned no snapshot"))?
-    };
-    validate_scaling_config_for_hardware_ids(&saved, &hardware_ids)?;
-    crate::config::write_atomic(&path, &serde_json::to_vec(&saved)?)?;
+            hardware_ids,
+        })?;
+    }
     Ok(())
 }
 
@@ -316,46 +358,143 @@ fn ensure_surround_inactive() -> Result<()> {
 /// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
 /// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
 pub fn restore_scaling_config() -> Result<bool> {
-    let Some(path) = saved_scaling_config_path() else {
-        return Ok(false);
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => bail!("could not read NVIDIA scaling recovery snapshot: {e}"),
-    };
-    let saved: Vec<SavedScalingConfig> = serde_json::from_slice(&bytes)
-        .map_err(|e| anyhow!("invalid NVIDIA scaling recovery snapshot: {e}"))?;
-    if saved.is_empty() {
-        std::fs::remove_file(path)?;
-        return Ok(false);
-    }
-    validate_scaling_config_entries(&saved)?;
-    ensure_surround_inactive()?;
-    let legacy_pending = scaling_restore_pending_path().is_some_and(|path| path.exists());
-    if crate::sys::is_elevated() && !crate::sys::scaling_restore_task_installed() {
-        let restarted = restore_scaling_config_entries_elevated(
-            &saved,
-            &scaling_restore_pending_path()
-                .ok_or_else(|| anyhow!("could not locate NVIDIA scaling recovery state"))?,
-            false,
-        )?;
-        std::fs::remove_file(path)?;
-        return Ok(restarted);
-    }
-    let result = request_scaling_helper(ScalingHelperRequest::Restore {
-        request_id: scaling_helper_request_id(),
-        saved,
-        force_restart: legacy_pending,
-    })?;
-    if let Some(pending_path) = scaling_restore_pending_path() {
-        match std::fs::remove_file(pending_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => bail!("could not clear the previous NVIDIA scaling restart marker: {e}"),
+    let mut protected_snapshot: Option<(std::path::PathBuf, Vec<u8>)> = None;
+    match crate::sys::scaling_snapshot_path() {
+        Ok(snapshot_path) => {
+            if let Some(bytes) = crate::sys::read_scaling_state_file(&snapshot_path)? {
+                protected_snapshot = Some((snapshot_path, bytes));
+            }
+        }
+        Err(e) => {
+            let ipc_dir_present_or_tampered = std::env::var_os("ProgramData").is_some_and(|base| {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x0000_0400;
+                let bad_or_inaccessible = |p: &std::path::Path| match std::fs::symlink_metadata(p) {
+                    Ok(m) => {
+                        m.file_type().is_symlink()
+                            || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_FLAG != 0
+                    }
+                    Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+                };
+                let base_path = std::path::PathBuf::from(base);
+                let parent = base_path.join("sim-display");
+                let ipc_exists_or_inaccessible =
+                    match std::fs::symlink_metadata(parent.join("scaling-ipc")) {
+                        Ok(_) => true,
+                        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+                    };
+                bad_or_inaccessible(&base_path)
+                    || bad_or_inaccessible(&parent)
+                    || ipc_exists_or_inaccessible
+            });
+            if ipc_dir_present_or_tampered {
+                return Err(e);
+            }
         }
     }
-    std::fs::remove_file(path)?;
+    let legacy_path = match saved_scaling_config_path() {
+        Some(path) => match std::fs::symlink_metadata(&path) {
+            Ok(m) if is_regular_non_reparse(&m) => Some(path),
+            Ok(_) => anyhow::bail!(
+                "refusing to use legacy NVIDIA scaling recovery snapshot through a reparse point or non-file: {}",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => anyhow::bail!("could not inspect legacy NVIDIA scaling recovery snapshot: {e}"),
+        },
+        None => None,
+    };
+    let legacy_pending = match scaling_restore_pending_path() {
+        Some(path) => match std::fs::symlink_metadata(&path) {
+            Ok(m) if is_regular_non_reparse(&m) => true,
+            Ok(_) => bail!(
+                "refusing to use legacy NVIDIA scaling restart marker through a reparse point or non-file: {}",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => bail!(
+                "could not inspect legacy NVIDIA scaling restart marker {}: {e}",
+                path.display()
+            ),
+        },
+        None => false,
+    };
+
+    if crate::sys::is_elevated() {
+        let (snapshot_path, bytes, is_protected) = if let Some((path, bytes)) = protected_snapshot {
+            (path, bytes, true)
+        } else if let Some(path) = legacy_path {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| anyhow!("could not read NVIDIA scaling recovery snapshot: {e}"))?;
+            (path, bytes, false)
+        } else {
+            return Ok(false);
+        };
+        let saved: Vec<SavedScalingConfig> = serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow!("invalid NVIDIA scaling recovery snapshot: {e}"))?;
+        if saved.is_empty() {
+            if is_protected {
+                crate::sys::remove_scaling_state_file(&snapshot_path)?;
+            } else {
+                std::fs::remove_file(&snapshot_path)?;
+            }
+            return Ok(false);
+        }
+        validate_scaling_config_entries(&saved)?;
+        ensure_surround_inactive()?;
+        let pending_path = crate::sys::create_scaling_result_dir()?.join("restart-pending");
+        let restarted =
+            restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending)?;
+        if legacy_path.is_none() || !is_protected || restarted {
+            if let Some(old_pending) = scaling_restore_pending_path() {
+                if is_regular_non_reparse_path(&old_pending) {
+                    match std::fs::remove_file(old_pending) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            anyhow::bail!(
+                                "could not clear the previous NVIDIA scaling restart marker: {e}"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if is_protected {
+            crate::sys::remove_scaling_state_file(&snapshot_path)?;
+        } else {
+            std::fs::remove_file(&snapshot_path)?;
+        }
+        return Ok(restarted);
+    }
+
+    if protected_snapshot.is_none() {
+        if legacy_path.is_some() {
+            bail!(
+                "a legacy NVIDIA scaling recovery snapshot exists; run Sim Display as Administrator once to restore it safely"
+            );
+        }
+        return Ok(false);
+    }
+    ensure_surround_inactive()?;
+    let result = request_scaling_helper(ScalingHelperRequest::Restore {
+        request_id: scaling_helper_request_id(),
+        saved: Vec::new(),
+        force_restart: legacy_pending,
+    })?;
+    if legacy_path.is_none() || result.restarted_adapter {
+        if let Some(old_pending) = scaling_restore_pending_path() {
+            if is_regular_non_reparse_path(&old_pending) {
+                match std::fs::remove_file(old_pending) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => anyhow::bail!(
+                        "could not clear the previous NVIDIA scaling restart marker: {e}"
+                    ),
+                }
+            }
+        }
+    }
     Ok(result.restarted_adapter)
 }
 
@@ -376,18 +515,43 @@ fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestor
 pub fn run_scaling_helper(request_path: &std::path::Path) -> Result<()> {
     use std::io::Read;
 
-    let request_file = std::fs::File::open(request_path)
-        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
+    let metadata = std::fs::symlink_metadata(request_path).map_err(|e| {
+        let msg = format!("could not inspect NVIDIA scaling helper request: {e}");
+        crate::sys::append_scaling_helper_log(&msg);
+        anyhow!(msg)
+    })?;
+    if !is_regular_non_reparse(&metadata) {
+        let msg = format!(
+            "refusing to read NVIDIA scaling helper request through a reparse point or non-file: {}",
+            request_path.display()
+        );
+        crate::sys::append_scaling_helper_log(&msg);
+        bail!(msg);
+    }
+    let request_file = std::fs::File::open(request_path).map_err(|e| {
+        let msg = format!("could not read NVIDIA scaling helper request: {e}");
+        crate::sys::append_scaling_helper_log(&msg);
+        anyhow!(msg)
+    })?;
     let mut request_bytes = Vec::new();
     request_file
         .take(MAX_SCALING_HELPER_REQUEST_BYTES + 1)
         .read_to_end(&mut request_bytes)
-        .map_err(|e| anyhow!("could not read NVIDIA scaling helper request: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("could not read NVIDIA scaling helper request: {e}");
+            crate::sys::append_scaling_helper_log(&msg);
+            anyhow!(msg)
+        })?;
     if request_bytes.len() as u64 > MAX_SCALING_HELPER_REQUEST_BYTES {
-        bail!("NVIDIA scaling helper request is too large");
+        let msg = "NVIDIA scaling helper request is too large";
+        crate::sys::append_scaling_helper_log(msg);
+        bail!("{msg}");
     }
-    let request: ScalingHelperRequest = serde_json::from_slice(&request_bytes)
-        .map_err(|e| anyhow!("invalid NVIDIA scaling helper request: {e}"))?;
+    let request: ScalingHelperRequest = serde_json::from_slice(&request_bytes).map_err(|e| {
+        let msg = format!("invalid NVIDIA scaling helper request: {e}");
+        crate::sys::append_scaling_helper_log(&msg);
+        anyhow!(msg)
+    })?;
     let request_id = request.request_id().to_string();
     let result = match run_scaling_helper_operation(request) {
         Ok(mut result) => {
@@ -401,8 +565,11 @@ pub fn run_scaling_helper(request_path: &std::path::Path) -> Result<()> {
             captured_scaling_config: None,
         },
     };
+    if let Some(error) = &result.error {
+        crate::sys::append_scaling_helper_log(&format!("scaling helper failed: {error}"));
+    }
     let path = crate::sys::scaling_restore_task_result_path()?;
-    crate::config::write_atomic(&path, &serde_json::to_vec(&result)?)?;
+    crate::sys::write_scaling_state_file(&path, &serde_json::to_vec(&result)?)?;
     Ok(())
 }
 
@@ -415,27 +582,65 @@ fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<Scaling
             request_id,
             hardware_ids,
         } => {
+            ensure_surround_inactive()?;
+            let snapshot_path = crate::sys::create_scaling_result_dir()?.join("snapshot.json");
+            match snapshot_path.symlink_metadata() {
+                Ok(_) => bail!(
+                    "an NVIDIA scaling recovery snapshot already exists at {}; restore that state before enabling Surround again",
+                    snapshot_path.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!(
+                    "could not inspect NVIDIA scaling recovery snapshot {}: {e}",
+                    snapshot_path.display()
+                ),
+            }
             let captured_scaling_config = snapshot_scaling_config_elevated(&hardware_ids)?;
+            crate::sys::write_scaling_state_file(
+                &snapshot_path,
+                &serde_json::to_vec(&captured_scaling_config)?,
+            )?;
             Ok(ScalingRestoreTaskResult {
                 request_id,
                 restarted_adapter: false,
                 error: None,
-                captured_scaling_config: Some(captured_scaling_config),
+                captured_scaling_config: None,
             })
         }
         ScalingHelperRequest::Restore {
             request_id,
-            saved,
+            saved: _,
             force_restart,
         } => {
+            ensure_surround_inactive()?;
+            let snapshot_path = crate::sys::scaling_snapshot_path()?;
+            let Some(bytes) = crate::sys::read_scaling_state_file(&snapshot_path)? else {
+                return Ok(ScalingRestoreTaskResult {
+                    request_id,
+                    restarted_adapter: false,
+                    error: None,
+                    captured_scaling_config: None,
+                });
+            };
+            let saved: Vec<SavedScalingConfig> = serde_json::from_slice(&bytes)
+                .map_err(|e| anyhow!("invalid NVIDIA scaling recovery snapshot: {e}"))?;
+            if saved.is_empty() {
+                crate::sys::remove_scaling_state_file(&snapshot_path)?;
+                return Ok(ScalingRestoreTaskResult {
+                    request_id,
+                    restarted_adapter: false,
+                    error: None,
+                    captured_scaling_config: None,
+                });
+            }
+            validate_scaling_config_entries(&saved)?;
             let pending_path = crate::sys::scaling_restore_task_pending_path()?;
+            let restarted_adapter =
+                restore_scaling_config_entries_elevated(&saved, &pending_path, force_restart)?;
+            crate::sys::remove_scaling_state_file(&snapshot_path)?;
             Ok(ScalingRestoreTaskResult {
                 request_id,
-                restarted_adapter: restore_scaling_config_entries_elevated(
-                    &saved,
-                    &pending_path,
-                    force_restart,
-                )?,
+                restarted_adapter,
                 error: None,
                 captured_scaling_config: None,
             })
@@ -479,12 +684,20 @@ fn restore_scaling_config_entries_elevated(
             changed.push(entry);
         }
     }
-    if changed.is_empty() && !pending_path.exists() && !force_restart {
+    let pending_exists = match pending_path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => bail!(
+            "could not inspect NVIDIA scaling restart marker {}: {e}",
+            pending_path.display()
+        ),
+    };
+    if changed.is_empty() && !pending_exists && !force_restart {
         return Ok(false);
     }
 
-    if !pending_path.exists() {
-        crate::config::write_atomic(pending_path, b"restart required")?;
+    if !pending_exists {
+        crate::sys::write_scaling_state_file(pending_path, b"restart required")?;
     }
     for entry in changed {
         let hex = entry
@@ -517,10 +730,14 @@ fn restore_scaling_config_entries_elevated(
         }
     }
 
+    let expected_monitors = crate::display::enumerate()
+        .map(|active| active.len())
+        .unwrap_or(all_hardware_ids.len())
+        .max(1);
     crate::edid::restart_nvidia_display_adapters()?;
     if !crate::display::wait_for_active_monitor_count(
-        all_hardware_ids.len(),
-        std::time::Duration::from_secs(3),
+        expected_monitors,
+        std::time::Duration::from_secs(15),
     ) {
         bail!("timed out waiting for displays to return after restarting the NVIDIA adapter");
     }
@@ -536,11 +753,8 @@ fn restore_scaling_config_entries_elevated(
             );
         }
     }
-    match std::fs::remove_file(pending_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => bail!("could not clear NVIDIA scaling restart marker: {e}"),
-    }
+    crate::sys::remove_scaling_state_file(pending_path)
+        .map_err(|e| anyhow!("could not clear NVIDIA scaling restart marker: {e:#}"))?;
     Ok(true)
 }
 
@@ -1249,6 +1463,8 @@ pub fn enable_surround(
 
     // Remember each monitor's pre-Surround native mode and NV_SCALING (Display vs GPU scaling)
     // so exiting Surround restores native modes and Display scaling ("Megjelenítő") cleanly.
+    let had_scaling_snapshot = has_scaling_config_snapshot();
+    let had_saved_modes = saved_modes_path().is_some_and(|p| is_regular_non_reparse_path(&p));
     nv.snapshot_display_modes()?;
 
     let mut grid = NvMosaicGridTopoV2 {
@@ -1283,7 +1499,28 @@ pub fn enable_surround(
         };
     }
 
-    nv.set_grids(&[grid])
+    let res = nv.set_grids(&[grid]);
+    if let Err(err) = res {
+        let still_active = nv
+            .enum_grids()
+            .map(|grids| grids.iter().any(|g| g.display_count > 1))
+            .unwrap_or(true);
+        drop(nv);
+        if !still_active {
+            if !had_scaling_snapshot {
+                if let Err(restore_err) = restore_scaling_config() {
+                    return Err(anyhow::anyhow!(
+                        "{err:#} (additionally, cleaning up the NVIDIA scaling snapshot failed: {restore_err:#})"
+                    ));
+                }
+            }
+            if !had_saved_modes {
+                clear_saved_modes();
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Disable any active NVIDIA Surround / Mosaic grid cleanly.

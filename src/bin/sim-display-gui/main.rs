@@ -111,6 +111,7 @@ struct App {
     scaling_restore_task_ready: bool,
     scaling_restore_task_setup_pending: bool,
     scaling_restore_task_setup_started: Option<Instant>,
+    scaling_restore_task_setup_started_wall: Option<std::time::SystemTime>,
     last_scaling_restore_task_check: Instant,
     page: Page,
     monitors: Vec<MonitorState>,
@@ -279,6 +280,7 @@ impl App {
             scaling_restore_task_ready: sys::scaling_restore_task_installed(),
             scaling_restore_task_setup_pending: false,
             scaling_restore_task_setup_started: None,
+            scaling_restore_task_setup_started_wall: None,
             last_scaling_restore_task_check: Instant::now(),
             page: Page::Overview,
             monitors,
@@ -548,6 +550,7 @@ impl eframe::App for App {
             if self.scaling_restore_task_ready {
                 self.scaling_restore_task_setup_pending = false;
                 self.scaling_restore_task_setup_started = None;
+                self.scaling_restore_task_setup_started_wall = None;
                 self.surround_feedback = Some((
                     true,
                     i18n::text(
@@ -556,12 +559,21 @@ impl eframe::App for App {
                     )
                     .to_string(),
                 ));
+            } else if let Some(err) = self
+                .scaling_restore_task_setup_started_wall
+                .and_then(sys::scaling_restore_setup_error_since)
+            {
+                self.scaling_restore_task_setup_pending = false;
+                self.scaling_restore_task_setup_started = None;
+                self.scaling_restore_task_setup_started_wall = None;
+                self.surround_feedback = Some((false, err));
             } else if self
                 .scaling_restore_task_setup_started
                 .is_some_and(|started| started.elapsed() >= Duration::from_secs(90))
             {
                 self.scaling_restore_task_setup_pending = false;
                 self.scaling_restore_task_setup_started = None;
+                self.scaling_restore_task_setup_started_wall = None;
                 self.surround_feedback = Some((
                     false,
                     i18n::text(
@@ -2363,7 +2375,7 @@ impl eframe::App for App {
                                     ui.horizontal(|ui| {
                                         ui.label(i18n::text(
                                             language,
-                                            "Set up the SYSTEM scaling helper once to enable Surround without running Sim Display as administrator.",
+                                            "Set up the elevated scaling helper once to enable Surround without running Sim Display as administrator.",
                                         ));
                                         if ui
                                             .add_enabled(
@@ -2375,11 +2387,14 @@ impl eframe::App for App {
                                             )
                                             .clicked()
                                         {
+                                            let started_wall = std::time::SystemTime::now();
                                             match sys::request_scaling_restore_task_setup() {
                                                 Ok(()) => {
                                                     self.scaling_restore_task_setup_pending = true;
                                                     self.scaling_restore_task_setup_started =
                                                         Some(Instant::now());
+                                                    self.scaling_restore_task_setup_started_wall =
+                                                        Some(started_wall);
                                                     self.last_scaling_restore_task_check =
                                                         Instant::now();
                                                     self.surround_feedback = Some((
@@ -2739,11 +2754,27 @@ impl eframe::App for App {
                                             language,
                                             "Choose the game's .exe. Sim Display matches its running process by executable name.",
                                         ));
-                                    ui.text_edit_singleline(&mut self.rule_exe)
+                                    if ui
+                                        .text_edit_singleline(&mut self.rule_exe)
                                         .on_hover_text(i18n::text(
                                             language,
                                             "The selected executable name is used to find the running game window.",
-                                        ));
+                                        ))
+                                        .changed()
+                                    {
+                                        let matches_picked = self
+                                            .rule_picked_path
+                                            .as_deref()
+                                            .and_then(process_name)
+                                            .is_some_and(|picked_name| {
+                                                picked_name
+                                                    .eq_ignore_ascii_case(self.rule_exe.trim())
+                                            });
+                                        if !matches_picked {
+                                            self.rule_picked_path = None;
+                                            self.rule_match_exact_path = false;
+                                        }
+                                    }
                                     if ui
                                         .button(i18n::text(language, "Browse…"))
                                         .on_hover_text(i18n::text(
@@ -3536,6 +3567,17 @@ fn main() -> Result<(), eframe::Error> {
         }
         return Ok(());
     }
+    if args
+        .iter()
+        .any(|arg| arg == "--remove-scaling-restore-task")
+    {
+        if let Err(e) = sys::remove_scaling_restore_task() {
+            sys::show_error_dialog(&format!(
+                "Could not remove automatic scaling recovery:\n\n{e:#}"
+            ));
+        }
+        return Ok(());
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--nvidia-scaling-helper") {
         let request_path = args
             .get(index + 1)
@@ -3544,7 +3586,8 @@ fn main() -> Result<(), eframe::Error> {
             .ok_or_else(|| anyhow::anyhow!("NVIDIA scaling helper request path is missing"))
             .and_then(sim_display::nvapi::run_scaling_helper);
         if let Err(e) = result {
-            sys::show_error_dialog(&format!("Automatic NVIDIA scaling helper failed:\n\n{e:#}"));
+            sys::append_scaling_helper_log(&format!("scaling helper entry failed: {e:#}"));
+            return Err(e);
         }
         return Ok(());
     }

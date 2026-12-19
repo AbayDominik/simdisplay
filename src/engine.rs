@@ -655,7 +655,7 @@ fn find_matching_rule_in_snapshot(
                     let rule = &rules[*rule_idx];
                     if sys::process_matches_rule(
                         e.th32ProcessID,
-                        &rule.exe,
+                        rule.exe.trim(),
                         &rule.exe,
                         rule.exe_path.as_deref(),
                         rule.window_title.as_deref(),
@@ -705,7 +705,7 @@ fn find_process_for_rule(rule: &Rule) -> Result<Option<u32>> {
             if wide_eq_lower_utf16(&e.szExeFile, &target_utf16)
                 && sys::process_matches_rule(
                     e.th32ProcessID,
-                    &rule.exe,
+                    rule.exe.trim(),
                     &rule.exe,
                     rule.exe_path.as_deref(),
                     rule.window_title.as_deref(),
@@ -873,8 +873,10 @@ fn read_revert_state(enforce_max_age: bool) -> RevertRead {
     let Ok(p) = config::revert_path() else {
         return RevertRead::Missing;
     };
-    if !p.exists() {
-        return RevertRead::Missing;
+    match std::fs::symlink_metadata(&p) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RevertRead::Missing,
+        Err(_) => return RevertRead::Unreadable,
     }
     if enforce_max_age {
         if let Ok(meta) = std::fs::metadata(&p) {
@@ -941,8 +943,9 @@ fn finish_scaling_restore(
 }
 
 fn restore_display_scaling_once() -> anyhow::Result<bool> {
-    crate::nvapi::restore_display_scaling()?
-        .ok_or_else(|| anyhow::anyhow!("the NVIDIA driver does not expose a display scaling setter"))
+    crate::nvapi::restore_display_scaling()?.ok_or_else(|| {
+        anyhow::anyhow!("the NVIDIA driver does not expose a display scaling setter")
+    })
 }
 
 /// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
@@ -979,12 +982,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
                 );
             }
             Ok(false) => {
-                return finish_scaling_restore(
-                    sh,
-                    restarted_adapter,
-                    scaling_config_restored,
-                    true,
-                )
+                return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, true)
             }
             Err(e) => {
                 last_err = Some(e);
@@ -995,12 +993,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
         }
     }
     let Some(e) = last_err else {
-        return finish_scaling_restore(
-            sh,
-            restarted_adapter,
-            scaling_config_restored,
-            false,
-        );
+        return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, false);
     };
     log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
 
@@ -1021,6 +1014,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
         );
         return finish_scaling_restore(sh, false, scaling_config_restored, false);
     }
+    let expected_monitors = display::enumerate().map(|v| v.len()).unwrap_or(1).max(1);
     log(
         sh,
         "restarting display adapter to clear stuck GPU scaling ...",
@@ -1029,8 +1023,13 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
         log(sh, format!("display adapter restart failed: {e:#}"));
         return finish_scaling_restore(sh, false, scaling_config_restored, false);
     }
-    // Let the driver re-enumerate displays before touching scaling again.
-    thread::sleep(Duration::from_millis(3500));
+    // Wait for displays to return and stabilize before touching scaling again.
+    if !display::wait_for_active_monitor_count(expected_monitors, Duration::from_secs(15)) {
+        log(
+            sh,
+            "timed out waiting for displays to stabilize after adapter restart; retrying scaling restore",
+        );
+    }
     for attempt in 0..4 {
         match restore_display_scaling_once() {
             Ok(true) => {
@@ -1040,9 +1039,7 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
                 );
                 return finish_scaling_restore(sh, true, scaling_config_restored, true);
             }
-            Ok(false) => {
-                return finish_scaling_restore(sh, true, scaling_config_restored, true)
-            }
+            Ok(false) => return finish_scaling_restore(sh, true, scaling_config_restored, true),
             Err(e) => {
                 if attempt == 3 {
                     log(
@@ -1071,7 +1068,7 @@ pub fn revert(sh: &SharedRef) {
     match crate::nvapi::disable_surround() {
         Ok(true) => {
             log(sh, "exiting NVIDIA Surround...");
-            if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(4)) {
+            if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(10)) {
                 log(
                     sh,
                     format!(
@@ -1087,8 +1084,13 @@ pub fn revert(sh: &SharedRef) {
         Ok(false) => surround_known_inactive = true,
         Err(e) => {
             if crate::nvapi::is_surround_active() {
-                log(sh, format!("could not exit NVIDIA Surround: {e:#}"));
+                log(
+                    sh,
+                    format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
+                );
+                return;
             }
+            surround_known_inactive = true;
         }
     }
     let should_restore_scaling =
@@ -1102,65 +1104,69 @@ pub fn revert(sh: &SharedRef) {
     match read_revert_state(false) {
         RevertRead::Valid(rf) => {
             log(sh, "restoring previous layout...");
-            match display::apply_best_effort(&rf.profile) {
-                Ok(_) => {
-                    let scaling_outcome = if should_restore_scaling {
-                        restore_nvapi_scaling(sh)
-                    } else {
-                        ScalingRestoreOutcome {
-                            restarted_adapter: false,
-                            complete: true,
-                        }
-                    };
-                    if scaling_outcome.restarted_adapter {
-                        let _ = display::apply_best_effort(&rf.profile);
-                    }
-                    if !rf.windows.is_empty() {
-                        if should_restore_scaling {
-                            // Give Explorer/DWM a moment to relocate the taskbar back to the
-                            // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
-                            let settle_ms = if scaling_outcome.restarted_adapter {
-                                1200
-                            } else {
-                                600
-                            };
-                            let followup_ms = if scaling_outcome.restarted_adapter {
-                                2000
-                            } else {
-                                1200
-                            };
-                            thread::sleep(Duration::from_millis(settle_ms));
-                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                                let _ = win_placement::restore_all(&rf.windows);
-                            }
-                            let saved_windows = rf.windows;
-                            thread::spawn(move || {
-                                thread::sleep(Duration::from_millis(followup_ms));
-                                if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                                    let _ = win_placement::restore_all(&saved_windows);
-                                }
-                            });
+            let mut apply_res = display::apply_best_effort(&rf.profile);
+            if let Err(e) = &apply_res {
+                log(sh, format!("restore failed: {e:#} (revert.json kept)"));
+            }
+            let scaling_outcome = if should_restore_scaling {
+                restore_nvapi_scaling(sh)
+            } else {
+                ScalingRestoreOutcome {
+                    restarted_adapter: false,
+                    complete: true,
+                }
+            };
+            if scaling_outcome.restarted_adapter {
+                apply_res = display::apply_best_effort(&rf.profile);
+                if let Err(e) = &apply_res {
+                    log(
+                        sh,
+                        format!("re-applying layout after adapter restart failed: {e:#}"),
+                    );
+                }
+            }
+            if apply_res.is_ok() {
+                if !rf.windows.is_empty() {
+                    if should_restore_scaling {
+                        // Give Explorer/DWM a moment to relocate the taskbar back to the
+                        // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
+                        let settle_ms = if scaling_outcome.restarted_adapter {
+                            1200
                         } else {
+                            600
+                        };
+                        let followup_ms = if scaling_outcome.restarted_adapter {
+                            2000
+                        } else {
+                            1200
+                        };
+                        thread::sleep(Duration::from_millis(settle_ms));
+                        if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
                             let _ = win_placement::restore_all(&rf.windows);
                         }
-                    }
-                    if scaling_outcome.complete {
-                        log(sh, "previous layout restored");
-                        if let Err(e) = std::fs::remove_file(&path) {
-                            log(sh, format!("could not remove recovery file: {e:#}"));
-                        }
+                        let saved_windows = rf.windows;
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(followup_ms));
+                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
+                                let _ = win_placement::restore_all(&saved_windows);
+                            }
+                        });
                     } else {
-                        log(
-                            sh,
-                            "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
-                        );
+                        let _ = win_placement::restore_all(&rf.windows);
                     }
                 }
-                Err(e) => {
-                    log(sh, format!("restore failed: {e:#} (revert.json kept)"));
-                    if should_restore_scaling {
-                        let _ = restore_nvapi_scaling(sh);
+                if scaling_outcome.complete {
+                    log(sh, "previous layout restored");
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => log(sh, format!("could not remove recovery file: {e:#}")),
                     }
+                } else {
+                    log(
+                        sh,
+                        "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
+                    );
                 }
             }
         }
@@ -1248,11 +1254,14 @@ fn run_hook_command_with_wait(
     log(sh, format!("Running {label} hook: {program}"));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let lower_prog = program.to_ascii_lowercase();
-    let is_cmd_exe = lower_prog == "cmd.exe"
-        || lower_prog == "cmd"
-        || lower_prog.ends_with("\\cmd.exe")
-        || lower_prog.ends_with("/cmd.exe");
-    let is_batch_script = lower_prog.ends_with(".cmd") || lower_prog.ends_with(".bat");
+    let norm_prog = lower_prog.trim_end_matches(['.', ' ']);
+    let is_cmd_exe = norm_prog == "cmd.exe"
+        || norm_prog == "cmd"
+        || norm_prog.ends_with("\\cmd.exe")
+        || norm_prog.ends_with("/cmd.exe")
+        || norm_prog.ends_with("\\cmd")
+        || norm_prog.ends_with("/cmd");
+    let is_batch_script = norm_prog.ends_with(".cmd") || norm_prog.ends_with(".bat");
     if (is_batch_script || is_cmd_exe)
         && (has_unsafe_batch_chars(&program) || arg_refs.iter().any(|a| has_unsafe_batch_chars(a)))
     {
@@ -1641,7 +1650,7 @@ impl Engine {
                             if a.entered {
                                 format!("game running: {}", a.exe)
                             } else {
-                                format!("waiting for {} focus", a.exe)
+                                format!("{} (display switch failed)", a.exe)
                             },
                         );
                     } else {
@@ -2226,7 +2235,10 @@ impl Engine {
             }
             Cmd::Revert => {
                 self.set_pending_confirm(None);
-                if has_valid_revert() || crate::nvapi::is_surround_active() {
+                if has_valid_revert()
+                    || crate::nvapi::is_surround_active()
+                    || crate::nvapi::has_scaling_config_snapshot()
+                {
                     revert(&sh);
                 } else {
                     log(&sh, "no saved layout - switching all monitors on");
@@ -2486,7 +2498,22 @@ impl Engine {
             Cmd::DisableSurround => {
                 self.set_pending_confirm(None);
                 revert(&sh);
-                set_status(&sh, "idle");
+                self.auto = None;
+                self.cand = None;
+                self.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                if let Some(pending) = &mut self.pending {
+                    pending.manually_reverted = true;
+                }
+                if let Some(a) = &mut self.active {
+                    a.entered = false;
+                    a.manually_reverted = true;
+                    a.launch_grace_until = None;
+                    set_status(&sh, format!("{} paused", a.exe));
+                } else if let Some(pending) = &self.pending {
+                    set_status(&sh, format!("{} paused", pending.rule.exe));
+                } else {
+                    set_status(&sh, "idle");
+                }
             }
         }
     }
@@ -2529,8 +2556,10 @@ impl Engine {
                 format!("game running: {}", r.exe)
             } else if manually_reverted {
                 format!("{} paused", r.exe)
-            } else {
+            } else if r.restore_on_alt_tab {
                 format!("waiting for {} focus", r.exe)
+            } else {
+                format!("{} (display switch failed)", r.exe)
             },
         );
         let proc_handle = OwnedProcess::open(pid);
@@ -3231,10 +3260,11 @@ impl Engine {
                     self.last_scan = Some(Instant::now());
                 }
 
-                let active_rule_restores_on_alt_tab = self
-                    .active
-                    .as_ref()
-                    .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted);
+                let active_rule_restores_on_alt_tab = self.active.as_ref().map(|active| {
+                    active.rule.restore_on_alt_tab
+                        && !active.rule.surround_enabled()
+                        && !active.manually_reverted
+                });
                 let want_focus = should_poll_focus(
                     &cfg,
                     active_rule_restores_on_alt_tab,
@@ -3310,9 +3340,11 @@ impl Engine {
                 }
                 if let Some(f_interval) = focus_poll_interval(
                     &cfg,
-                    self.active
-                        .as_ref()
-                        .map(|active| active.rule.restore_on_alt_tab && !active.manually_reverted),
+                    self.active.as_ref().map(|active| {
+                        active.rule.restore_on_alt_tab
+                            && !active.rule.surround_enabled()
+                            && !active.manually_reverted
+                    }),
                     self.pending.is_some(),
                     self.auto.is_some(),
                 ) {

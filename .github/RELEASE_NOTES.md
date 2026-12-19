@@ -1,9 +1,14 @@
-## Sim Display v1.1.6
+## Sim Display v1.2.0
 
-### Stuck GPU Scaling Fix & Transient Display Query Errors
+### Desktop Restore & Recovery Reliability
 
-- **Automatic Display Adapter Restart When Scaling Restore Fails (`src/engine.rs`):** On setups where the center monitor uses an `EDID_OVERRIDE` (needed for 240+ Hz Surround), the NVIDIA driver could stay locked on **GPU** scaling after Surround exit. `NvAPI_DISP_SetDisplayConfig` then failed with `-1` for every variant and the NVIDIA App greyed out the **Display (Megjelenítő)** option until a reboot or an EDID rematch. If the normal scaling restore fails and Sim Display is elevated, it now restarts the display adapter (`pnputil /restart-device`, the same step EDID matching uses), waits for the driver to re-enumerate and retries the scaling restore. The EDID override is left untouched.
-- **Clear Log When Not Elevated (`src/engine.rs`):** If the restore fails without admin rights, the log now says that running elevated is required to restart the display adapter, instead of silently leaving scaling on GPU.
-- **Fixed `monitor refresh failed: QueryDisplayConfig ... (0x8007001F)` (`src/display.rs`, `src/bin/sim-display-gui/main.rs`):** `QueryDisplayConfig` and `GetDisplayConfigBufferSizes` now retry `ERROR_GEN_FAILURE` for up to about 1.2 seconds while the GPU driver rebuilds display paths (Surround enter/exit, adapter restart, mode switches) instead of failing on the first attempt, which also makes layout switches more reliable. The GUI additionally only logs a monitor refresh failure if the same error persists across two refreshes, so transient driver hiccups no longer show up in the activity log.
+- **Protect Windows taskbars during restore (`src/win_placement.rs`):** Explorer taskbar and desktop shell windows are no longer captured or moved as ordinary application windows, preventing Sim Display from restoring them onto the wrong monitor.
+- **Faster adapter-restart recovery (`src/nvapi.rs`, `src/display.rs`):** Replaced the unconditional three-second post-restart wait with a bounded wait for displays to become active and stable.
+- **Accurate NVIDIA restore status (`src/engine.rs`, `src/nvapi.rs`):** Report incomplete scaling recovery honestly and retain recovery state instead of logging full success when NVIDIA scaling could not be restored.
+- **Safer scaling helper setup & upgrade migration (`src/sys.rs`):** Verify the protected helper and scheduled-task action before reporting setup as ready; refuse to replace a machine-wide task owned by another Windows account (including on unexpected `GetTask` errors); migrate legacy v1.1.8 IPC files cleanly so upgrades never stall on ACL checks; tighten elevated startup task XML ACLs to Administrators and SYSTEM only.
+- **Hardened file & reparse-point safety (`src/nvapi.rs`, `src/sys.rs`, `src/updater.rs`, `src/engine.rs`, `src/config.rs`):** Fail closed on non-`NotFound` metadata errors across scaling recovery, task removal, updater staging, `revert.json`, and `config.json` saves; avoid following symlinks for saved modes and avoid deleting active update stage dirs on skewed timestamps.
+- **Headless helper reliability & diagnostics (`src/bin/sim-display-gui/main.rs`, `src/nvapi.rs`):** Log `--nvidia-scaling-helper` failures to `helper.log` and return a non-zero exit code instead of blocking Task Scheduler with a modal dialog; record setup start time before launching elevation and remove the 1-second stale-error window so cancelled UAC attempts never show old errors.
+- **Visible updater failures (`src/updater.rs`, `src/bin/sim-display-gui/main.rs`):** Report installer and portable-update failures in the activity log after the app relaunches.
+- **Rule editor & uninstaller polish (`src/bin/sim-display-gui/main.rs`, `setup.iss`, `README.md`):** Clear stale exact executable paths when editing the game executable name manually; skip the elevated uninstall cleanup prompt when scaling recovery was never set up; document the `--features cpu-diag` build requirement.
 
-**Full Changelog:** https://github.com
+**Full Changelog:** https://github.com/AbayDominik/simdisplay/compare/v1.1.8...v1.2.0

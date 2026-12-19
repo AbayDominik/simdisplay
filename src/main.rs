@@ -140,49 +140,103 @@ fn main() -> Result<()> {
             println!("kept {}", m.friendly);
         }
         ["restore"] => {
-            let exited_surround = match sim_display::nvapi::disable_surround() {
+            let mut exited_surround = false;
+            let surround_known_inactive = match sim_display::nvapi::disable_surround() {
                 Ok(true) => {
-                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(4))?;
+                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(10))?;
+                    exited_surround = true;
                     true
                 }
-                Ok(false) => false,
+                Ok(false) => true,
                 Err(e) => {
                     if sim_display::nvapi::is_surround_active() {
-                        eprintln!("could not exit NVIDIA Surround: {e:#}");
+                        bail!("could not exit NVIDIA Surround (keeping recovery state): {e:#}");
                     }
-                    false
+                    true
                 }
             };
+            let should_restore_scaling = exited_surround
+                || (surround_known_inactive && sim_display::nvapi::has_scaling_config_snapshot());
             let path = config::revert_path()?;
-            let apply_result = if path.exists() {
-                (|| -> Result<()> {
-                    let bytes = std::fs::read(&path)?;
-                    let rf = config::parse_revert_bytes(&bytes)
-                        .context("revert.json could not be parsed")?;
-                    let _ = display::apply_best_effort(&rf.profile)?;
-                    if !rf.windows.is_empty() {
-                        let _ = win_placement::restore_all(&rf.windows);
-                    }
-                    let _ = std::fs::remove_file(&path);
-                    println!("restored previous layout");
-                    Ok(())
-                })()
-            } else {
-                display::enable_all()?;
-                println!("no saved revert layout; enabled all monitors");
-                Ok(())
+            let saved_rf = match std::fs::read(&path) {
+                Ok(bytes) => Some(
+                    config::parse_revert_bytes(&bytes)
+                        .context("revert.json could not be parsed")?,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
             };
-            if exited_surround {
+            let mut apply_result = if let Some(rf) = &saved_rf {
+                display::apply_best_effort(&rf.profile).map(|_| ())
+            } else {
+                display::enable_all()
+            };
+            let mut restarted_adapter = false;
+            let mut scaling_complete = true;
+            if should_restore_scaling {
+                match sim_display::nvapi::restore_scaling_config() {
+                    Ok(true) => {
+                        restarted_adapter = true;
+                        println!("restored NVIDIA Display/GPU scaling selection");
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        scaling_complete = false;
+                        eprintln!("could not restore NVIDIA Display/GPU scaling selection: {e:#}");
+                    }
+                }
                 match sim_display::nvapi::restore_display_scaling() {
                     Ok(Some(true)) => println!("restored NVIDIA display scaling mode"),
                     Ok(Some(false)) => {}
-                    Ok(None) => eprintln!(
-                        "could not restore NVIDIA scaling mode: the driver does not expose a display scaling setter"
-                    ),
-                    Err(e) => eprintln!("could not restore NVIDIA scaling mode: {e:#}"),
+                    Ok(None) => {
+                        scaling_complete = false;
+                        eprintln!(
+                            "could not restore NVIDIA scaling mode: the driver does not expose a display scaling setter"
+                        );
+                    }
+                    Err(e) => {
+                        scaling_complete = false;
+                        eprintln!("could not restore NVIDIA scaling mode: {e:#}");
+                    }
                 }
             }
+            if restarted_adapter {
+                if let Err(e) = &apply_result {
+                    eprintln!("initial layout apply failed before adapter restart: {e:#}");
+                }
+                apply_result = match &saved_rf {
+                    Some(rf) => display::apply_best_effort(&rf.profile).map(|_| ()),
+                    None => display::enable_all(),
+                };
+            }
             apply_result?;
+            if let Some(rf) = saved_rf {
+                if !rf.windows.is_empty() {
+                    if should_restore_scaling {
+                        let settle_ms = if restarted_adapter { 1200 } else { 600 };
+                        thread::sleep(Duration::from_millis(settle_ms));
+                    }
+                    let _ = win_placement::restore_all(&rf.windows);
+                }
+                if scaling_complete {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => eprintln!("could not remove revert.json: {e}"),
+                    }
+                    println!("restored previous layout");
+                } else {
+                    eprintln!(
+                        "previous layout restored, but NVIDIA scaling recovery is incomplete; revert.json kept"
+                    );
+                }
+            } else if scaling_complete {
+                println!("no saved revert layout; enabled all monitors");
+            } else {
+                eprintln!(
+                    "no saved revert layout; enabled all monitors, but NVIDIA scaling recovery is incomplete"
+                );
+            }
         }
         ["enable-all"] => {
             display::enable_all()?;

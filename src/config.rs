@@ -880,12 +880,16 @@ pub fn save(c: &Config) -> Result<()> {
             CURRENT_SCHEMA_VERSION
         );
     }
-    if let Ok(existing) = fs::read(&p) {
-        if let Some(version) = future_schema_version(&existing) {
-            anyhow::bail!(
-                "refusing to overwrite config schema version {version} with support for version {CURRENT_SCHEMA_VERSION}"
-            );
+    match fs::read(&p) {
+        Ok(existing) => {
+            if let Some(version) = future_schema_version(&existing) {
+                anyhow::bail!(
+                    "refusing to overwrite config schema version {version} with support for version {CURRENT_SCHEMA_VERSION}"
+                );
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("read {}", p.display())),
     }
     let mut normalized = c.clone();
     normalized.normalize();

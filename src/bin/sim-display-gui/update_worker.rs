@@ -15,6 +15,7 @@ pub struct UpdateShared {
     pub available: Option<ReleaseInfo>,
     pub status: Option<String>,
     pub startup_checked: bool,
+    pub auto_failed_version: Option<String>,
 }
 
 pub type UpdateHandle = Arc<(Mutex<UpdateShared>, Condvar)>;
@@ -29,6 +30,7 @@ pub fn new_update_handle() -> UpdateHandle {
             available: None,
             status: None,
             startup_checked: false,
+            auto_failed_version: None,
         }),
         Condvar::new(),
     ))
@@ -57,13 +59,18 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                 } else if st.check_now {
                     st.check_now = false;
                     st.checking = true;
+                    st.auto_failed_version = None;
                     st.status = Some("Checking for updates...".into());
                     (None, true, false)
                 } else if !st.startup_checked && check_updates {
                     st.startup_checked = true;
                     st.checking = true;
                     (None, true, true)
-                } else if let Some(rel) = st.available.clone().filter(|_| auto_update && is_idle) {
+                } else if let Some(rel) = st.available.clone().filter(|rel| {
+                    auto_update
+                        && is_idle
+                        && st.auto_failed_version.as_deref() != Some(rel.version.as_str())
+                }) {
                     st.installing = true;
                     st.status = Some("Downloading and verifying update...".into());
                     (Some((rel, sys::has_ui_window())), false, false)
@@ -88,6 +95,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                         engine::log(&shared, format!("update failed: {e:#}"));
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         st.installing = false;
+                        st.auto_failed_version = Some(rel.version.clone());
                         st.status = Some(format!("Update failed: {e:#}"));
                     }
                 }
@@ -105,7 +113,10 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                             engine::log(&shared, format!("update available: v{}", rel.version));
                             st.status = Some(format!("v{}", rel.version));
                             st.available = Some(rel.clone());
-                            if auto_update && engine::lock(&shared).status == "idle" {
+                            if auto_update
+                                && engine::lock(&shared).status == "idle"
+                                && st.auto_failed_version.as_deref() != Some(rel.version.as_str())
+                            {
                                 auto_rel = Some(rel);
                             }
                         }
