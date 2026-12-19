@@ -1,194 +1,131 @@
+<div align="center">
+
+<img src="assets/icon.png" alt="Sim Display icon" width="96" height="96" />
+
 # Sim Display
 
-**Save your monitor layouts. Switch between them automatically when games launch.**
+**Save your monitor layouts. Switch them automatically when games launch.**
 
-Sim Display is a Windows utility for managing display configurations. Save your desktop setup, create gaming profiles, and let the application switch between them automatically when your games run.
+A lightweight, event-driven Windows utility for display profiles, mixed-resolution triples, NVIDIA Surround automation, EDID polarity matching, and window sizing.
 
-[**Download latest release**](https://github.com/AbayDominik/simdisplay/releases) · [Report a bug](https://github.com/AbayDominik/simdisplay/issues) · [Browse source code](https://github.com/AbayDominik/simdisplay/tree/main/src)
+[![Latest Release](https://img.shields.io/github/v/release/AbayDominik/simdisplay?display_name=tag&sort=semver&style=flat-square)](https://github.com/AbayDominik/simdisplay/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/AbayDominik/simdisplay/build.yml?branch=main&style=flat-square&label=CI)](https://github.com/AbayDominik/simdisplay/actions)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)](#download--installation)
+[![Languages](https://img.shields.io/badge/UI-English%20%7C%20Magyar-555?style=flat-square)](#features)
+[![License](https://img.shields.io/github/license/AbayDominik/simdisplay?style=flat-square)](LICENSE)
+[![Support](https://img.shields.io/badge/Support-PayPal-00457C?style=flat-square&logo=paypal&logoColor=white)](https://paypal.me/tuccat)
 
-[![Latest Release](https://img.shields.io/github/v/release/AbayDominik/simdisplay?display_name=tag&sort=semver)](https://github.com/AbayDominik/simdisplay/releases)
-[![License](https://img.shields.io/github/license/AbayDominik/simdisplay)](LICENSE)
-![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+[Download](#download--installation) · [Quick Start](#quick-start) · [NVIDIA Surround & EDID](#nvidia-surround--edid-matching) · [Support](#support) · [Changelog](CHANGELOG.md) · [Report a Bug](https://github.com/AbayDominik/simdisplay/issues)
+
+</div>
 
 ---
 
-## Contents
+## Why Sim Display?
 
-- [Features](#features)
-- [Download and installation](#download-and-installation)
-- [Getting started](#getting-started)
-- [Display profiles](#display-profiles)
-- [Game rules and fullscreen automation](#game-rules-and-fullscreen-automation)
-- [Window sizing](#window-sizing)
-- [Command-line interface](#command-line-interface)
-- [Configuration and recovery](#configuration-and-recovery)
-- [Performance and background operation](#performance-and-background-operation)
-- [Updates](#updates)
-- [Troubleshooting](#troubleshooting)
-- [Building from source](#building-from-source)
-- [License](#license)
+- **Built for real rigs, not just single monitors** — supports mixed-resolution triples (e.g., `1920×1080` + `2560×1440` + `1920×1080`), exact refresh rates, orientation, HDR, monitor positions, and per-monitor DPI scaling.
+- **NVIDIA Surround + G-Sync without manual tinkering** — toggles Surround per game, matches mismatched EDID sync polarities via reversible `EDID_OVERRIDE`, and restores your desktop and pre-Surround Display/GPU scaling automatically when the game exits.
+- **Zero polling, zero injection** — no overlays, no game hooks, no frame capture. Sleeps when idle and waits directly on the game's process handle while playing.
+- **Safe by design** — saves recovery state before every switch, includes a customizable global emergency restore hotkey (`Ctrl+Alt+Shift+R`), and verifies every auto-update with Minisign (Ed25519) and SHA-256.
+
+---
 
 ## Features
 
-| Feature | Description |
+| Area | What it does |
 |---|---|
-| Display profiles | Save and apply resolution, exact refresh rate, orientation, HDR, monitor position, and DPI scaling. |
-| Mixed-resolution triples | Create three-monitor layouts with different resolutions, such as a 1440p center and 1080p sides. |
-| NVIDIA Surround & EDID matcher | Automatically toggle NVIDIA Surround per game (so G-Sync stays active across triples) and match mismatched EDID sync polarities across mixed monitors via reversible Windows `EDID_OVERRIDE`. |
-| Automatic switching | Apply saved display profiles when configured games start. |
-| Monitor isolation | Turn off other monitors while a game is running. |
-| Fullscreen detection | Monitor all fullscreen applications or only selected executables. |
-| Window sizing | Span multiple displays or apply a custom window position and size. |
-| Automatic restoration | Restore your previous display configuration and desktop window positions when a game exits. |
-| Alt-Tab handling | Optionally restore displays when switching away from a game. |
-| Recovery | Recover saved display configurations after an unexpected interruption. |
-| Backup & diagnostics | Export/import JSON config backups, open the data folder, and copy troubleshooting summaries from Settings. |
-| System tray | Manage the application and access recovery options from the Windows notification area. |
-| Command line | Capture, list, apply and restore display configurations from the terminal. |
-| Automatic updates | Check GitHub Releases over pinned HTTPS hosts and verify updates with Minisign (Ed25519) and SHA-256. |
-| Localization | English and Hungarian interface, status messages and activity logs. |
+| **Display profiles** | Save and apply resolution, exact refresh rate, orientation, HDR, position, and DPI scaling. |
+| **Mixed-resolution triples** | Build 3-monitor layouts with different resolutions and refresh rates (e.g., 1440p center + 1080p sides). |
+| **NVIDIA Surround** | Automatically enable Surround per game so G-Sync stays active across triples, then restore your desktop on exit. |
+| **EDID timing matcher** | Check connected monitors for timing/sync-polarity mismatches and apply or reset reversible Windows `EDID_OVERRIDE` entries. |
+| **Game rules & fullscreen** | Trigger profiles from specific executables (including UWP/Xbox, launcher stubs, and multi-instance games) or any fullscreen app, with allowlists and exceptions. |
+| **Monitor isolation** | Disable secondary displays while a game is running and re-enable them afterward. |
+| **Window sizing** | Borderless multi-monitor span or custom rectangle, capture from a running window, optional launch delay, and separate launch target/Steam URL. |
+| **Desktop restoration** | Restore display modes, scaling selection, and application window positions when a game exits (or on Alt-Tab outside Surround mode). |
+| **Recovery & backups** | Automatic crash recovery, JSON config export/import with schema validation, and privacy-safe diagnostic summaries. |
+| **System tray & CLI** | Control everything from the notification area or `sim-display.exe` in the terminal. |
+| **Signed auto-updates** | Checks GitHub Releases over pinned HTTPS hosts and verifies Minisign (Ed25519) + SHA-256 signatures before installing. |
+| **Localization** | Full English and Hungarian UI, status messages, and activity logs. |
 
-## Download and installation
+---
 
-Download the latest stable version from the [GitHub Releases page](https://github.com/AbayDominik/simdisplay/releases).
+## Download & Installation
 
-Two packages are available:
+Download the latest release from [**GitHub Releases**](https://github.com/AbayDominik/simdisplay/releases).
 
-| File | Description |
+| Asset | Purpose |
 |---|---|
-| `sim-display-setup.exe` | Installs Sim Display for your Windows user and creates a Start menu shortcut. |
-| Portable ZIP | Extract the archive and run the application without installing it. |
+| `sim-display-setup.exe` | Per-user Windows installer with Start menu shortcut. |
+| `sim-display-portable-windows-x64.zip` | Extract and run anywhere — no installation required. |
+| `sim-display-checksums.sha256` | SHA-256 checksums for the installer and portable archive. |
+| `sim-display-checksums.sha256.minisig` | Minisign (Ed25519) signature for the checksum manifest. |
 
-SHA-256 checksums are published alongside both downloads.
+### Requirements
+- **Windows 10 / 11 (64-bit)**
+- No Rust toolchain or extra runtimes required
+- **No administrator rights needed** for normal installation, profile switching, or fullscreen automation. Admin approval is only requested for optional **EDID matching/resetting** and the **one-time NVIDIA Surround scaling-recovery setup**.
 
-**Requirements**
-- 64-bit Windows.
-- No Rust installation required.
-- No administrator rights required for normal installation and operation.
+> **Windows SmartScreen:** Release executables are currently unsigned, so Windows may show an unknown-publisher warning on first launch. Unreleased test builds are available in the [Actions](https://github.com/AbayDominik/simdisplay/actions) tab as `sim-display-downloads` artifacts.
 
-> **Windows SmartScreen:** The executables are currently unsigned. Windows may therefore display an unknown-publisher warning when launching them. Removing this warning requires a trusted Authenticode code-signing certificate. Even after signing, SmartScreen reputation may take time to build.
+---
 
-For unreleased builds, download the `sim-display-downloads` artifact from a successful workflow run in the repository's [Actions](https://github.com/AbayDominik/simdisplay/actions) tab.
+## Quick Start
 
-## Getting started
+1. **Save your desktop layout** — Open **Display layouts**, capture your current setup, and name it `desktop`.
+2. **Create a gaming profile** — Capture or build a profile like `sim` (identical or mixed-resolution triples, custom refresh rates, or monitor isolation). Check the preview before applying, and use **Test: keep only this one** to verify individual displays.
+3. **Add a game rule** — Open **Game rules**, pick your game's executable, and assign a display profile. Optionally enable monitor isolation or NVIDIA Surround.
+4. **Configure window sizing (optional)** — Open **Window sizing** to span monitors or set a custom rectangle, or capture coordinates directly from a running window.
+5. **Test recovery first** — Launch your game, confirm switching works, and remember **Restore displays** (app, tray, or `Ctrl+Alt+Shift+R`) returns you to your desktop at any time.
 
-### 1. Save your normal desktop layout
+---
 
-Start Sim Display from the Start menu or run the portable executable.
+## NVIDIA Surround & EDID Matching
 
-The **Overview** page displays your current monitor arrangement. Hover over a display to see its details.
+Sim Display includes built-in tooling for triple-monitor NVIDIA setups where G-Sync needs Surround active:
 
-Open **Display layouts**, capture your current configuration and give it a name such as `desktop`.
+- **EDID Timing Matcher** — Scans connected displays for resolution, refresh rate, and sync-polarity mismatches that block Surround or cap refresh rates (e.g., `5760×1080 @ 240 Hz`). Apply or remove reversible Windows `EDID_OVERRIDE` entries directly from the app.
+- **Per-game Surround toggle** — Enable **Use NVIDIA Surround** inside a game rule to merge monitors into a single logical Surround display while playing and automatically restore your normal desktop on exit. Alt-Tab restore is disabled while Surround is active.
+- **One-time scaling-recovery setup** — Windows restricts per-monitor `ScalingConfig` registry keys to `SYSTEM`. Sim Display installs an on-demand scheduled task (`SimDisplayScalingRestore`) that runs as `SYSTEM` only when capturing or restoring your pre-Surround Display/GPU scaling selection. After a helper protocol update, reapprove **Set up once** once in Surround settings.
 
-### 2. Create a gaming profile
+---
 
-Create another profile for your gaming setup, for example `sim`.
+## Game Rules, Fullscreen & Window Sizing
 
-You can use:
-- Three monitors with identical resolutions.
-- Mixed-resolution configurations, such as 1440p in the center and 1080p on the sides.
-- Different refresh rates and monitor positions, provided the resulting configuration is supported by your displays.
+- **Detection modes** (**Fullscreen automation**): watch **all fullscreen applications** or **selected executables** only, with configurable allowlists and always-ignored exceptions.
+- **Alt-Tab & exit behavior**: restore displays immediately on focus loss (with an optional delay to ignore brief switches) or keep your gaming layout until the game closes.
+- **Global emergency hotkey**: defaults to **`Ctrl+Alt+Shift+R`** under **Settings** (customizable, or clear to disable).
+- **Window sizing**: configured separately from display profiles — supports **Borderless span**, **Custom rectangle**, **Capture from running window**, **Resize window now**, an optional delay for slow-starting games, and a separate launch target or Steam URL.
+- **Safety checks**: Sim Display confirms before overwriting or deleting profiles and prevents deleting a profile referenced by a game rule.
 
-Check the profile preview before applying it.
+---
 
-You can also use **Test: keep only this one** to verify individual monitor isolation.
+## Performance & Architecture
 
-### 3. Add a game rule
+Sim Display runs alongside your games without injecting into processes, adding overlays, or capturing frames:
 
-Open **Game rules**, browse to your game's executable and select the display profile you want to use.
+- **Idle** — Sleeps on a condition variable until a config change, tray command, or window event arrives.
+- **In game** — Blocks directly on the active game's Windows process handle (`WaitForMultipleObjects`) for zero polling overhead and instant restoration on exit.
+- **Detection** — Uses Windows' `EVENT_SYSTEM_FOREGROUND` hook with zero-allocation UTF-16 rule matching (no process snapshots when only fullscreen detection is active).
+- **Low-footprint GUI** — The settings UI runs in a separate process and exits completely when closed to the tray. Communication uses Overlapped Named Pipe I/O with delta-only snapshots, and the background engine trims its working set when idle.
 
-Configure monitor isolation and other automation settings as needed.
+---
 
-Sim Display supports UWP/Xbox games, launcher stubs and multi-instance executables.
+## Updates & Security
 
-### 4. Configure window sizing (optional)
+- Checks GitHub Releases over pinned official HTTPS hosts (HTTPS-only redirects).
+- Stages downloads in an ACL-restricted directory.
+- Verifies the release checksum file with **Minisign (Ed25519)** and every archive/installer with **SHA-256**.
+- Self-updates automatically while preserving custom install paths, with optional idle auto-updates.
+- Surfaces installer and portable-update errors directly in the activity log on relaunch.
 
-Open **Window sizing** to create a resize profile for your game.
+Found a security issue? Please check [`SECURITY.md`](SECURITY.md) before opening a public issue.
 
-You can configure the game to span your entire display layout or use a custom window position and size.
+---
 
-### 5. Test everything
+## Reference
 
-Start your game and check that the correct display profile is applied.
-
-Use **Restore displays** in the application or system tray to return to your normal setup whenever needed.
-
-It is worth testing your profiles manually before relying on automatic switching.
-
-## Display profiles
-
-Display profiles store your monitor configuration so it can be applied again whenever needed.
-
-A profile can contain:
-
-- Display resolution.
-- Refresh rate.
-- Monitor position and arrangement.
-- DPI scaling.
-
-Profiles can be captured from your current desktop configuration or created as three-monitor layouts.
-
-Sim Display also supports mixed-resolution triples, allowing configurations such as:
-
-| Monitor | Resolution |
-|---|---|
-| Left | 1920 × 1080 |
-| Center | 2560 × 1440 |
-| Right | 1920 × 1080 |
-
-The example above is a 1080p + 1440p + 1080p layout. Actual supported modes depend on your monitors and Windows display configuration.
-
-Before replacing or deleting a saved profile, Sim Display asks for confirmation. A profile cannot be deleted while a game rule still uses it.
-
-## Game rules and fullscreen automation
-
-Game rules connect individual executables to saved display profiles.
-
-You can enable or disable rules without deleting them.
-
-### Fullscreen detection
-
-Open **Fullscreen automation** in the Workspace navigation.
-
-Two detection modes are available:
-
-- **All fullscreen applications:** Detect fullscreen applications automatically.
-- **Selected executables:** Only detect applications enabled in your game rules.
-
-You can configure executable allowlists and exceptions. Exceptions are always ignored.
-
-### Restoration behavior
-
-Sim Display can restore your previous display configuration when a game exits.
-
-Alt-Tab restoration is optional. You can choose between restoring your displays immediately when the game loses focus or keeping the gaming layout until the game exits.
-
-A global emergency restore hotkey is also available under Settings. It defaults to `Ctrl+Alt+Shift+R` and can be customized or cleared to disable it.
-
-## Window sizing
-
-Window sizing is managed separately from display profiles.
-
-Each game can have a saved window-resize configuration.
-
-Available options include:
-
-- **Borderless span:** Resize a game window to span the entire display layout.
-- **Custom rectangle:** Set a custom window position, width and height.
-- **Capture from running window:** Capture coordinates directly from an already running game.
-- **Resize window now:** Immediately apply a saved resize configuration.
-
-New game rules resize windows after detection. An optional delay is available for games that take longer to create their windows.
-
-You can also configure a separate launch target, allowing Sim Display to start a game or open a Steam URL.
-
-If a game runs as administrator, Sim Display may also need to be restarted with administrator privileges to control its window.
-
-## Command-line interface
-
-Sim Display includes a command-line executable named `sim-display.exe`.
-
-### Available commands
+<details>
+<summary><b>Command-line interface (<code>sim-display.exe</code>)</b></summary>
 
 ```text
 sim-display.exe current
@@ -206,15 +143,13 @@ sim-display.exe run
 |---|---|
 | `current` | Show the current display configuration. |
 | `list` | List saved display profiles. |
-| `capture <name>` | Capture the current display configuration. |
-| `sim-triple` | Create a three-monitor profile, including mixed-resolution layouts. |
+| `capture <name>` | Capture the current display layout under `<name>`. |
+| `sim-triple` | Create a 3-monitor profile, including mixed-resolution setups. |
 | `apply <name>` | Apply a saved display profile. |
 | `restore` | Restore the saved recovery configuration. |
-| `isolate [monitor]` | Isolate a monitor. |
+| `isolate [monitor]` | Keep only the specified monitor active. |
 | `enable-all` | Re-enable all connected monitors. |
-| `run` | Start the application. |
-
-For example:
+| `run` | Start the background application. |
 
 ```powershell
 sim-display.exe capture desktop
@@ -224,127 +159,105 @@ sim-display.exe restore
 sim-display.exe enable-all
 ```
 
-## Configuration and recovery
+</details>
 
-All configuration, logs and recovery information are stored in:
+<details>
+<summary><b>Configuration, recovery files & uninstalling</b></summary>
 
-```text
-%APPDATA%\sim-display\
-```
+**User data (`%APPDATA%\sim-display\`)**
 
 | File | Purpose |
 |---|---|
-| `config.json` | Application settings, saved profiles and game rules. |
-| `log.txt` | Application logs. |
-| `revert.json` | Saved display configuration used for recovery. |
+| `config.json` | Settings, saved display profiles, and game rules. |
+| `log.txt` | Activity and recovery logs. |
+| `revert.json` | Recovery snapshot used if a display switch is interrupted. |
+| `config.json.corrupt.*.bak` | Preserved backup if `config.json` ever fails to parse (defaults load cleanly). |
+| `cpu-diagnostic.log` | Optional thread CPU sampling log (when built with `--features cpu-diag`). |
 
-### Automatic recovery
+**Protected scaling-recovery data (`%ProgramData%\sim-display\`)**
 
-If a display switch is interrupted, Sim Display checks for a saved recovery configuration when it starts again.
+Created only if you enable the one-time NVIDIA Surround scaling-recovery helper. ACL-restricted to **Administrators** and **`SYSTEM`**, storing `sim-display-scaling-helper-*.exe` and `scaling-ipc\` (`snapshot.json`, `restart-pending`, `helper.log`).
 
-You can also use **Enable all monitors / restore layout** to restore the saved layout or re-enable all connected monitors.
+**Backups & diagnostics**
 
-If `config.json` cannot be parsed, the original file is preserved in a uniquely named backup:
+Under **Settings → Backup & diagnostics**: **Open data folder**, **Export / Import config** (schema-validated JSON), and **Copy diagnostics** (privacy-safe summary for bug reports).
 
-```text
-config.json.corrupt.*.bak
+**Uninstalling**
+
+Uninstall via **Windows Settings → Apps**. The uninstaller removes Windows startup entries, removes the scaling-recovery scheduled task if present, and asks whether to delete `%APPDATA%\sim-display\` (defaults to **No** so your profiles are kept across reinstalls).
+
+</details>
+
+<details>
+<summary><b>Building from source & CPU diagnostics</b></summary>
+
+Requires a stable Rust toolchain on Windows:
+
+```bash
+cargo fmt --all -- --check
+cargo test --all-features --locked
+cargo clippy --all-targets --all-features -- -D warnings
+cargo build --release --all-features --locked
 ```
 
-The application then loads its default settings.
+**Optional CPU diagnostics**
 
-### Backup & diagnostics
-
-Under **Settings > Backup & diagnostics**, you can:
-
-- **Open data folder:** Jump straight to `%APPDATA%\sim-display\` in File Explorer.
-- **Export config / Import config:** Save a JSON backup of your profiles, rules, and settings, or import a backup after full schema validation.
-- **Copy diagnostics:** Copy a privacy-safe summary of your displays, settings, and recent activity logs to the clipboard for bug reports.
-
-### Uninstalling
-
-Uninstall Sim Display through **Windows Settings > Apps**.
-
-The uninstaller removes the application's Windows startup entries and asks whether you also want to delete your saved profiles, configuration, and logs in `%APPDATA%\sim-display\` (defaulting to **No** to keep your data).
-
-If you choose to keep your data, reinstalling the application does not require setting up your profiles again.
-
-## Performance and background operation
-
-Sim Display runs alongside your games. It does not inject into game processes, install an overlay or capture game frames.
-
-The background engine is event-driven and avoids unnecessary polling across every state:
-
-- **Idle:** Sleeps on a condition variable until a configuration change, tray command, or foreground window event arrives.
-- **During gameplay:** Waits directly on the active game's Windows process handle (`WaitForMultipleObjects`) for zero polling overhead and sub-millisecond display restoration when the game exits.
-- **Process & focus detection:** Uses Windows' `EVENT_SYSTEM_FOREGROUND` hook for instant game detection and Alt-Tab handling, with zero-allocation UTF-16 rule matching and no process snapshots at all when only fullscreen automation is enabled.
-- **System tray & IPC:** The GUI runs in a separate process that exits completely when closed to the tray; communication uses Overlapped Named Pipe I/O and delta-only state snapshots, and the resident daemon trims its working set when idle.
-
-The optional Alt-Tab delay can be increased to ignore brief focus changes.
-
-Actual CPU and memory usage depend on the application state and enabled features. Sim Display does not add work to a game's rendering loop.
-
-### CPU diagnostics
-
-When built with `--features cpu-diag`, enable optional per-thread CPU sampling by setting the following environment variable before launching the GUI:
+When built with `--features cpu-diag`, set the environment variable before launching the GUI to write per-thread CPU samples to `%APPDATA%\sim-display\cpu-diagnostic.log`:
 
 ```text
 SIM_DISPLAY_CPU_DIAGNOSTICS=1
 ```
 
-Diagnostic samples are written to:
+</details>
 
-```text
-%APPDATA%\sim-display\cpu-diagnostic.log
-```
-
-## Updates
-
-Sim Display includes a built-in GitHub Releases update checker.
-
-The updater can:
-
-- Check GitHub Releases over pinned official GitHub HTTPS hosts (with HTTPS-only redirects).
-- Download available updates into an ACL-restricted staging directory.
-- Verify signed release checksums with Minisign (Ed25519) and verify downloaded installers/archives with SHA-256.
-- Apply updates automatically via the built-in self-updater while preserving custom installation directories.
-- Optionally perform automatic updates while idle.
-
-You can also check for the latest version manually on the [Releases page](https://github.com/AbayDominik/simdisplay/releases).
+---
 
 ## Troubleshooting
 
-**My monitors briefly go black when switching profiles.**
+<details open>
+<summary><b>Monitors briefly go black when switching profiles</b></summary>
 
-This is normal during certain Windows display-mode changes. Changing resolution or refresh rate can cause screens to blink briefly.
+Normal Windows behavior when changing resolution, refresh rate, or HDR mode.
+</details>
 
-**A game window does not resize correctly.**
+<details>
+<summary><b>Exiting NVIDIA Surround restarts the display adapter (and browsers feel laggy)</b></summary>
 
-Check that the correct executable is assigned to the game rule. For games that create their window later, try increasing the optional resize delay.
+Restoring NVIDIA's protected `ScalingConfig` registry key (Display vs. GPU scaling) requires a brief display driver restart — equivalent to `Win+Ctrl+Shift+B`. If Chrome or another Chromium browser falls back to software rendering afterward, press **`Shift+Esc`** inside the browser, select **GPU Process**, and click **End Process** to restore hardware acceleration without closing your tabs.
+</details>
 
-**A game runs as administrator and Sim Display cannot control its window.**
+<details>
+<summary><b>A game window does not resize correctly</b></summary>
 
-Sim Display may also need to run with administrator privileges to interact with an elevated game window.
+Verify the rule points to the actual game executable (not a launcher stub). For games that create their window late, increase the optional resize delay.
+</details>
 
-**My displays do not return to their previous configuration.**
+<details>
+<summary><b>An elevated (admin) game ignores window resizing</b></summary>
 
-Use **Restore displays** in the application or system tray. You can also use the `restore` or `enable-all` command from the CLI.
+Windows blocks non-elevated processes from controlling elevated windows. Restart Sim Display as administrator if you need to resize an elevated game.
+</details>
 
-Keep a recovery option available when testing new profiles.
+<details>
+<summary><b>Displays did not return to my normal layout</b></summary>
 
-## Building from source
+Press **`Ctrl+Alt+Shift+R`**, click **Restore displays** in the app or system tray, or run `sim-display.exe restore` / `sim-display.exe enable-all` from a terminal.
+</details>
 
-Rust is only required if you want to compile or modify Sim Display. It is not needed to install or run the Windows downloads.
+---
 
-With the stable Rust toolchain installed, run:
+## Support
 
-```bash
-cargo fmt --all -- --check
-cargo test --locked
-cargo build --release --locked
-```
+Sim Display is free and open-source. If it saves you time on your rig and you'd like to support development, you can send a tip via PayPal:
 
-The application uses Windows display-configuration APIs and is designed to run on Windows.
+[![Support on PayPal](https://img.shields.io/badge/Support_via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/tuccat)
 
-## License
+Stars, bug reports, and pull requests are just as appreciated!
 
-Sim Display is licensed under the [GNU General Public License v3.0](LICENSE).
+---
+
+## Contributing & License
+
+Contributions, bug reports, and feature requests are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+Licensed under the [**GNU General Public License v3.0**](LICENSE).
