@@ -1260,8 +1260,8 @@ fn task_xml_has_no_triggers(xml: &str) -> bool {
         return true;
     };
     let trimmed = rest.trim_start();
-    if trimmed.starts_with("/>") {
-        return !trimmed[2..].contains("<Triggers");
+    if let Some(tail) = trimmed.strip_prefix("/>") {
+        return !tail.contains("<Triggers");
     }
     let Some(after_open) = trimmed.strip_prefix('>') else {
         return false;
@@ -1483,8 +1483,11 @@ fn scaling_task_xml(task_name: &str) -> Result<String> {
     }
     if output.stdout.starts_with(&[0xFF, 0xFE]) {
         let wide: Vec<u16> = output.stdout[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         Ok(String::from_utf16_lossy(&wide))
     } else {
@@ -1857,9 +1860,7 @@ pub fn remove_scaling_restore_task() -> Result<()> {
         let task_still_exists = run_schtasks(&["/Query", "/TN", SCALING_RESTORE_TASK])
             .is_ok_and(|output| output.status.success());
         if task_still_exists {
-            if let Err(e) = com_result {
-                return Err(e);
-            }
+            com_result?;
             bail!("could not remove automatic scaling recovery task");
         }
     }
