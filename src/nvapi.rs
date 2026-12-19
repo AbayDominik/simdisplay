@@ -420,6 +420,8 @@ pub fn restore_scaling_config() -> Result<bool> {
         None => false,
     };
 
+    let has_legacy_snapshot = legacy_path.is_some();
+
     if crate::sys::is_elevated() {
         let (snapshot_path, bytes, is_protected) = if let Some((path, bytes)) = protected_snapshot {
             (path, bytes, true)
@@ -445,7 +447,7 @@ pub fn restore_scaling_config() -> Result<bool> {
         let pending_path = crate::sys::create_scaling_result_dir()?.join("restart-pending");
         let restarted =
             restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending)?;
-        if legacy_path.is_none() || !is_protected || restarted {
+        if !has_legacy_snapshot || !is_protected || restarted {
             if let Some(old_pending) = scaling_restore_pending_path() {
                 if is_regular_non_reparse_path(&old_pending) {
                     match std::fs::remove_file(old_pending) {
@@ -469,7 +471,7 @@ pub fn restore_scaling_config() -> Result<bool> {
     }
 
     if protected_snapshot.is_none() {
-        if legacy_path.is_some() {
+        if has_legacy_snapshot {
             bail!(
                 "a legacy NVIDIA scaling recovery snapshot exists; run Sim Display as Administrator once to restore it safely"
             );

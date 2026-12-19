@@ -1064,7 +1064,6 @@ pub(crate) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
 pub fn revert(sh: &SharedRef) {
     let gen = bump_restore_generation();
     let mut exited_surround = false;
-    let mut surround_known_inactive = false;
     match crate::nvapi::disable_surround() {
         Ok(true) => {
             log(sh, "exiting NVIDIA Surround...");
@@ -1078,10 +1077,9 @@ pub fn revert(sh: &SharedRef) {
                 return;
             }
             exited_surround = true;
-            surround_known_inactive = true;
             log(sh, "NVIDIA Surround disabled");
         }
-        Ok(false) => surround_known_inactive = true,
+        Ok(false) => {}
         Err(e) => {
             if crate::nvapi::is_surround_active() {
                 log(
@@ -1090,11 +1088,9 @@ pub fn revert(sh: &SharedRef) {
                 );
                 return;
             }
-            surround_known_inactive = true;
         }
     }
-    let should_restore_scaling =
-        exited_surround || (surround_known_inactive && crate::nvapi::has_scaling_config_snapshot());
+    let should_restore_scaling = exited_surround || crate::nvapi::has_scaling_config_snapshot();
     let Ok(path) = config::revert_path() else {
         if should_restore_scaling {
             let _ = restore_nvapi_scaling(sh);
