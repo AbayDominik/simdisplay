@@ -446,7 +446,7 @@ pub fn restore_scaling_config() -> Result<bool> {
         ensure_surround_inactive()?;
         let pending_path = crate::sys::create_scaling_result_dir()?.join("restart-pending");
         let restarted =
-            restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending)?;
+            restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending, true)?;
         if !has_legacy_snapshot || !is_protected || restarted {
             if let Some(old_pending) = scaling_restore_pending_path() {
                 if is_regular_non_reparse_path(&old_pending) {
@@ -479,11 +479,20 @@ pub fn restore_scaling_config() -> Result<bool> {
         return Ok(false);
     }
     ensure_surround_inactive()?;
+    let expected_monitors = crate::display::enumerate()
+        .map_or(0, |active| active.len())
+        .max(1);
     let result = request_scaling_helper(ScalingHelperRequest::Restore {
         request_id: scaling_helper_request_id(),
         saved: Vec::new(),
         force_restart: legacy_pending,
     })?;
+    if result.restarted_adapter {
+        let _ = crate::display::wait_for_active_monitor_count(
+            expected_monitors,
+            std::time::Duration::from_secs(15),
+        );
+    }
     if legacy_path.is_none() || result.restarted_adapter {
         if let Some(old_pending) = scaling_restore_pending_path() {
             if is_regular_non_reparse_path(&old_pending) {
@@ -635,8 +644,12 @@ fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<Scaling
             }
             validate_scaling_config_entries(&saved)?;
             let pending_path = crate::sys::scaling_restore_task_pending_path()?;
-            let restarted_adapter =
-                restore_scaling_config_entries_elevated(&saved, &pending_path, force_restart)?;
+            let restarted_adapter = restore_scaling_config_entries_elevated(
+                &saved,
+                &pending_path,
+                force_restart,
+                false,
+            )?;
             crate::sys::remove_scaling_state_file(&snapshot_path)?;
             Ok(ScalingRestoreTaskResult {
                 request_id,
@@ -652,6 +665,7 @@ fn restore_scaling_config_entries_elevated(
     saved: &[SavedScalingConfig],
     pending_path: &std::path::Path,
     force_restart: bool,
+    wait_for_displays: bool,
 ) -> Result<bool> {
     if !crate::sys::is_elevated() {
         bail!("administrator privileges are required to restore NVIDIA scaling");
@@ -730,18 +744,26 @@ fn restore_scaling_config_entries_elevated(
         }
     }
 
-    let expected_monitors = crate::display::enumerate()
-        .ok()
-        .filter(|active| !active.is_empty())
-        .map(|active| active.len())
-        .unwrap_or(all_hardware_ids.len())
-        .max(1);
+    let expected_monitors = if wait_for_displays {
+        let active_count = crate::display::enumerate().map_or(0, |active| active.len());
+        if active_count > 0 {
+            active_count
+        } else {
+            all_hardware_ids.len().max(1)
+        }
+    } else {
+        0
+    };
     crate::edid::restart_nvidia_display_adapters()?;
-    if !crate::display::wait_for_active_monitor_count(
-        expected_monitors,
-        std::time::Duration::from_secs(15),
-    ) {
-        bail!("timed out waiting for displays to return after restarting the NVIDIA adapter");
+    if wait_for_displays
+        && !crate::display::wait_for_active_monitor_count(
+            expected_monitors,
+            std::time::Duration::from_secs(15),
+        )
+    {
+        crate::sys::append_scaling_helper_log(
+            "timed out waiting for displays to return after restarting the NVIDIA adapter",
+        );
     }
     let restored = read_scaling_config_values(&all_hardware_ids)?;
     for entry in saved {

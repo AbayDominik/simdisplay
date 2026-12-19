@@ -1,6 +1,6 @@
 [package]
 name = "sim-display"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 description = "Save and automatically switch Windows monitor layouts for games"
 license = "GPL-3.0-only"

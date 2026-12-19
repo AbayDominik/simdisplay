@@ -51,7 +51,7 @@ pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
 // Bump when the protected helper needs refreshing after a behavior/protocol change.
-const SCALING_RESTORE_TASK_PROTOCOL: &str = "6";
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "7";
 const SCALING_IPC_MUTEX: PCWSTR = w!("Local\\SimDisplayScalingHelperIpc");
 const SCALING_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
