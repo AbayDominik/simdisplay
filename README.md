@@ -21,6 +21,10 @@ A lightweight, event-driven Windows utility for display profiles, mixed-resoluti
 
 ---
 
+<p align="center">
+  <img src="assets/overview.png" alt="Sim Display overview showing a mixed triple-monitor layout" width="820" />
+</p>
+
 ## Why Sim Display?
 
 - **Built for real rigs, not just single monitors** — supports mixed-resolution triples (e.g., `1920×1080` + `2560×1440` + `1920×1080`), exact refresh rates, orientation, HDR, monitor positions, and per-monitor DPI scaling.
@@ -75,7 +79,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AbayDo
 2. **Create a gaming profile** — Capture or build a profile like `sim` (identical or mixed-resolution triples, custom refresh rates, or monitor isolation). Check the preview before applying, and use **Test: keep only this one** to verify individual displays.
 3. **Add a game rule** — Open **Game rules**, pick your game's executable, and assign a display profile. Optionally enable monitor isolation or NVIDIA Surround.
 4. **Configure window sizing (optional)** — Open **Window sizing** to span monitors or set a custom rectangle, or capture coordinates directly from a running window.
-5. **Test recovery first** — Launch your game, confirm switching works, and remember **Restore displays** (app, tray, or `Ctrl+Alt+Shift+R`) returns you to your desktop at any time.
+5. **Test recovery first** — Launch your game, confirm switching works, and remember **Restore displays** (app, tray, or your emergency hotkey if configured) returns you to your desktop at any time.
 
 ---
 
@@ -93,7 +97,7 @@ Sim Display includes built-in tooling for triple-monitor NVIDIA setups where G-S
 
 - **Detection modes** (**Fullscreen automation**): watch **all fullscreen applications** or **selected executables** only, with configurable allowlists and always-ignored exceptions.
 - **Alt-Tab & exit behavior**: restore displays immediately on focus loss (with an optional delay to ignore brief switches) or keep your gaming layout until the game closes.
-- **Global emergency hotkey**: defaults to **`Ctrl+Alt+Shift+R`** under **Settings** (customizable, or clear to disable).
+- **Global emergency hotkey**: optional (unbound by default) — bind any shortcut under **Settings**, such as `Ctrl+Alt+Shift+R`, to restore displays instantly.
 - **Window sizing**: configured separately from display profiles — supports **Borderless span**, **Custom rectangle**, **Capture from running window**, **Resize window now**, an optional delay for slow-starting games, and a separate launch target or Steam URL.
 - **Safety checks**: Sim Display confirms before overwriting or deleting profiles and prevents deleting a profile referenced by a game rule.
 
@@ -241,7 +245,7 @@ Windows blocks non-elevated processes from controlling elevated windows. Restart
 <details>
 <summary><b>Displays did not return to my normal layout</b></summary>
 
-Press **`Ctrl+Alt+Shift+R`**, click **Restore displays** in the app or system tray, or run `sim-display.exe restore` / `sim-display.exe enable-all` from a terminal.
+Click **Restore displays** in the app or system tray, press your emergency restore hotkey (if configured in **Settings**), or run `sim-display.exe restore` / `sim-display.exe enable-all` from a terminal.
 </details>
 
 ---
