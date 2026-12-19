@@ -749,10 +749,12 @@ impl eframe::App for App {
                     } else {
                         egui::Color32::from_rgb(245, 190, 90)
                     };
-                    ui.colored_label(
-                        status_color,
-                        format!("● {}", i18n::status(language, &self.cached_status)),
-                    );
+                    // Parent layout is right_to_left, so emit the label first and dot second.
+                    ui.colored_label(status_color, i18n::status(language, &self.cached_status));
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5_f32, status_color);
                 });
             });
             ui.separator();
@@ -994,7 +996,10 @@ impl eframe::App for App {
                                 "Gold outline marks the primary display. Hover over a screen for details.",
                             ));
                             ui.horizontal_wrapped(|ui| {
-                                for monitor in &self.monitors {
+                                for (index, monitor) in self.monitors.iter().enumerate() {
+                                    if index > 0 {
+                                        ui.weak("|");
+                                    }
                                     ui.label(format!(
                                         "{}  {} x {} @ {} Hz",
                                         monitor.name, monitor.width, monitor.height, monitor.refresh

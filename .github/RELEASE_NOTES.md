@@ -1,9 +1,7 @@
-# Sim Display v1.2.0
+# Sim Display v1.2.1
 
-### Desktop Restore, Surround Recovery & Reliability
+### Polish & Fixes
 
-- **Reliable NVIDIA Surround scaling recovery (`src/sys.rs`, `src/nvapi.rs`, `src/engine.rs`):** Restored the on-demand `NT AUTHORITY\SYSTEM` scaling helper (`SimDisplayScalingRestore`, protocol `7`) with hardened user-scoped ACLs, moved the post-restart display-return wait out of Session 0 into the interactive user session, and ordered exit recovery cleanly (`ScalingConfig` restore & adapter restart → apply saved layout once → verify `NV_SCALING` with retries).
-- **Updater no longer resets displays (`src/bin/sim-display-gui/update_worker.rs`):** Switched the updater exit call to `tray::request_quit_without_revert()` so updating never triggers a display revert or adapter restart.
-- **Protect Windows taskbars & faster window restore (`src/win_placement.rs`, `src/engine.rs`):** Explorer taskbar and shell windows are skipped during window capture/restore, and post-restore window-settle delays run off the main revert path.
-- **Safer helper setup & diagnostics (`src/sys.rs`, `src/config.rs`, `src/updater.rs`):** Fail-closed reparse-point checks, protected IPC/helper validation, future config schema protection, and visible updater failure logs.
-- **Note:** Reapprove **Set up once** once in Surround settings if upgrading from `v1.1.x`.
+- **Overview status indicator & monitor summary (`src/bin/sim-display-gui/main.rs`):** Replaced the missing `●` glyph next to `idle` with a painted status dot and added a `|` separator between monitors in the Overview spec summary.
+- **Locale-independent startup task check (`src/sys.rs`):** Replaced English stderr matching in `task_query_state()` with Task Scheduler COM `GetTask()` `HRESULT` checks so non-English Windows locales detect elevated startup tasks accurately.
+- **Complete Hungarian activity log translations (`src/i18n.rs`):** Added Hungarian translations for newer Surround, scaling recovery, hook, launch, and `revert.json` log messages.

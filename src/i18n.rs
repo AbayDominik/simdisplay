@@ -634,6 +634,68 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "start with Windows disabled",
             "A Windowszal való indítás kikapcsolva",
         ),
+        ("NVIDIA Surround enabled", "NVIDIA Surround bekapcsolva"),
+        (
+            "an enabled game is still running; keeping the NVIDIA scaling recovery snapshot",
+            "Egy engedélyezett játék még fut; az NVIDIA méretezési mentés megőrzése",
+        ),
+        (
+            "found a saved layout from a previous session, restoring",
+            "Korábbi munkamenetből mentett elrendezés található – visszaállítás",
+        ),
+        (
+            "found an NVIDIA scaling recovery snapshot from a previous session",
+            "Korábbi munkamenetből származó NVIDIA méretezési mentés található",
+        ),
+        ("only one monitor is active", "Csak egy kijelző aktív"),
+        (
+            "profile confirmation timed out - reverting layout",
+            "A profil megerősítése lejárt – elrendezés visszaállítása",
+        ),
+        (
+            "profile unconfirmed - reverting in 15 s unless confirmed",
+            "A profil nincs megerősítve – 15 mp múlva visszaállítás, ha nem erősíted meg",
+        ),
+        (
+            "reloaded config.json after external change",
+            "A config.json külső módosítás után újratöltve",
+        ),
+        (
+            "fullscreen game found but its monitor could not be identified",
+            "Teljes képernyős játék észlelve, de a kijelzője nem azonosítható",
+        ),
+        (
+            "cannot launch rule: background watcher is disabled",
+            "A szabály nem indítható: a háttérfigyelő ki van kapcsolva",
+        ),
+        (
+            "existing revert.json is unreadable; refusing to change the display layout",
+            "A meglévő revert.json olvashatatlan; a kijelzőelrendezés módosítása megtagadva",
+        ),
+        (
+            "NVIDIA scaling mode is still stuck after restoring the saved scaling state and restarting the adapter",
+            "Az NVIDIA méretezési mód továbbra is beragadt a mentett állapot visszaállítása és a videokártya újraindítása után",
+        ),
+        (
+            "restarting display adapter to clear stuck GPU scaling ...",
+            "Videokártya újraindítása a beragadt GPU-méretezés feloldásához...",
+        ),
+        (
+            "restored NVIDIA display scaling mode",
+            "NVIDIA kijelzőméretezési mód visszaállítva",
+        ),
+        (
+            "restored NVIDIA display scaling mode (after adapter restart)",
+            "NVIDIA kijelzőméretezési mód visszaállítva (a videokártya újraindítása után)",
+        ),
+        (
+            "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
+            "A méretezés GPU-módban maradt; indítsd rendszergazdaként, hogy a Sim Display újraindíthassa a videokártyát",
+        ),
+        (
+            "timed out waiting for displays to stabilize after adapter restart; retrying scaling restore",
+            "Időtúllépés a kijelzők stabilizálódásakor a videokártya újraindítása után; méretezés visszaállításának újrapróbálása",
+        ),
     ];
     let translated = fixed
         .iter()
@@ -693,6 +755,124 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             }
             if let Some(delay) = message.strip_prefix("engine crashed - restarting in ") {
                 return Some(format!("A motor összeomlott – újraindítás {delay} múlva"));
+            }
+            if let Some(info) = message
+                .strip_prefix("enabling NVIDIA Surround (")
+                .and_then(|value| value.strip_suffix(" per monitor)..."))
+            {
+                return Some(format!("NVIDIA Surround bekapcsolása ({info} kijelzőnként)..."));
+            }
+            if let Some(info) = message
+                .strip_prefix("enabled NVIDIA Surround (")
+                .and_then(|value| value.strip_suffix(" per monitor)"))
+            {
+                return Some(format!("NVIDIA Surround bekapcsolva ({info} kijelzőnként)"));
+            }
+            if let Some(name) = message
+                .strip_prefix("confirmed '")
+                .and_then(|value| value.strip_suffix('\''))
+            {
+                return Some(format!("Megerősítve: „{name}”"));
+            }
+            if let Some(exe) = message
+                .strip_prefix("automatic display changes for ")
+                .and_then(|value| value.strip_suffix(" paused until it exits"))
+            {
+                return Some(format!(
+                    "A(z) {exe} automatikus kijelzőváltásai szüneteltetve a bezárásig"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("fullscreen game detected: ")
+                .and_then(|value| value.strip_suffix(" - switching other monitors off"))
+            {
+                return Some(format!(
+                    "Teljes képernyős játék észlelve: {exe} – többi kijelző kikapcsolása"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("launch aborted for ")
+                .and_then(|value| value.strip_suffix(": background watcher is disabled"))
+            {
+                return Some(format!(
+                    "Indítás megszakítva ({exe}): a háttérfigyelő ki van kapcsolva"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("launch aborted for ")
+                .and_then(|value| value.strip_suffix(": another game session is already active"))
+            {
+                return Some(format!(
+                    "Indítás megszakítva ({exe}): már fut egy másik játékmenet"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("launch aborted for ")
+                .and_then(|value| value.strip_suffix(": display switch failed"))
+            {
+                return Some(format!(
+                    "Indítás megszakítva ({exe}): a kijelzőváltás nem sikerült"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("cannot launch ")
+                .and_then(|value| {
+                    value.strip_suffix(": another game session or launch is already in progress")
+                })
+            {
+                return Some(format!(
+                    "A(z) {exe} nem indítható: már folyamatban van egy másik játékmenet vagy indítás"
+                ));
+            }
+            if let Some(exe) = message
+                .strip_prefix("pending rule for ")
+                .and_then(|value| value.strip_suffix(" was removed"))
+            {
+                return Some(format!("A(z) {exe} függőben lévő szabálya el lett távolítva"));
+            }
+            if let Some(err) = message
+                .strip_prefix("ignored malformed config.json reload (")
+                .and_then(|value| value.strip_suffix(')'))
+            {
+                return Some(format!(
+                    "Hibás formátumú config.json újratöltés figyelmen kívül hagyva ({err})"
+                ));
+            }
+            if let Some(pid) = message
+                .strip_prefix("existing revert.json is owned by running process ")
+                .and_then(|value| value.strip_suffix("; refusing to change the display layout"))
+            {
+                return Some(format!(
+                    "A meglévő revert.json egy futó folyamathoz tartozik ({pid}); a kijelzőelrendezés módosítása megtagadva"
+                ));
+            }
+            if let Some(pid) = message
+                .strip_prefix("revert.json is owned by another running Sim Display process (pid ")
+                .and_then(|value| value.strip_suffix(')'))
+            {
+                return Some(format!(
+                    "A revert.json egy másik futó Sim Display folyamathoz tartozik (pid {pid})"
+                ));
+            }
+            if let Some((label, program)) = message
+                .strip_prefix("Running ")
+                .and_then(|value| value.split_once(" hook: "))
+            {
+                return Some(format!("{label} parancs futtatása: {program}"));
+            }
+            if let Some(label) = message
+                .strip_prefix("Skipped unsafe ")
+                .and_then(|value| value.strip_suffix(" batch command or argument"))
+            {
+                return Some(format!(
+                    "Nem biztonságos {label} batch parancs vagy argumentum kihagyva"
+                ));
+            }
+            if let Some(label) = message
+                .strip_prefix("Skipped unsafe ")
+                .and_then(|value| value.strip_suffix(" hook command"))
+            {
+                return Some(format!("Nem biztonságos {label} parancs kihagyva"));
             }
             None
         })
@@ -797,6 +977,34 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                 (
                     "could not identify the game display: ",
                     "A játék kijelzője nem azonosítható: ",
+                ),
+                (
+                    "NVIDIA Surround failed: ",
+                    "Az NVIDIA Surround nem sikerült: ",
+                ),
+                (
+                    "could not restore NVIDIA scaling mode: ",
+                    "Nem sikerült visszaállítani az NVIDIA méretezési módot: ",
+                ),
+                (
+                    "could not save confirmed profile: ",
+                    "A megerősített profil mentése nem sikerült: ",
+                ),
+                (
+                    "could not set HDR state: ",
+                    "A HDR-állapot beállítása nem sikerült: ",
+                ),
+                (
+                    "could not verify running games; keeping NVIDIA scaling recovery snapshot: ",
+                    "A futó játékok ellenőrzése nem sikerült; az NVIDIA méretezési mentés megőrzése: ",
+                ),
+                (
+                    "display adapter restart failed: ",
+                    "A videokártya újraindítása nem sikerült: ",
+                ),
+                (
+                    "scaling restore still failing after adapter restart: ",
+                    "A méretezés visszaállítása a videokártya újraindítása után is sikertelen: ",
                 ),
             ]
             .iter()

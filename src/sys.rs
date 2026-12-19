@@ -2073,17 +2073,29 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
 }
 
 fn task_query_state() -> Result<bool> {
-    let out = run_schtasks(&["/Query", "/TN", TASK])?;
-    if out.status.success() {
-        return Ok(true);
+    let _com = ComApartment::new();
+    let service = connect_task_service()?;
+    let root = BSTR::from("\\");
+    let folder = unsafe { service.GetFolder(&root) }
+        .map_err(|e| anyhow!("could not open the Task Scheduler root folder: {e}"))?;
+    let task_name = BSTR::from(TASK);
+    match unsafe { folder.GetTask(&task_name) } {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let code = e.code();
+            let not_found = windows::core::HRESULT::from_components(1, 7, ERROR_FILE_NOT_FOUND.0);
+            let access_denied = windows::core::HRESULT::from_components(1, 7, 5);
+            if code == not_found {
+                Ok(false)
+            } else if code == access_denied {
+                bail!(
+                    "cannot remove the administrator startup task without elevation - restart as administrator and untick again"
+                );
+            } else {
+                Err(anyhow!("could not query startup task: {e}"))
+            }
+        }
     }
-    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    if stderr.contains("access is denied") {
-        bail!(
-            "cannot remove the administrator startup task without elevation - restart as administrator and untick again"
-        );
-    }
-    Ok(false)
 }
 
 /// Toggle "start with Windows" cleanly (elevated scheduled task if admin, HKCU Run otherwise).
