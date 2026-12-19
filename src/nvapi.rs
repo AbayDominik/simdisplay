@@ -584,7 +584,6 @@ fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<Scaling
             request_id,
             hardware_ids,
         } => {
-            ensure_surround_inactive()?;
             let snapshot_path = crate::sys::create_scaling_result_dir()?.join("snapshot.json");
             match snapshot_path.symlink_metadata() {
                 Ok(_) => bail!(
@@ -614,7 +613,6 @@ fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<Scaling
             saved: _,
             force_restart,
         } => {
-            ensure_surround_inactive()?;
             let snapshot_path = crate::sys::scaling_snapshot_path()?;
             let Some(bytes) = crate::sys::read_scaling_state_file(&snapshot_path)? else {
                 return Ok(ScalingRestoreTaskResult {
@@ -733,6 +731,8 @@ fn restore_scaling_config_entries_elevated(
     }
 
     let expected_monitors = crate::display::enumerate()
+        .ok()
+        .filter(|active| !active.is_empty())
         .map(|active| active.len())
         .unwrap_or(all_hardware_ids.len())
         .max(1);

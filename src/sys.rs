@@ -34,7 +34,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::TaskScheduler::{
     ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_DONT_ADD_PRINCIPAL_ACE,
-    TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_LOGON_SERVICE_ACCOUNT,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -51,7 +51,7 @@ pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
 // Bump when the protected helper needs refreshing after a behavior/protocol change.
-const SCALING_RESTORE_TASK_PROTOCOL: &str = "5";
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "6";
 const SCALING_IPC_MUTEX: PCWSTR = w!("Local\\SimDisplayScalingHelperIpc");
 const SCALING_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -1081,7 +1081,7 @@ fn scaling_restore_task_sddl(user_sid: &str) -> String {
     format!("O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{user_sid})")
 }
 
-fn scaling_restore_task_xml(exe: &str, user_sid: &str, request_path: &str) -> String {
+fn scaling_restore_task_xml(exe: &str, request_path: &str) -> String {
     let arguments = format!(
         "--nvidia-scaling-helper {}",
         xml_escape(&quote_win_arg(request_path))
@@ -1095,8 +1095,7 @@ fn scaling_restore_task_xml(exe: &str, user_sid: &str, request_path: &str) -> St
   <Triggers/>\r\n\
   <Principals>\r\n\
     <Principal id=\"Author\">\r\n\
-      <UserId>{user_sid}</UserId>\r\n\
-      <LogonType>InteractiveToken</LogonType>\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
       <RunLevel>HighestAvailable</RunLevel>\r\n\
     </Principal>\r\n\
   </Principals>\r\n\
@@ -1271,10 +1270,23 @@ fn task_xml_has_no_triggers(xml: &str) -> bool {
         .is_some_and(|(inner, tail)| inner.trim().is_empty() && !tail.contains("<Triggers"))
 }
 
-fn task_xml_has_interactive_highest_principal(xml: &str) -> bool {
+fn task_xml_principal_matches_system(xml: &str) -> bool {
+    task_xml_principal_matches_user(xml, "S-1-5-18")
+        || task_xml_principal_matches_user(xml, r"NT AUTHORITY\SYSTEM")
+        || task_xml_principal_matches_user(xml, "SYSTEM")
+}
+
+fn task_xml_has_system_highest_principal(xml: &str) -> bool {
     task_xml_principal_section(xml).is_some_and(|principal| {
-        principal.contains("<LogonType>InteractiveToken</LogonType>")
-            && principal.contains("<RunLevel>HighestAvailable</RunLevel>")
+        let logon_ok = match principal
+            .split_once("<LogonType>")
+            .and_then(|(_, rest)| rest.split_once("</LogonType>"))
+            .map(|(value, _)| value.trim())
+        {
+            None => true,
+            Some(value) => value.eq_ignore_ascii_case("ServiceAccount"),
+        };
+        logon_ok && principal.contains("<RunLevel>HighestAvailable</RunLevel>")
     })
 }
 
@@ -1455,13 +1467,10 @@ fn scaling_restore_task_installed_inner() -> Option<bool> {
     let request_str = request_path.to_str()?;
     if !task_xml_command_matches(&xml, helper_str)
         || !task_xml_arguments_match(&xml, request_str)
-        || !task_xml_has_interactive_highest_principal(&xml)
+        || !task_xml_has_system_highest_principal(&xml)
         || !task_xml_has_no_triggers(&xml)
+        || !task_xml_principal_matches_system(&xml)
     {
-        return Some(false);
-    }
-    let user_sid = crate::win_acl::SecurityDescriptor::current_user_sid_string().ok()?;
-    if !task_xml_principal_matches_user(&xml, &user_sid) {
         return Some(false);
     }
     let protocol_path = scaling_restore_task_protocol_path().ok()?;
@@ -1591,15 +1600,17 @@ fn register_scaling_restore_task_com(
     let xml_bstr = BSTR::from(xml);
     let sddl_bstr = BSTR::from(sddl);
     let sddl_variant = BstrVariant::new(&sddl_bstr);
+    let system_sid = BSTR::from("S-1-5-18");
+    let system_variant = BstrVariant::new(&system_sid);
     let empty = VARIANT::default();
     let register = |with_sddl: bool| unsafe {
         folder.RegisterTask(
             &task_name,
             &xml_bstr,
             TASK_CREATE_OR_UPDATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
+            &system_variant.0,
             &empty,
-            &empty,
-            TASK_LOGON_INTERACTIVE_TOKEN,
+            TASK_LOGON_SERVICE_ACCOUNT,
             if with_sddl { &sddl_variant.0 } else { &empty },
         )
     };
@@ -1634,12 +1645,12 @@ fn register_scaling_restore_task_com(
     let actual_xml = String::from_utf16_lossy(&actual_xml);
     if !task_xml_command_matches(&actual_xml, helper_path)
         || !task_xml_arguments_match(&actual_xml, request_path)
-        || !task_xml_principal_matches_user(&actual_xml, user_sid)
-        || !task_xml_has_interactive_highest_principal(&actual_xml)
+        || !task_xml_principal_matches_system(&actual_xml)
+        || !task_xml_has_system_highest_principal(&actual_xml)
         || !task_xml_has_no_triggers(&actual_xml)
     {
         let _ = unsafe { folder.DeleteTask(&task_name, 0) };
-        bail!("automatic scaling recovery task does not match the protected user-scoped on-demand helper configuration");
+        bail!("automatic scaling recovery task does not match the protected SYSTEM on-demand helper configuration");
     }
     Ok(())
 }
@@ -1817,7 +1828,7 @@ fn install_scaling_restore_task_inner(expected_user: &str) -> Result<()> {
         bail!("scaling helper request path contains unsafe characters");
     }
 
-    let xml = scaling_restore_task_xml(exe, &user_sid, request_path);
+    let xml = scaling_restore_task_xml(exe, request_path);
     let sddl = scaling_restore_task_sddl(&user_sid);
     register_scaling_restore_task_com(&xml, &sddl, &user_sid, exe, request_path)?;
 
@@ -2267,14 +2278,15 @@ mod tests {
     fn scaling_restore_task_is_manual_and_uses_only_the_protected_helper() {
         let xml = scaling_restore_task_xml(
             r"C:\ProgramData\sim-display\sim-display-scaling-helper.exe",
-            "S-1-5-21-1-2-3-1000",
             r"C:\Users\Display User\AppData\Roaming\sim-display\nvapi-scaling-task-request.json",
         );
         let sddl = scaling_restore_task_sddl("S-1-5-21-1-2-3-1000");
         assert!(xml.contains("<Triggers/>"));
-        assert!(xml.contains("<UserId>S-1-5-21-1-2-3-1000</UserId>"));
-        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(!xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(task_xml_principal_matches_system(&xml));
+        assert!(task_xml_has_system_highest_principal(&xml));
         assert!(xml.contains(r#"--nvidia-scaling-helper &quot;C:\Users\Display User\AppData\Roaming\sim-display\nvapi-scaling-task-request.json&quot;"#));
         assert_eq!(
             sddl,
