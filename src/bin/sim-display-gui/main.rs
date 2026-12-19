@@ -3587,7 +3587,7 @@ fn main() -> Result<(), eframe::Error> {
             .and_then(sim_display::nvapi::run_scaling_helper);
         if let Err(e) = result {
             sys::append_scaling_helper_log(&format!("scaling helper entry failed: {e:#}"));
-            return Err(e);
+            std::process::exit(1);
         }
         return Ok(());
     }

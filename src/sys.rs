@@ -997,7 +997,7 @@ pub(crate) fn remove_scaling_state_file(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn append_scaling_helper_log(message: &str) {
+pub fn append_scaling_helper_log(message: &str) {
     let Ok(dir) = scaling_result_dir_path() else {
         return;
     };
