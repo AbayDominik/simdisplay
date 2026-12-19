@@ -1100,10 +1100,17 @@ pub fn revert(sh: &SharedRef) {
     match read_revert_state(false) {
         RevertRead::Valid(rf) => {
             log(sh, "restoring previous layout...");
-            let mut apply_res = display::apply_best_effort(&rf.profile);
-            if let Err(e) = &apply_res {
-                log(sh, format!("restore failed: {e:#} (revert.json kept)"));
-            }
+            let defer_initial_apply =
+                should_restore_scaling && crate::nvapi::has_scaling_config_snapshot();
+            let mut apply_res = if defer_initial_apply {
+                Ok(false)
+            } else {
+                let res = display::apply_best_effort(&rf.profile);
+                if let Err(e) = &res {
+                    log(sh, format!("restore failed: {e:#} (revert.json kept)"));
+                }
+                res
+            };
             let scaling_outcome = if should_restore_scaling {
                 restore_nvapi_scaling(sh)
             } else {
@@ -1112,13 +1119,15 @@ pub fn revert(sh: &SharedRef) {
                     complete: true,
                 }
             };
-            if scaling_outcome.restarted_adapter {
+            if defer_initial_apply || scaling_outcome.restarted_adapter {
                 apply_res = display::apply_best_effort(&rf.profile);
                 if let Err(e) = &apply_res {
-                    log(
-                        sh,
-                        format!("re-applying layout after adapter restart failed: {e:#}"),
-                    );
+                    let prefix = if scaling_outcome.restarted_adapter {
+                        "re-applying layout after adapter restart failed"
+                    } else {
+                        "restore failed"
+                    };
+                    log(sh, format!("{prefix}: {e:#} (revert.json kept)"));
                 }
             }
             if apply_res.is_ok() {
@@ -1127,21 +1136,21 @@ pub fn revert(sh: &SharedRef) {
                         // Give Explorer/DWM a moment to relocate the taskbar back to the
                         // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
                         let settle_ms = if scaling_outcome.restarted_adapter {
-                            1200
-                        } else {
                             600
+                        } else {
+                            400
                         };
                         let followup_ms = if scaling_outcome.restarted_adapter {
-                            2000
+                            1600
                         } else {
-                            1200
+                            1000
                         };
-                        thread::sleep(Duration::from_millis(settle_ms));
-                        if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                            let _ = win_placement::restore_all(&rf.windows);
-                        }
                         let saved_windows = rf.windows;
                         thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(settle_ms));
+                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
+                                let _ = win_placement::restore_all(&saved_windows);
+                            }
                             thread::sleep(Duration::from_millis(followup_ms));
                             if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
                                 let _ = win_placement::restore_all(&saved_windows);
