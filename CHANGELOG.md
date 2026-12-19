@@ -1,37 +1,12 @@
-## [1.2.3] - 2026-12-19
-
-### Fixes & Performance
-
-- **Updater no longer resets displays on exit (`src/bin/sim-display-gui/update_worker.rs`):** Switched the updater shutdown call to `tray::request_quit_without_revert()` so updating never triggers an unwanted display revert or adapter restart.
-- **Faster, cleaner Surround exit (`src/engine.rs`):** Deferred desktop layout application until after NVIDIA scaling recovery finishes when a scaling snapshot is present (eliminating the redundant pre-restart mode switch and reducing Explorer taskbar/display-change churn), and moved post-restore window-settle delays onto a background thread.
-
-## [1.2.2] - 2026-12-19
-
-### Hotfix
-
-- **Fix false timeout after NVIDIA adapter restart (`src/nvapi.rs`):** Moved the post-restart display-return wait out of the Session 0 `SYSTEM` helper into the interactive user session so the helper verifies `ScalingConfig` in the registry, clears recovery state immediately, and avoids a false 15-second timeout.
-- **Refresh protected helper binary (`src/sys.rs`):** Bumped the scaling helper protocol to `7`. Reapprove the one-time setup once after updating to `v1.2.2`.
-
-## [1.2.1] - 2026-12-19
-
-### Hotfix — Restore SYSTEM Scaling Recovery Helper
-
-- **Fixed `Access is denied` (`A hozzáférés megtagadva.`) when restoring NVIDIA ScalingConfig (`src/sys.rs`):** v1.2.0 switched the on-demand `SimDisplayScalingRestore` task from `NT AUTHORITY\SYSTEM` (`S-1-5-18`) to `InteractiveToken`, which cannot write the SYSTEM-protected `ScalingConfig` registry key even when elevated. The helper now runs as `SYSTEM` (`TASK_LOGON_SERVICE_ACCOUNT`) again while keeping the protected user-scoped SDDL (only you, Administrators, and SYSTEM can trigger it) and protected `%ProgramData%\sim-display\scaling-ipc` ACLs.
-- **Session 0 reliability (`src/nvapi.rs`):** Removed redundant NVAPI Surround-state checks from inside the `SYSTEM` helper (the interactive caller already verifies Surround is inactive before invoking it) and added an empty-list fallback when waiting for monitors to return after adapter restart.
-- **Helper protocol bumped to `6`:** Click **Set up once** once after updating from v1.2.0 to replace the `InteractiveToken` task with the fixed `SYSTEM` helper.
-
 ## [1.2.0] - 2026-12-19
 
-### Desktop Restore & Recovery Reliability
+### Desktop Restore, Surround Recovery & Reliability
 
-- **Protect Windows taskbars during restore (`src/win_placement.rs`):** Explorer taskbar and desktop shell windows are no longer captured or moved as ordinary application windows, preventing Sim Display from restoring them onto the wrong monitor.
-- **Faster adapter-restart recovery (`src/nvapi.rs`, `src/display.rs`):** Replaced the unconditional three-second post-restart wait with a bounded wait for displays to become active and stable.
-- **Accurate NVIDIA restore status (`src/engine.rs`, `src/nvapi.rs`):** Report incomplete scaling recovery honestly and retain recovery state instead of logging full success when NVIDIA scaling could not be restored.
-- **Safer scaling helper setup & upgrade migration (`src/sys.rs`):** Verify the protected helper and scheduled-task action before reporting setup as ready; refuse to replace a machine-wide task owned by another Windows account (including on unexpected `GetTask` errors); migrate legacy v1.1.8 IPC files cleanly so upgrades never stall on ACL checks; tighten elevated startup task XML ACLs to Administrators and SYSTEM only.
-- **Hardened file & reparse-point safety (`src/nvapi.rs`, `src/sys.rs`, `src/updater.rs`, `src/engine.rs`, `src/config.rs`):** Fail closed on non-`NotFound` metadata errors across scaling recovery, task removal, updater staging, `revert.json`, and `config.json` saves; avoid following symlinks for saved modes and avoid deleting active update stage dirs on skewed timestamps.
-- **Headless helper reliability & diagnostics (`src/bin/sim-display-gui/main.rs`, `src/nvapi.rs`):** Log `--nvidia-scaling-helper` failures to `helper.log` and return a non-zero exit code instead of blocking Task Scheduler with a modal dialog; record setup start time before launching elevation and remove the 1-second stale-error window so cancelled UAC attempts never show old errors.
-- **Visible updater failures (`src/updater.rs`, `src/bin/sim-display-gui/main.rs`):** Report installer and portable-update failures in the activity log after the app relaunches.
-- **Rule editor & uninstaller polish (`src/bin/sim-display-gui/main.rs`, `setup.iss`, `README.md`):** Clear stale exact executable paths when editing the game executable name manually; skip the elevated uninstall cleanup prompt when scaling recovery was never set up; document the `--features cpu-diag` build requirement.
+- **Reliable NVIDIA Surround scaling recovery (`src/sys.rs`, `src/nvapi.rs`, `src/engine.rs`):** Restored the on-demand `NT AUTHORITY\SYSTEM` scaling helper (`SimDisplayScalingRestore`, protocol `7`) with hardened user-scoped ACLs, moved the post-restart display-return wait out of Session 0 into the interactive user session, and ordered exit recovery cleanly (`ScalingConfig` restore & adapter restart → apply saved layout once → verify `NV_SCALING` with retries).
+- **Updater no longer resets displays (`src/bin/sim-display-gui/update_worker.rs`):** Switched the updater exit call to `tray::request_quit_without_revert()` so updating never triggers a display revert or adapter restart.
+- **Protect Windows taskbars & faster window restore (`src/win_placement.rs`, `src/engine.rs`):** Explorer taskbar and shell windows are skipped during window capture/restore, and post-restore window-settle delays run off the main revert path.
+- **Safer helper setup & diagnostics (`src/sys.rs`, `src/config.rs`, `src/updater.rs`):** Fail-closed reparse-point checks, protected IPC/helper validation, future config schema protection, and visible updater failure logs.
+- **Note:** Reapprove **Set up once** once in Surround settings if upgrading from `v1.1.x`.
 
 ## [1.1.8] - 2026-12-18
 

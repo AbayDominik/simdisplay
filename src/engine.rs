@@ -948,29 +948,33 @@ fn restore_display_scaling_once() -> anyhow::Result<bool> {
     })
 }
 
-/// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
-fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
-    let mut restarted_adapter = false;
-    let mut scaling_config_restored = false;
+fn restore_nvapi_scaling_config(sh: &SharedRef) -> (bool, bool) {
     match crate::nvapi::restore_scaling_config() {
         Ok(true) => {
-            restarted_adapter = true;
-            scaling_config_restored = true;
             log(
                 sh,
                 "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
             );
+            (true, true)
         }
-        Ok(false) => scaling_config_restored = true,
+        Ok(false) => (false, true),
         Err(e) => {
             log(
                 sh,
                 format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
             );
+            (false, false)
         }
     }
+}
+
+fn restore_nvapi_display_scaling(
+    sh: &SharedRef,
+    restarted_adapter: bool,
+    scaling_config_restored: bool,
+) -> ScalingRestoreOutcome {
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..5 {
         match restore_display_scaling_once() {
             Ok(true) => {
                 log(sh, "restored NVIDIA display scaling mode");
@@ -986,8 +990,8 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
             }
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 2 {
-                    thread::sleep(Duration::from_millis(350));
+                if attempt < 4 {
+                    thread::sleep(Duration::from_millis(500));
                 }
             }
         }
@@ -1055,6 +1059,12 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
     finish_scaling_restore(sh, true, scaling_config_restored, false)
 }
 
+/// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
+fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
+    let (restarted_adapter, scaling_config_restored) = restore_nvapi_scaling_config(sh);
+    restore_nvapi_display_scaling(sh, restarted_adapter, scaling_config_restored)
+}
+
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
 pub(crate) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
     revert(sh);
@@ -1100,34 +1110,30 @@ pub fn revert(sh: &SharedRef) {
     match read_revert_state(false) {
         RevertRead::Valid(rf) => {
             log(sh, "restoring previous layout...");
-            let defer_initial_apply =
-                should_restore_scaling && crate::nvapi::has_scaling_config_snapshot();
-            let mut apply_res = if defer_initial_apply {
-                Ok(false)
+            let (restarted_adapter, scaling_config_restored) = if should_restore_scaling {
+                restore_nvapi_scaling_config(sh)
             } else {
-                let res = display::apply_best_effort(&rf.profile);
-                if let Err(e) = &res {
-                    log(sh, format!("restore failed: {e:#} (revert.json kept)"));
-                }
-                res
+                (false, true)
             };
+            let mut apply_res = display::apply_best_effort(&rf.profile);
+            if let Err(e) = &apply_res {
+                log(sh, format!("restore failed: {e:#} (revert.json kept)"));
+            }
             let scaling_outcome = if should_restore_scaling {
-                restore_nvapi_scaling(sh)
+                restore_nvapi_display_scaling(sh, restarted_adapter, scaling_config_restored)
             } else {
                 ScalingRestoreOutcome {
                     restarted_adapter: false,
                     complete: true,
                 }
             };
-            if defer_initial_apply || scaling_outcome.restarted_adapter {
+            if scaling_outcome.restarted_adapter && !restarted_adapter {
                 apply_res = display::apply_best_effort(&rf.profile);
                 if let Err(e) = &apply_res {
-                    let prefix = if scaling_outcome.restarted_adapter {
-                        "re-applying layout after adapter restart failed"
-                    } else {
-                        "restore failed"
-                    };
-                    log(sh, format!("{prefix}: {e:#} (revert.json kept)"));
+                    log(
+                        sh,
+                        format!("re-applying layout after adapter restart failed: {e:#}"),
+                    );
                 }
             }
             if apply_res.is_ok() {
