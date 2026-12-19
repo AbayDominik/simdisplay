@@ -26,7 +26,7 @@ A lightweight, event-driven Windows utility for display profiles, mixed-resoluti
 - **Built for real rigs, not just single monitors** — supports mixed-resolution triples (e.g., `1920×1080` + `2560×1440` + `1920×1080`), exact refresh rates, orientation, HDR, monitor positions, and per-monitor DPI scaling.
 - **NVIDIA Surround + G-Sync without manual tinkering** — toggles Surround per game, matches mismatched EDID sync polarities via reversible `EDID_OVERRIDE`, and restores your desktop and pre-Surround Display/GPU scaling automatically when the game exits.
 - **Zero polling, zero injection** — no overlays, no game hooks, no frame capture. Sleeps when idle and waits directly on the game's process handle while playing.
-- **Safe by design** — saves recovery state before every switch, includes a customizable global emergency restore hotkey (`Ctrl+Alt+Shift+R`), and verifies every auto-update with Minisign (Ed25519) and SHA-256.
+- **Safe by design** — saves recovery state before every switch, includes a customizable global emergency restore hotkey, and verifies every auto-update with Minisign (Ed25519) and SHA-256.
 
 ---
 
