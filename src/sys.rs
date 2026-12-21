@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::{thread, time::Duration};
-use windows::core::{w, BOOL, BSTR, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, HWND,
     LPARAM, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
@@ -25,7 +25,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
@@ -43,7 +44,10 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, ShellExecuteW,
+    KNOWN_FOLDER_FLAG,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WINDOW_TITLE: &str = "Sim Display";
@@ -678,6 +682,55 @@ fn remove_run_entry() -> Result<()> {
             status.ok().map_err(|e| anyhow!("reg delete failed: {e}"))
         }
     }
+}
+
+/// True when `exe` is under Program Files, where only administrators can replace it.
+/// Uses the known-folder API because environment variables can be overridden per user.
+pub fn is_protected_location(exe: &Path) -> bool {
+    let Ok(exe) = std::fs::canonicalize(exe) else {
+        return false;
+    };
+    let exe = PathBuf::from(exe.to_string_lossy().to_ascii_lowercase());
+    [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86]
+        .iter()
+        .filter_map(known_folder)
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| exe.starts_with(root.to_string_lossy().to_ascii_lowercase()))
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let ptr = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let path = ptr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(ptr.0 as *const c_void));
+        path
+    }
+}
+
+/// Replaces an elevated startup task that runs a user-writable exe (created by
+/// v1.2.2 and earlier) with a normal startup entry. Needs elevation.
+pub fn secure_startup_task() -> Result<bool> {
+    if !is_elevated() || !task_query_state()? {
+        return Ok(false);
+    }
+    let xml = scaling_task_xml(TASK)?;
+    let command = task_xml_command(&xml)
+        .map(|c| xml_unescape(c).trim_matches('"').to_string())
+        .ok_or_else(|| anyhow!("startup task has no command"))?;
+    if is_protected_location(Path::new(&command)) {
+        return Ok(false);
+    }
+    let output = run_schtasks(&["/Delete", "/TN", TASK, "/F"])?;
+    if !output.status.success() {
+        bail!("could not remove the unprotected startup task");
+    }
+    let exe = if Path::new(&command).is_file() {
+        PathBuf::from(command)
+    } else {
+        std::env::current_exe()?
+    };
+    set_run_entry(&format!("\"{}\" --tray", exe.display()))?;
+    Ok(true)
 }
 
 pub fn startup_enabled() -> bool {
@@ -2109,7 +2162,16 @@ pub fn set_startup(enable: bool) -> Result<String> {
     }
     let cmdline = format!("\"{exe}\" --tray");
     if enable {
-        if is_elevated() {
+        if is_elevated() && !is_protected_location(&exe_path) {
+            if task_query_state()? {
+                let output = run_schtasks(&["/Delete", "/TN", TASK, "/F"])?;
+                if !output.status.success() {
+                    bail!("could not remove the unprotected startup task");
+                }
+            }
+            set_run_entry(&cmdline)?;
+            Ok("will start with Windows without administrator rights; install for all users to enable administrator startup".into())
+        } else if is_elevated() {
             let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
                 (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!("{d}\\{u}"),
                 (_, Ok(u)) if !u.is_empty() => u,

@@ -59,7 +59,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AbayDo
 
 | Asset | Purpose |
 |---|---|
-| `sim-display-setup.exe` | Per-user Windows installer with Start menu shortcut. |
+| `sim-display-setup.exe` | Windows installer: per-user, or all users (Program Files), which is required for starting with Windows as administrator. |
 | `sim-display-portable-windows-x64.zip` | Extract and run anywhere — no installation required. |
 | `sim-display-checksums.sha256` | SHA-256 checksums for the installer and portable archive. |
 | `sim-display-checksums.sha256.minisig` | Minisign (Ed25519) signature for the checksum manifest. |

@@ -827,7 +827,7 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                 || crate::nvapi::is_surround_active()
                 || crate::nvapi::has_scaling_config_snapshot())
         {
-            engine::revert(&sh);
+            engine::revert_and_wait(&sh);
         }
         if !fg_hook.is_invalid() {
             unsafe {

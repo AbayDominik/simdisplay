@@ -375,7 +375,7 @@ fn handle_ipc_request(
             if tray_ok.load(Ordering::Acquire) {
                 tray::request_quit();
             } else {
-                engine::revert(shared);
+                engine::revert_and_wait(shared);
                 std::process::exit(0);
             }
             IpcResponse::Ack

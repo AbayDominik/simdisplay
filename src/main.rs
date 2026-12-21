@@ -1,7 +1,26 @@
 use anyhow::{bail, Context, Result};
 use sim_display::display::{self, Profile};
+use sim_display::engine::RestoreResult;
 use sim_display::{config, engine, sys, win_placement};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{thread, time::Duration};
+use windows::core::BOOL;
+use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn on_console_event(event: u32) -> BOOL {
+    STOP.store(true, Ordering::Release);
+    if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+        // Windows ends the process when this returns; give `run` time to restore.
+        thread::sleep(Duration::from_secs(10));
+    }
+    true.into()
+}
+
+fn install_stop_handler() -> Result<()> {
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), true) }.context("install Ctrl+C handler")
+}
 
 fn print_layout(v: &[display::MonitorState]) {
     for m in v {
@@ -140,108 +159,28 @@ fn main() -> Result<()> {
             println!("kept {}", m.friendly);
         }
         ["restore"] => {
-            let mut exited_surround = false;
-            let surround_known_inactive = match sim_display::nvapi::disable_surround() {
-                Ok(true) => {
-                    sim_display::nvapi::wait_until_surround_inactive(Duration::from_secs(10))?;
-                    exited_surround = true;
-                    true
-                }
-                Ok(false) => true,
-                Err(e) => {
-                    if sim_display::nvapi::is_surround_active() {
-                        bail!("could not exit NVIDIA Surround (keeping recovery state): {e:#}");
-                    }
-                    true
-                }
-            };
-            let should_restore_scaling = exited_surround
-                || (surround_known_inactive && sim_display::nvapi::has_scaling_config_snapshot());
-            let path = config::revert_path()?;
-            let saved_rf = match std::fs::read(&path) {
-                Ok(bytes) => Some(
-                    config::parse_revert_bytes(&bytes)
-                        .context("revert.json could not be parsed")?,
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            let mut apply_result = if let Some(rf) = &saved_rf {
-                display::apply_best_effort(&rf.profile).map(|_| ())
-            } else {
-                display::enable_all()
-            };
-            let mut restarted_adapter = false;
-            let mut scaling_complete = true;
-            if should_restore_scaling {
-                match sim_display::nvapi::restore_scaling_config() {
-                    Ok(true) => {
-                        restarted_adapter = true;
-                        println!("restored NVIDIA Display/GPU scaling selection");
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        scaling_complete = false;
-                        eprintln!("could not restore NVIDIA Display/GPU scaling selection: {e:#}");
-                    }
-                }
-                match sim_display::nvapi::restore_display_scaling() {
-                    Ok(Some(true)) => println!("restored NVIDIA display scaling mode"),
-                    Ok(Some(false)) => {}
-                    Ok(None) => {
-                        scaling_complete = false;
-                        eprintln!(
-                            "could not restore NVIDIA scaling mode: the driver does not expose a display scaling setter"
-                        );
-                    }
-                    Err(e) => {
-                        scaling_complete = false;
-                        eprintln!("could not restore NVIDIA scaling mode: {e:#}");
-                    }
-                }
+            let sh = engine::new_shared();
+            let result = engine::restore_now(&sh);
+            for line in &engine::lock(&sh).log {
+                println!("{line}");
             }
-            if restarted_adapter {
-                if let Err(e) = &apply_result {
-                    eprintln!("initial layout apply failed before adapter restart: {e:#}");
-                }
-                apply_result = match &saved_rf {
-                    Some(rf) => display::apply_best_effort(&rf.profile).map(|_| ()),
-                    None => display::enable_all(),
-                };
-            }
-            apply_result?;
-            if let Some(rf) = saved_rf {
-                if !rf.windows.is_empty() {
-                    if should_restore_scaling {
-                        let settle_ms = if restarted_adapter { 1200 } else { 600 };
-                        thread::sleep(Duration::from_millis(settle_ms));
+            match result {
+                RestoreResult::Restored => {}
+                RestoreResult::NoSavedLayout { scaling_complete } => {
+                    display::enable_all()?;
+                    println!("no saved revert layout; enabled all monitors");
+                    if !scaling_complete {
+                        bail!("NVIDIA scaling recovery is incomplete");
                     }
-                    let _ = win_placement::restore_all(&rf.windows);
                 }
-                if scaling_complete {
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => eprintln!("could not remove revert.json: {e}"),
-                    }
-                    println!("restored previous layout");
-                } else {
-                    eprintln!(
-                        "previous layout restored, but NVIDIA scaling recovery is incomplete; revert.json kept"
-                    );
-                }
-            } else if scaling_complete {
-                println!("no saved revert layout; enabled all monitors");
-            } else {
-                eprintln!(
-                    "no saved revert layout; enabled all monitors, but NVIDIA scaling recovery is incomplete"
-                );
+                RestoreResult::Incomplete => bail!("NVIDIA scaling recovery is incomplete"),
+                RestoreResult::Failed => bail!("restore failed; recovery state was kept"),
             }
         }
         ["enable-all"] => {
             display::enable_all()?;
-            if let Ok(path) = config::revert_path() {
-                let _ = std::fs::remove_file(path);
+            if let Err(pid) = engine::discard_revert() {
+                println!("kept revert.json: it belongs to running Sim Display process {pid}");
             }
             println!("all monitors on");
         }
@@ -249,10 +188,11 @@ fn main() -> Result<()> {
             if !sys::single_instance(false) {
                 bail!("sim-display is already running");
             }
+            install_stop_handler()?;
             let sh = engine::new_shared();
-            engine::spawn(sh.clone());
+            let worker = engine::spawn(sh.clone());
             let mut seen = 0u64;
-            loop {
+            while !STOP.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(400));
                 let g = engine::lock(&sh);
                 let new = (g.log_count - seen) as usize;
@@ -260,6 +200,17 @@ fn main() -> Result<()> {
                     println!("{l}");
                 }
                 seen = g.log_count;
+            }
+            println!("stopping; restoring displays");
+            engine::request_stop();
+            if worker.join().is_err() {
+                eprintln!("engine thread ended unexpectedly");
+            }
+            if engine::has_valid_revert()
+                || sim_display::nvapi::is_surround_active()
+                || sim_display::nvapi::has_scaling_config_snapshot()
+            {
+                engine::revert_and_wait(&sh);
             }
         }
         _ => bail!(

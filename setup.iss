@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.2.2"
+#define AppVersion "1.2.3"
 #endif
 
 #define AppName "Sim Display"
@@ -25,11 +25,12 @@ VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
 VersionInfoCopyright=Copyright (C) 2026 AbayDominik (GPL-3.0-only)
 AppMutex=Local\SimDisplayGui
-DefaultDirName={localappdata}\Programs\Sim Display
+DefaultDirName={autopf}\Sim Display
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 LicenseFile=LICENSE
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes

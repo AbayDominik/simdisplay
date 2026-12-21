@@ -365,7 +365,11 @@ pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
 
     let (mod_prefix, trailing_key) = if let Some(prefix) = trimmed.strip_suffix("++") {
         (prefix.trim(), Some("+"))
-    } else if trimmed.len() >= 7 && trimmed[trimmed.len() - 7..].eq_ignore_ascii_case("numpad+") {
+    } else if trimmed.len() >= 7
+        && trimmed
+            .get(trimmed.len() - 7..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("numpad+"))
+    {
         let before = trimmed[..trimmed.len() - 7].trim_end();
         let prefix = before.strip_suffix('+')?;
         (prefix.trim(), Some("numpad+"))
@@ -1060,6 +1064,11 @@ mod tests {
         assert!(parse_hotkey("Ctrl+Alt+").is_none());
         assert!(parse_hotkey("++").is_none());
         assert!(parse_hotkey("Numpad+").is_none());
+    }
+
+    #[test]
+    fn non_ascii_hotkey_is_rejected_without_panic() {
+        assert!(parse_hotkey("ctrl+őőőő").is_none());
     }
 
     #[test]

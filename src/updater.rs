@@ -622,7 +622,7 @@ try {
         Log-Msg "SHA-256 mismatch before install (expected $($env:UPD_SHA), got $hash)"
         throw 'SHA-256 mismatch'
     }
-    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART')
+    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART', $env:UPD_MODE)
     if ($installDir) {
         $setupArgs += "/DIR=`"$installDir`""
     }
@@ -680,6 +680,14 @@ try {
             .env("UPD_FILE", setup)
             .env("UPD_SHA", expected_sha)
             .env("UPD_DEST", dest)
+            .env(
+                "UPD_MODE",
+                if crate::sys::is_protected_location(&exe) {
+                    "/ALLUSERS"
+                } else {
+                    "/CURRENTUSER"
+                },
+            )
             .env("UPD_EXE", &exe)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)

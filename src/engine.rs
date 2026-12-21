@@ -47,6 +47,12 @@ static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
+mod restore;
+pub use restore::{
+    discard_revert, has_valid_revert, restore_now, revert, revert_and_wait, RestoreResult,
+};
+use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
+
 fn bump_restore_generation() -> u64 {
     RESTORE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
@@ -861,349 +867,6 @@ pub fn capture_exe_window_rect(exe: &str) -> Result<Option<[i32; 4]>> {
     Ok(None)
 }
 
-enum RevertRead {
-    Valid(RevertFile),
-    OwnedByOther(u32),
-    Expired,
-    Missing,
-    Unreadable,
-}
-
-fn read_revert_state(enforce_max_age: bool) -> RevertRead {
-    let Ok(p) = config::revert_path() else {
-        return RevertRead::Missing;
-    };
-    match std::fs::symlink_metadata(&p) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RevertRead::Missing,
-        Err(_) => return RevertRead::Unreadable,
-    }
-    if enforce_max_age {
-        if let Ok(meta) = std::fs::metadata(&p) {
-            if let Ok(modified) = meta.modified() {
-                if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
-                    return RevertRead::Expired;
-                }
-            }
-        }
-    }
-    let Ok(bytes) = std::fs::read(&p) else {
-        return RevertRead::Unreadable;
-    };
-    let Some(rf) = config::parse_revert_bytes(&bytes) else {
-        return RevertRead::Unreadable;
-    };
-    if rf.pid != 0 && rf.pid != std::process::id() && pid_is_alive(rf.pid) {
-        return RevertRead::OwnedByOther(rf.pid);
-    }
-    RevertRead::Valid(rf)
-}
-
-pub fn has_valid_revert() -> bool {
-    matches!(read_revert_state(false), RevertRead::Valid(_))
-}
-
-#[derive(Clone, Copy)]
-struct ScalingRestoreOutcome {
-    restarted_adapter: bool,
-    complete: bool,
-}
-
-fn finish_scaling_restore(
-    sh: &SharedRef,
-    restarted_adapter: bool,
-    scaling_config_restored: bool,
-    display_scaling_restored: bool,
-) -> ScalingRestoreOutcome {
-    let config_restored = if scaling_config_restored || !restarted_adapter {
-        scaling_config_restored
-    } else {
-        match crate::nvapi::restore_scaling_config() {
-            Ok(true) => {
-                log(
-                    sh,
-                    "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
-                );
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                log(
-                    sh,
-                    format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
-                );
-                false
-            }
-        }
-    };
-    ScalingRestoreOutcome {
-        restarted_adapter,
-        complete: display_scaling_restored && config_restored,
-    }
-}
-
-fn restore_display_scaling_once() -> anyhow::Result<bool> {
-    crate::nvapi::restore_display_scaling()?.ok_or_else(|| {
-        anyhow::anyhow!("the NVIDIA driver does not expose a display scaling setter")
-    })
-}
-
-fn restore_nvapi_scaling_config(sh: &SharedRef) -> (bool, bool) {
-    match crate::nvapi::restore_scaling_config() {
-        Ok(true) => {
-            log(
-                sh,
-                "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
-            );
-            (true, true)
-        }
-        Ok(false) => (false, true),
-        Err(e) => {
-            log(
-                sh,
-                format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
-            );
-            (false, false)
-        }
-    }
-}
-
-fn restore_nvapi_display_scaling(
-    sh: &SharedRef,
-    restarted_adapter: bool,
-    scaling_config_restored: bool,
-) -> ScalingRestoreOutcome {
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match restore_display_scaling_once() {
-            Ok(true) => {
-                log(sh, "restored NVIDIA display scaling mode");
-                return finish_scaling_restore(
-                    sh,
-                    restarted_adapter,
-                    scaling_config_restored,
-                    true,
-                );
-            }
-            Ok(false) => {
-                return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, true)
-            }
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 4 {
-                    thread::sleep(Duration::from_millis(500));
-                }
-            }
-        }
-    }
-    let Some(e) = last_err else {
-        return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, false);
-    };
-    log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
-
-    // The driver is stuck on GPU scaling for a target (typically the EDID-overridden center
-    // monitor after Surround). A display adapter restart is what clears it (same as the
-    // manual "rematch EDID" workaround), so do that and retry once.
-    if restarted_adapter {
-        log(
-            sh,
-            "NVIDIA scaling mode is still stuck after restoring the saved scaling state and restarting the adapter",
-        );
-        return finish_scaling_restore(sh, true, scaling_config_restored, false);
-    }
-    if !sys::is_elevated() {
-        log(
-            sh,
-            "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
-        );
-        return finish_scaling_restore(sh, false, scaling_config_restored, false);
-    }
-    let expected_monitors = display::enumerate().map(|v| v.len()).unwrap_or(1).max(1);
-    log(
-        sh,
-        "restarting display adapter to clear stuck GPU scaling ...",
-    );
-    if let Err(e) = crate::edid::restart_nvidia_display_adapters() {
-        log(sh, format!("display adapter restart failed: {e:#}"));
-        return finish_scaling_restore(sh, false, scaling_config_restored, false);
-    }
-    // Wait for displays to return and stabilize before touching scaling again.
-    if !display::wait_for_active_monitor_count(expected_monitors, Duration::from_secs(15)) {
-        log(
-            sh,
-            "timed out waiting for displays to stabilize after adapter restart; retrying scaling restore",
-        );
-    }
-    for attempt in 0..4 {
-        match restore_display_scaling_once() {
-            Ok(true) => {
-                log(
-                    sh,
-                    "restored NVIDIA display scaling mode (after adapter restart)",
-                );
-                return finish_scaling_restore(sh, true, scaling_config_restored, true);
-            }
-            Ok(false) => return finish_scaling_restore(sh, true, scaling_config_restored, true),
-            Err(e) => {
-                if attempt == 3 {
-                    log(
-                        sh,
-                        format!("scaling restore still failing after adapter restart: {e:#}"),
-                    );
-                } else {
-                    thread::sleep(Duration::from_millis(1000));
-                }
-            }
-        }
-    }
-    finish_scaling_restore(sh, true, scaling_config_restored, false)
-}
-
-/// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
-fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
-    let (restarted_adapter, scaling_config_restored) = restore_nvapi_scaling_config(sh);
-    restore_nvapi_display_scaling(sh, restarted_adapter, scaling_config_restored)
-}
-
-/// Restore the layout saved before the last switch (turns monitors back on first if needed).
-pub(crate) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
-    revert(sh);
-    run_hook_command(sh, "post-exit", post_exit);
-}
-
-pub fn revert(sh: &SharedRef) {
-    let gen = bump_restore_generation();
-    let mut exited_surround = false;
-    match crate::nvapi::disable_surround() {
-        Ok(true) => {
-            log(sh, "exiting NVIDIA Surround...");
-            if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(10)) {
-                log(
-                    sh,
-                    format!(
-                        "could not confirm NVIDIA Surround is inactive; keeping recovery state: {e:#}"
-                    ),
-                );
-                return;
-            }
-            exited_surround = true;
-            log(sh, "NVIDIA Surround disabled");
-        }
-        Ok(false) => {}
-        Err(e) => {
-            if crate::nvapi::is_surround_active() {
-                log(
-                    sh,
-                    format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
-                );
-                return;
-            }
-        }
-    }
-    let should_restore_scaling = exited_surround || crate::nvapi::has_scaling_config_snapshot();
-    let Ok(path) = config::revert_path() else {
-        if should_restore_scaling {
-            let _ = restore_nvapi_scaling(sh);
-        }
-        return;
-    };
-    match read_revert_state(false) {
-        RevertRead::Valid(rf) => {
-            log(sh, "restoring previous layout...");
-            let (restarted_adapter, scaling_config_restored) = if should_restore_scaling {
-                restore_nvapi_scaling_config(sh)
-            } else {
-                (false, true)
-            };
-            let mut apply_res = display::apply_best_effort(&rf.profile);
-            if let Err(e) = &apply_res {
-                log(sh, format!("restore failed: {e:#} (revert.json kept)"));
-            }
-            let scaling_outcome = if should_restore_scaling {
-                restore_nvapi_display_scaling(sh, restarted_adapter, scaling_config_restored)
-            } else {
-                ScalingRestoreOutcome {
-                    restarted_adapter: false,
-                    complete: true,
-                }
-            };
-            if scaling_outcome.restarted_adapter && !restarted_adapter {
-                apply_res = display::apply_best_effort(&rf.profile);
-                if let Err(e) = &apply_res {
-                    log(
-                        sh,
-                        format!("re-applying layout after adapter restart failed: {e:#}"),
-                    );
-                }
-            }
-            if apply_res.is_ok() {
-                if !rf.windows.is_empty() {
-                    if should_restore_scaling {
-                        // Give Explorer/DWM a moment to relocate the taskbar back to the
-                        // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
-                        let settle_ms = if scaling_outcome.restarted_adapter {
-                            600
-                        } else {
-                            400
-                        };
-                        let followup_ms = if scaling_outcome.restarted_adapter {
-                            1600
-                        } else {
-                            1000
-                        };
-                        let saved_windows = rf.windows;
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(settle_ms));
-                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                                let _ = win_placement::restore_all(&saved_windows);
-                            }
-                            thread::sleep(Duration::from_millis(followup_ms));
-                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                                let _ = win_placement::restore_all(&saved_windows);
-                            }
-                        });
-                    } else {
-                        let _ = win_placement::restore_all(&rf.windows);
-                    }
-                }
-                if scaling_outcome.complete {
-                    log(sh, "previous layout restored");
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => log(sh, format!("could not remove recovery file: {e:#}")),
-                    }
-                } else {
-                    log(
-                        sh,
-                        "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
-                    );
-                }
-            }
-        }
-        RevertRead::OwnedByOther(pid) => {
-            log(
-                sh,
-                format!("revert.json is owned by another running Sim Display process (pid {pid})"),
-            );
-            if should_restore_scaling {
-                let _ = restore_nvapi_scaling(sh);
-            }
-        }
-        RevertRead::Expired | RevertRead::Missing => {
-            if should_restore_scaling {
-                let _ = restore_nvapi_scaling(sh);
-            }
-        }
-        RevertRead::Unreadable => {
-            log(sh, "revert.json unreadable");
-            if should_restore_scaling {
-                let _ = restore_nvapi_scaling(sh);
-            }
-        }
-    }
-}
-
 fn has_unsafe_batch_chars(s: &str) -> bool {
     s.contains(['&', '|', ';', '<', '>', '%', '^', '!', '\r', '\n', '"'])
 }
@@ -1312,7 +975,7 @@ fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
             return SaveRevertResult::Failed;
         }
     };
-    match read_revert_state(false) {
+    match revert_state(sh, false) {
         RevertRead::Valid(_) => return SaveRevertResult::AlreadyPresent,
         RevertRead::OwnedByOther(pid) => {
             log(
@@ -1323,7 +986,7 @@ fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
             );
             return SaveRevertResult::Failed;
         }
-        RevertRead::Unreadable => {
+        RevertRead::Unreadable | RevertRead::Corrupt => {
             log(
                 sh,
                 "existing revert.json is unreadable; refusing to change the display layout",
@@ -1980,9 +1643,9 @@ impl Engine {
     }
 
     fn recover(&mut self) {
-        match read_revert_state(true) {
+        match revert_state(&self.sh, true) {
             RevertRead::Expired => {
-                remove_revert_file();
+                set_aside_revert(&self.sh, "expired");
                 if crate::nvapi::has_scaling_config_snapshot() {
                     self.recover_scaling_snapshot();
                 }
@@ -2010,7 +1673,10 @@ impl Engine {
             RevertRead::Missing if crate::nvapi::has_scaling_config_snapshot() => {
                 self.recover_scaling_snapshot();
             }
-            RevertRead::OwnedByOther(_) | RevertRead::Missing | RevertRead::Unreadable => {}
+            RevertRead::OwnedByOther(_)
+            | RevertRead::Missing
+            | RevertRead::Unreadable
+            | RevertRead::Corrupt => {}
         }
     }
 
@@ -3405,7 +3071,7 @@ impl Engine {
 }
 
 /// Runs the engine on its own thread; if it ever panics it is logged and restarted.
-pub fn spawn(sh: SharedRef) {
+pub fn spawn(sh: SharedRef) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         crate::cpu_diag::register_current_thread("engine");
         let mut backoff = Duration::from_secs(2);
@@ -3429,95 +3095,8 @@ pub fn spawn(sh: SharedRef) {
                 break;
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_eq_lower_utf16_matches_case_insensitively() {
-        let target = encode_lower_utf16("iRacingSim64DX11.exe");
-        let mut wide = [0u16; 64];
-        for (i, u) in "IRACINGSIM64DX11.EXE".encode_utf16().enumerate() {
-            wide[i] = u;
-        }
-        assert!(wide_eq_lower_utf16(&wide, &target));
-        wide[0] = b'X' as u16;
-        assert!(!wide_eq_lower_utf16(&wide, &target));
-
-        let unicode_target = encode_lower_utf16("über_sim.exe");
-        let mut unicode_wide = [0u16; 64];
-        for (i, u) in "ÜBER_SIM.EXE".encode_utf16().enumerate() {
-            unicode_wide[i] = u;
-        }
-        assert!(wide_eq_lower_utf16(&unicode_wide, &unicode_target));
-    }
-
-    #[test]
-    fn split_hook_command_allows_quoted_ampersand_and_blocks_unquoted_shell_ops() {
-        let parsed = split_hook_command(r#""C:\Tom & Jerry\tool.exe" --flag "a & b""#).unwrap();
-        assert_eq!(parsed.0, r"C:\Tom & Jerry\tool.exe");
-        assert_eq!(parsed.1, vec!["--flag", "a & b"]);
-
-        let empty_arg = split_hook_command(r#"C:\tool.exe "" --flag"#).unwrap();
-        assert_eq!(empty_arg.0, r"C:\tool.exe");
-        assert_eq!(empty_arg.1, vec!["", "--flag"]);
-
-        assert!(split_hook_command(r"C:\tool.exe & calc.exe").is_none());
-        assert!(split_hook_command(r"C:\tool.exe | calc.exe").is_none());
-        assert!(split_hook_command(r#""C:\unclosed.exe"#).is_none());
-        assert!(has_unsafe_batch_chars("%COMSPEC%"));
-        assert!(has_unsafe_batch_chars("a & b"));
-        assert!(!has_unsafe_batch_chars("--profile=sim"));
-    }
-
-    #[test]
-    fn active_focus_action_transitions_correctly() {
-        let now = Instant::now();
-        let mut a = Active {
-            exe: "cs2.exe".into(),
-            exe_utf16_lower: encode_lower_utf16("cs2.exe"),
-            pid: 100,
-            proc_handle: None,
-            exit_watcher: None,
-            rule: Rule {
-                restore_on_alt_tab: true,
-                ..Default::default()
-            },
-            since: now,
-            applies: 0,
-            last_window_attempt: None,
-            entered: true,
-            manually_reverted: false,
-            window_rule_failed: false,
-            seen_focus: true,
-            focus_state: false,
-            focus_since: now,
-            launch_grace_until: None,
-        };
-        assert_eq!(
-            active_focus_action(&a, false, true, now),
-            Some(ActiveFocusAction::Restore)
-        );
-        a.entered = false;
-        assert_eq!(
-            active_focus_action(&a, true, true, now),
-            Some(ActiveFocusAction::Reapply)
-        );
-        a.manually_reverted = true;
-        assert_eq!(active_focus_action(&a, true, true, now), None);
-
-        // Launched rule with restore_on_alt_tab that never gained focus restores after grace.
-        a.manually_reverted = false;
-        a.entered = true;
-        a.seen_focus = false;
-        a.launch_grace_until = Some(now + Duration::from_secs(5));
-        assert_eq!(active_focus_action(&a, false, false, now), None);
-        assert_eq!(
-            active_focus_action(&a, false, false, now + Duration::from_secs(5)),
-            Some(ActiveFocusAction::Restore)
-        );
-    }
-}
+mod tests;
