@@ -1467,9 +1467,27 @@ fn legacy_detach(keep: &str) -> Result<()> {
     Ok(())
 }
 
+fn connected_target_count() -> usize {
+    let Ok((paths, _)) = query_all_paths() else {
+        return 0;
+    };
+    let mut targets = std::collections::HashSet::new();
+    for p in &paths {
+        if p.targetInfo.targetAvailable.as_bool() {
+            targets.insert((
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.id,
+            ));
+        }
+    }
+    targets.len()
+}
+
 /// Switch all connected monitors back on (Windows "Extend").
 pub fn enable_all() -> Result<()> {
     let before_count = enumerate().map(|v| v.len()).unwrap_or(0);
+    let expected_count = connected_target_count().max(before_count).max(1);
     let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
     if r != 0 {
         bail!("SetDisplayConfig(extend) failed: {r}");
@@ -1486,7 +1504,7 @@ pub fn enable_all() -> Result<()> {
             stable_ticks = 0;
         }
         started.elapsed() >= Duration::from_millis(500)
-            && count >= before_count.max(1)
+            && count >= expected_count
             && stable_ticks >= 3
     });
     Ok(())

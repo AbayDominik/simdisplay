@@ -35,12 +35,19 @@ pub(super) fn read_revert_state(enforce_max_age: bool) -> RevertRead {
         return RevertRead::Corrupt;
     };
     // Windows reuses PIDs, so a live PID only counts if it is still Sim Display.
-    if rf.pid != 0
-        && rf.pid != std::process::id()
-        && pid_is_alive(rf.pid)
-        && sys::process_exe_name(rf.pid).is_none_or(|name| name.starts_with("sim-display"))
-    {
-        return RevertRead::OwnedByOther(rf.pid);
+    // Fall back to a Toolhelp snapshot when OpenProcess fails so elevated Sim Display
+    // stays protected while unrelated anti-cheat/protected processes do not false-match.
+    if rf.pid != 0 && rf.pid != std::process::id() && pid_is_alive(rf.pid) {
+        let exe_name = sys::process_exe_name(rf.pid).or_else(|| {
+            processes().ok().and_then(|list| {
+                list.into_iter()
+                    .find(|(pid, _)| *pid == rf.pid)
+                    .map(|(_, name)| name)
+            })
+        });
+        if exe_name.is_some_and(|name| name.to_ascii_lowercase().starts_with("sim-display")) {
+            return RevertRead::OwnedByOther(rf.pid);
+        }
     }
     RevertRead::Valid(rf)
 }
@@ -92,6 +99,38 @@ pub fn discard_revert() -> Result<(), u32> {
 
 pub fn has_valid_revert() -> bool {
     matches!(read_revert_state(false), RevertRead::Valid(_))
+}
+
+/// Saves `revert.json` for a CLI command using the same recovery checks as the engine.
+/// Returns `Ok(true)` if a new file was written or `Ok(false)` if a valid snapshot already existed.
+pub fn save_revert_for_cli() -> Result<bool> {
+    let sh = new_shared();
+    match revert_state(&sh, true) {
+        RevertRead::Valid(_) => return Ok(false),
+        RevertRead::OwnedByOther(pid) => {
+            anyhow::bail!(
+                "existing revert.json is owned by running Sim Display process {pid}; refusing to change the display layout"
+            );
+        }
+        RevertRead::Unreadable | RevertRead::Corrupt => {
+            anyhow::bail!(
+                "existing revert.json is unreadable; refusing to change the display layout"
+            );
+        }
+        RevertRead::Expired => {
+            let _ = set_aside_revert(&sh, "expired");
+        }
+        RevertRead::Missing => {}
+    }
+    let path = config::revert_path()?;
+    let prev = Profile {
+        name: "previous".into(),
+        monitors: display::capture()?,
+        confirmed: true,
+    };
+    let windows = win_placement::capture_all();
+    config::write_revert(&path, std::process::id(), "cli", prev, windows)?;
+    Ok(true)
 }
 
 #[derive(Clone, Copy)]

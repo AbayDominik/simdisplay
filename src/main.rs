@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use sim_display::display::{self, Profile};
 use sim_display::engine::RestoreResult;
-use sim_display::{config, engine, sys, win_placement};
+use sim_display::{config, engine, sys};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{thread, time::Duration};
 use windows::core::BOOL;
@@ -39,18 +39,7 @@ fn parse_res(s: &str) -> Result<(u32, u32)> {
 }
 
 fn save_revert_if_missing() -> Result<bool> {
-    let path = config::revert_path()?;
-    if path.exists() {
-        return Ok(false);
-    }
-    let prev = Profile {
-        name: "previous".into(),
-        monitors: display::capture()?,
-        confirmed: true,
-    };
-    let windows = win_placement::capture_all();
-    config::write_revert(&path, std::process::id(), "cli", prev, windows)?;
-    Ok(true)
+    engine::save_revert_for_cli()
 }
 
 fn remove_revert_if_created(created: bool) {

@@ -49,7 +49,8 @@ static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
 mod restore;
 pub use restore::{
-    discard_revert, has_valid_revert, restore_now, revert, revert_and_wait, RestoreResult,
+    discard_revert, has_valid_revert, restore_now, revert, revert_and_wait, save_revert_for_cli,
+    RestoreResult,
 };
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
 

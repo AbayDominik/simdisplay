@@ -133,6 +133,9 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "No fullscreen game rules yet. Add a game rule to get started." => {
             "Még nincs teljes képernyős játékszabály. Kezdésként adj hozzá egyet."
         }
+        "Note: rules on the Game rules page are separate from fullscreen game rules." => {
+            "Megjegyzés: a Játékszabályok oldalon felvett szabályok különállnak a teljes képernyős játékszabályoktól."
+        }
         "All fullscreen game rules are disabled." => {
             "Minden teljes képernyős játékszabály le van tiltva."
         }
@@ -237,7 +240,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
             "Ha nincs aktív automatizálás, a folyamat- és fókuszellenőrzés szünetel. Az aktív folyamatellenőrzés {} ms-onként fut; a fókusz ellenőrzése csak szükség esetén történik."
         }
         "Automatic: fullscreen game -> other monitors off" => {
-            "Automatikus: teljes képernyős játék → a többi kijelző kikapcsolása"
+            "Automatikus: teljes képernyős játék -> a többi kijelző kikapcsolása"
         }
         "Switch the other monitors off when a fullscreen game is detected" => {
             "A többi kijelző kikapcsolása teljes képernyős játék észlelésekor"

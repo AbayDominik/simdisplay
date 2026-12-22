@@ -1,15 +1,39 @@
 use crate::*;
 
+fn arrow_button(ui: &mut egui::Ui, up: bool, enabled: bool, tooltip: &str) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let resp = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new("").min_size(egui::vec2(side, side)),
+        )
+        .on_hover_text(tooltip);
+    let c = resp.rect.center();
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().text_color().gamma_multiply(0.4)
+    };
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    let p = ui.painter();
+    if up {
+        let tip = egui::pos2(c.x, c.y - 4.0);
+        p.line_segment([egui::pos2(c.x, c.y + 4.5), tip], stroke);
+        p.line_segment([egui::pos2(c.x - 3.5, c.y - 0.5), tip], stroke);
+        p.line_segment([egui::pos2(c.x + 3.5, c.y - 0.5), tip], stroke);
+    } else {
+        let tip = egui::pos2(c.x, c.y + 4.0);
+        p.line_segment([egui::pos2(c.x, c.y - 4.5), tip], stroke);
+        p.line_segment([egui::pos2(c.x - 3.5, c.y + 0.5), tip], stroke);
+        p.line_segment([egui::pos2(c.x + 3.5, c.y + 0.5), tip], stroke);
+    }
+    resp
+}
+
 impl App {
     pub(crate) fn games_page(&mut self, ui: &mut egui::Ui) {
         let ipc = self.ipc.clone();
         let language = self.cached_cfg.language;
-        ui.heading(i18n::text(language, "Game rules"));
-        ui.small(i18n::text(
-                            language,
-                            "Configure display switching, monitor isolation, and optional window resizing for each game.",
-                        ));
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.heading(i18n::text(language, "Configured games"));
             ui.label(format!("{}", self.cached_cfg.rules.len()));
@@ -41,10 +65,13 @@ impl App {
                                         });
                                     }
                                     ui.strong(&r.exe);
-                                    if ui
-                                        .add_enabled(i > 0, egui::Button::new("↑"))
-                                        .on_hover_text(i18n::text(language, "Move rule up"))
-                                        .clicked()
+                                    if arrow_button(
+                                        ui,
+                                        true,
+                                        i > 0,
+                                        i18n::text(language, "Move rule up"),
+                                    )
+                                    .clicked()
                                     {
                                         modify(&ipc, move |c| {
                                             if i > 0 && i < c.rules.len() {
@@ -57,10 +84,13 @@ impl App {
                                             self.edit_rule_index = Some(i);
                                         }
                                     }
-                                    if ui
-                                        .add_enabled(i + 1 < rule_count, egui::Button::new("↓"))
-                                        .on_hover_text(i18n::text(language, "Move rule down"))
-                                        .clicked()
+                                    if arrow_button(
+                                        ui,
+                                        false,
+                                        i + 1 < rule_count,
+                                        i18n::text(language, "Move rule down"),
+                                    )
+                                    .clicked()
                                     {
                                         modify(&ipc, move |c| {
                                             if i + 1 < c.rules.len() {

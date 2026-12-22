@@ -374,17 +374,12 @@ fn handle_ipc_request(
         IpcRequest::Quit => {
             if tray_ok.load(Ordering::Acquire) {
                 tray::request_quit();
-            } else {
-                engine::revert_and_wait(shared);
-                std::process::exit(0);
             }
             IpcResponse::Ack
         }
         IpcRequest::QuitWithoutRevert => {
             if tray_ok.load(Ordering::Acquire) {
                 tray::request_quit_without_revert();
-            } else {
-                std::process::exit(0);
             }
             IpcResponse::Ack
         }
@@ -663,6 +658,13 @@ pub fn start_ipc_server(
                     if !constant_time_eq(envelope.token.as_bytes(), expected_token.as_bytes()) {
                         break;
                     }
+                    let exit_after_ack = match &envelope.req {
+                        IpcRequest::Quit if !tray_ok.load(Ordering::Acquire) => Some(true),
+                        IpcRequest::QuitWithoutRevert if !tray_ok.load(Ordering::Acquire) => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
                     let resp = handle_ipc_request(envelope.req, &shared, &tray_ok, &updates);
                     let Ok(mut encoded) = serde_json::to_string(&resp) else {
                         break;
@@ -670,6 +672,12 @@ pub fn start_ipc_server(
                     encoded.push('\n');
                     if !conn.write_all_timeout(encoded.as_bytes(), IPC_WRITE_TIMEOUT) {
                         break;
+                    }
+                    if let Some(revert) = exit_after_ack {
+                        if revert {
+                            engine::revert_and_wait(&shared);
+                        }
+                        std::process::exit(0);
                     }
                 }
             });

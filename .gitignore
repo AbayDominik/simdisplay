@@ -8,3 +8,4 @@ repo-dump.txt
 snapshot.txt
 *_all_code.txt
 gha-creds-*.json
+release-*.sh

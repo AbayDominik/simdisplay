@@ -544,7 +544,7 @@ impl eframe::App for App {
 
         let sr = ctx.content_rect();
         if self.scaling_restore_task_setup_pending
-            && self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(500)
+            && self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(1500)
         {
             self.last_scaling_restore_task_check = Instant::now();
             self.scaling_restore_task_ready = sys::scaling_restore_task_installed();
@@ -602,7 +602,7 @@ impl eframe::App for App {
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         let repaint_after = if self.scaling_restore_task_setup_pending {
-            Duration::from_millis(500)
+            Duration::from_millis(1500)
         } else if self.pending_confirm.is_some() || self.ipc_failures > 0 {
             Duration::from_secs(1)
         } else {
@@ -813,11 +813,28 @@ impl eframe::App for App {
                     ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let msg = i18n::text(language, "Updated to v{}").replace("{}", &ver);
-                            ui.colored_label(
-                                egui::Color32::from_rgb(132, 224, 174),
-                                format!("✓ {msg}"),
+                            let green = egui::Color32::from_rgb(132, 224, 174);
+                            let (check_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                            let cc = check_rect.center();
+                            let stroke = egui::Stroke::new(1.8_f32, green);
+                            let p = ui.painter();
+                            p.line_segment(
+                                [
+                                    egui::pos2(cc.x - 4.0, cc.y + 0.5),
+                                    egui::pos2(cc.x - 1.2, cc.y + 3.2),
+                                ],
+                                stroke,
                             );
+                            p.line_segment(
+                                [
+                                    egui::pos2(cc.x - 1.2, cc.y + 3.2),
+                                    egui::pos2(cc.x + 4.2, cc.y - 3.2),
+                                ],
+                                stroke,
+                            );
+                            let msg = i18n::text(language, "Updated to v{}").replace("{}", &ver);
+                            ui.colored_label(green, msg);
                             if ui.button(i18n::text(language, "Dismiss")).clicked() {
                                 self.just_updated_version = None;
                             }

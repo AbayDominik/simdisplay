@@ -19,7 +19,8 @@ impl App {
         let ws_rule_count = self.cached_cfg.rules.len();
         for index in 0..ws_rule_count {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                let rule = &self.cached_cfg.rules[index];
+                ui.set_min_width(ui.available_width());
+                let rule = &self.cached_cfg.rules[index];
                                 ui.horizontal(|ui| {
                                     ui.strong(&rule.exe);
                                     ui.label(if rule.enabled {

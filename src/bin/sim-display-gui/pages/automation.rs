@@ -143,6 +143,12 @@ impl App {
                                         language,
                                         "No fullscreen game rules yet. Add a game rule to get started.",
                                     ));
+                                    if !self.cached_cfg.rules.is_empty() {
+                                        ui.small(i18n::text(
+                                            language,
+                                            "Note: rules on the Game rules page are separate from fullscreen game rules.",
+                                        ));
+                                    }
                                 } else if fs.include.is_empty()
                                     && !fs.rules.iter().any(|rule| rule.enabled)
                                 {

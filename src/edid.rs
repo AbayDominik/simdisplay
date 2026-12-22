@@ -704,14 +704,57 @@ mod win {
                 }
             }
         }
+        let mut applied_backups: Vec<(String, Option<Vec<[u8; 128]>>)> = Vec::new();
         for (device_path, new_blocks) in &pending_writes {
-            write_override_blocks(device_path, new_blocks)?;
+            let previous = read_existing_override_blocks(device_path);
+            if let Err(err) = write_override_blocks(device_path, new_blocks) {
+                for (prev_path, prev_blocks) in applied_backups.into_iter().rev() {
+                    match prev_blocks {
+                        Some(blocks) => {
+                            let _ = write_override_blocks(&prev_path, &blocks);
+                        }
+                        None => delete_override_tree(&prev_path),
+                    }
+                }
+                return Err(err);
+            }
+            applied_backups.push((device_path.clone(), previous));
         }
         let patched_count = pending_writes.len();
         if patched_count > 0 {
             restart_display_adapters()?;
         }
         Ok(patched_count)
+    }
+
+    fn read_existing_override_blocks(device_path: &str) -> Option<Vec<[u8; 128]>> {
+        let subkey = device_path_to_reg_subkey(device_path)?;
+        let wsub = wide(&subkey);
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wsub.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+            .ok()
+            .ok()?;
+        }
+        let existing = read_override_blocks(hkey);
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        existing
+    }
+
+    fn delete_override_tree(device_path: &str) {
+        if let Some(subkey) = device_path_to_reg_subkey(device_path) {
+            let ov_path = format!(r"{subkey}\EDID_OVERRIDE");
+            let wov = wide(&ov_path);
+            let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
+        }
     }
 
     fn read_original_hardware_edid(device_path: &str) -> Option<Vec<[u8; 128]>> {

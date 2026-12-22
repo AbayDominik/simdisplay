@@ -735,7 +735,9 @@ pub fn secure_startup_task() -> Result<bool> {
 
 pub fn startup_enabled() -> bool {
     has_run_entry()
-        || run_schtasks(&["/Query", "/TN", TASK]).is_ok_and(|output| output.status.success())
+        || task_query_state().unwrap_or_else(|_| {
+            run_schtasks(&["/Query", "/TN", TASK]).is_ok_and(|output| output.status.success())
+        })
 }
 
 fn xml_escape(s: &str) -> String {

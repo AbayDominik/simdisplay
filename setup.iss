@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.2.4"
+#define AppVersion "1.2.5"
 #endif
 
 #define AppName "Sim Display"
@@ -96,7 +96,7 @@ end;
 // Removes a per-user install made by v1.2.3 or earlier. Profiles and logs are kept.
 procedure RemovePerUserInstall;
 var
-  Dir, NewExe, DesktopLink, Command: String;
+  Dir, NewExe, PsExe, DesktopLink, Command: String;
   ResultCode: Integer;
 begin
   if not RegQueryStringValue(HKCU, OldUninstallKey, 'InstallLocation', Dir) then
@@ -123,8 +123,10 @@ begin
   if RegValueExists(HKCU, RunKey, 'SimDisplay') then
     RegWriteStringValue(HKCU, RunKey, 'SimDisplay', '"' + NewExe + '" --tray');
 
+  PsExe := NewExe;
+  StringChangeEx(PsExe, '''', '''''', True);
   Command := '-NoProfile -NonInteractive -Command "if (Get-ScheduledTask -TaskName SimDisplay -ErrorAction SilentlyContinue) ' +
-    '{ Set-ScheduledTask -TaskName SimDisplay -Action (New-ScheduledTaskAction -Execute ''' + NewExe + ''' -Argument ''--tray'') }"';
+    '{ Set-ScheduledTask -TaskName SimDisplay -Action (New-ScheduledTaskAction -Execute ''' + PsExe + ''' -Argument ''--tray'') }"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Migrated := True;
 end;
