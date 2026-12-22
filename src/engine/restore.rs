@@ -403,37 +403,57 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
                 }
             }
             if apply_res.is_ok() {
-                if !rf.windows.is_empty() {
-                    if should_restore_scaling {
-                        // Give Explorer/DWM a moment to relocate the taskbar back to the
-                        // primary display, then restore windows twice to beat late WM_DISPLAYCHANGE clamping.
-                        let settle_ms = if scaling_outcome.restarted_adapter {
-                            600
-                        } else {
-                            400
-                        };
-                        let followup_ms = if scaling_outcome.restarted_adapter {
-                            1600
-                        } else {
-                            1000
-                        };
-                        let saved_windows = rf.windows;
-                        let place = move || {
-                            for wait_ms in [settle_ms, followup_ms] {
-                                thread::sleep(Duration::from_millis(wait_ms));
-                                if RESTORE_GENERATION.load(Ordering::Acquire) == gen {
-                                    let _ = win_placement::restore_all(&saved_windows);
+                if should_restore_scaling {
+                    // Run window re-verification and taskbar edge recovery in the background
+                    // so normal restores add zero delay.
+                    let settle_ms = if scaling_outcome.restarted_adapter {
+                        600
+                    } else {
+                        400
+                    };
+                    let followup_ms = if scaling_outcome.restarted_adapter {
+                        1600
+                    } else {
+                        1000
+                    };
+                    let saved_windows = rf.windows;
+                    let sh_bg = Arc::clone(sh);
+                    let place = move || {
+                        for wait_ms in [settle_ms, followup_ms] {
+                            thread::sleep(Duration::from_millis(wait_ms));
+                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen
+                                && !saved_windows.is_empty()
+                            {
+                                let _ = win_placement::restore_all(&saved_windows);
+                            }
+                        }
+                        if RESTORE_GENERATION.load(Ordering::Acquire) == gen
+                            && win_placement::primary_taskbar_edge_mismatch()
+                        {
+                            thread::sleep(Duration::from_millis(300));
+                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen
+                                && win_placement::primary_taskbar_edge_mismatch()
+                            {
+                                match sys::restart_explorer_shell() {
+                                    Ok(()) => log(
+                                        &sh_bg,
+                                        "detected misplaced primary taskbar; restarted Windows Explorer",
+                                    ),
+                                    Err(e) => log(
+                                        &sh_bg,
+                                        format!("could not restart Windows Explorer to fix misplaced taskbar: {e:#}"),
+                                    ),
                                 }
                             }
-                        };
-                        if wait {
-                            place();
-                        } else {
-                            thread::spawn(place);
                         }
+                    };
+                    if wait {
+                        place();
                     } else {
-                        let _ = win_placement::restore_all(&rf.windows);
+                        thread::spawn(place);
                     }
+                } else if !rf.windows.is_empty() {
+                    let _ = win_placement::restore_all(&rf.windows);
                 }
                 if scaling_outcome.complete {
                     log(sh, "previous layout restored");

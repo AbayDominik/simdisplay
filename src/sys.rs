@@ -39,9 +39,9 @@ use windows::Win32::System::TaskScheduler::{
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject, CREATE_NO_WINDOW,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    QueryFullProcessImageNameW, ReleaseMutex, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
@@ -534,6 +534,137 @@ fn spawn_with_shell_token(
         let _ = CloseHandle(pi.hThread);
         Ok(pi.hProcess)
     }
+}
+
+fn clean_env_block() -> Vec<u16> {
+    let mut env_entries: Vec<(String, Vec<u16>)> = std::env::vars_os()
+        .filter(|(k, v)| {
+            !k.to_string_lossy().eq_ignore_ascii_case(IPC_TOKEN_ENV)
+                && !k.encode_wide().any(|c| c == 0)
+                && !v.encode_wide().any(|c| c == 0)
+        })
+        .map(|(k, v)| {
+            let sort_key = k.to_string_lossy().to_ascii_uppercase();
+            let mut unit: Vec<u16> = k.encode_wide().collect();
+            unit.push(b'=' as u16);
+            unit.extend(v.encode_wide());
+            unit.push(0);
+            (sort_key, unit)
+        })
+        .collect();
+    env_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut env_block = Vec::new();
+    for (_, unit) in env_entries {
+        env_block.extend(unit);
+    }
+    if env_block.is_empty() {
+        env_block.push(0);
+    }
+    env_block.push(0);
+    env_block
+}
+
+/// Restarts `explorer.exe` safely at normal user privilege level.
+/// When elevated, duplicates Explorer's non-elevated primary token *before* terminating it
+/// so Explorer always comes back de-elevated (and never terminates if token capture fails).
+pub fn restart_explorer_shell() -> Result<()> {
+    let explorer = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join("explorer.exe"))
+        .filter(|p| p.is_file())
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| "explorer.exe".to_string());
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.0.is_null() {
+            bail!("no desktop shell window");
+        }
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            bail!("no desktop shell PID");
+        }
+        if !matches!(
+            process_exe_name(shell_pid).as_deref(),
+            Some(name) if name.eq_ignore_ascii_case("explorer.exe")
+        ) {
+            bail!("desktop shell window does not belong to explorer.exe");
+        }
+
+        let elevated = is_elevated();
+        let shell_proc = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            shell_pid,
+        )?;
+        let primary_tok = if elevated {
+            let mut shell_tok = HANDLE::default();
+            if let Err(e) =
+                OpenProcessToken(shell_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok)
+            {
+                let _ = CloseHandle(shell_proc);
+                return Err(e.into());
+            }
+            let mut dup_tok = HANDLE::default();
+            let dup_res = DuplicateTokenEx(
+                shell_tok,
+                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut dup_tok,
+            );
+            let _ = CloseHandle(shell_tok);
+            if let Err(e) = dup_res {
+                let _ = CloseHandle(shell_proc);
+                return Err(e.into());
+            }
+            Some(dup_tok)
+        } else {
+            None
+        };
+
+        let term_res = TerminateProcess(shell_proc, 0);
+        if term_res.is_ok() {
+            let _ = WaitForSingleObject(shell_proc, 3000);
+        }
+        let _ = CloseHandle(shell_proc);
+        if let Err(e) = term_res {
+            if let Some(tok) = primary_tok {
+                let _ = CloseHandle(tok);
+            }
+            return Err(e.into());
+        }
+
+        if let Some(tok) = primary_tok {
+            let mut wide_cmd = wide(&quote_win_arg(&explorer));
+            let env_block = clean_env_block();
+            let si = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+            let res = CreateProcessWithTokenW(
+                tok,
+                Default::default(),
+                PCWSTR::null(),
+                Some(PWSTR(wide_cmd.as_mut_ptr())),
+                PROCESS_CREATION_FLAGS(0x0000_0400),
+                Some(env_block.as_ptr().cast::<c_void>()),
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+            let _ = CloseHandle(tok);
+            res?;
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        } else {
+            Command::new(&explorer).env_remove(IPC_TOKEN_ENV).spawn()?;
+        }
+    }
+    Ok(())
 }
 
 pub fn spawn_detached(program: &str, args: &[&str]) -> Result<()> {

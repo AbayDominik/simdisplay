@@ -592,6 +592,10 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
         ),
         ("previous layout restored", "Előző elrendezés visszaállítva"),
         (
+            "detected misplaced primary taskbar; restarted Windows Explorer",
+            "Rossz szélre helyezett fő tálca észlelve; a Windows Fájlkezelő újraindítva",
+        ),
+        (
             "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
             "Az előző elrendezés visszaállt, de az NVIDIA méretezés helyreállítása nem teljes; a helyreállítási állapot megmaradt",
         ),

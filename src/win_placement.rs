@@ -1,12 +1,19 @@
 pub use crate::config::SavedWindow;
-use windows::core::BOOL;
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_CHILD,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE,
+    GWL_STYLE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -143,9 +150,112 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
     restored
 }
 
+fn detect_taskbar_edge(tb: [i32; 4], mon: [i32; 4]) -> Option<u8> {
+    let tb_w = (i64::from(tb[2]) - i64::from(tb[0])).max(0);
+    let tb_h = (i64::from(tb[3]) - i64::from(tb[1])).max(0);
+    if tb_w == 0 || tb_h == 0 {
+        return None;
+    }
+    if tb_h <= tb_w {
+        if (i64::from(tb[1]) - i64::from(mon[1])).abs() <= 8
+            && (i64::from(mon[3]) - i64::from(tb[3])).abs() > 24
+        {
+            return Some(1); // top
+        }
+        if (i64::from(mon[3]) - i64::from(tb[3])).abs() <= 8
+            && (i64::from(tb[1]) - i64::from(mon[1])).abs() > 24
+        {
+            return Some(3); // bottom
+        }
+    } else {
+        if (i64::from(tb[0]) - i64::from(mon[0])).abs() <= 8
+            && (i64::from(mon[2]) - i64::from(tb[2])).abs() > 24
+        {
+            return Some(0); // left
+        }
+        if (i64::from(mon[2]) - i64::from(tb[2])).abs() <= 8
+            && (i64::from(tb[0]) - i64::from(mon[0])).abs() > 24
+        {
+            return Some(2); // right
+        }
+    }
+    None
+}
+
+fn configured_taskbar_edge() -> Option<u8> {
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+    }
+    let mut typ = REG_VALUE_TYPE(0);
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as u32;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("Settings"),
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if res.is_err() || typ != REG_BINARY || len < 13 {
+        return None;
+    }
+    let edge = buf[12];
+    (edge <= 3).then_some(edge)
+}
+
+/// Returns `true` when the primary taskbar (`Shell_TrayWnd`) is visibly docked on
+/// a different monitor edge than `StuckRects3\Settings[12]`.
+pub fn primary_taskbar_edge_mismatch() -> bool {
+    let Some(configured) = configured_taskbar_edge() else {
+        return false;
+    };
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+        return false;
+    };
+    let mut tb = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut tb) }.is_err() {
+        return false;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return false;
+    }
+    let actual = detect_taskbar_edge(
+        [tb.left, tb.top, tb.right, tb.bottom],
+        [
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        ],
+    );
+    actual.is_some_and(|edge| edge != configured)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_shell_window_class;
+    use super::{detect_taskbar_edge, is_shell_window_class};
 
     #[test]
     fn shell_windows_are_not_repositioned_as_application_windows() {
@@ -158,5 +268,16 @@ mod tests {
             assert!(is_shell_window_class(class_name));
         }
         assert!(!is_shell_window_class("ApplicationFrameWindow"));
+    }
+
+    #[test]
+    fn detects_horizontal_and_auto_hidden_taskbar_edges() {
+        let mon = [0, 0, 2560, 1440];
+        assert_eq!(detect_taskbar_edge([0, 0, 2560, 48], mon), Some(1));
+        assert_eq!(detect_taskbar_edge([0, 1392, 2560, 1440], mon), Some(3));
+        assert_eq!(detect_taskbar_edge([0, 1438, 2560, 1440], mon), Some(3));
+        assert_eq!(detect_taskbar_edge([0, 0, 48, 1440], mon), Some(0));
+        assert_eq!(detect_taskbar_edge([2512, 0, 2560, 1440], mon), Some(2));
+        assert_eq!(detect_taskbar_edge([100, 100, 500, 500], mon), None);
     }
 }

@@ -1705,7 +1705,6 @@ pub fn disable_surround() -> Result<bool> {
 /// Returns an error rather than allowing scaling restoration to run on an unconfirmed topology.
 pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
-    std::thread::sleep(timeout.min(std::time::Duration::from_millis(800)));
     let nv = NvApiSession::open()?;
 
     loop {
@@ -1716,7 +1715,7 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
                     bail!("timed out waiting for NVIDIA Surround to become inactive");
                 }
                 std::thread::sleep(
-                    std::time::Duration::from_millis(250)
+                    std::time::Duration::from_millis(100)
                         .min(deadline.saturating_duration_since(now)),
                 );
                 continue;
@@ -1733,7 +1732,7 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
             bail!("timed out waiting for NVIDIA Surround to become inactive ({error})");
         }
         std::thread::sleep(
-            std::time::Duration::from_millis(250).min(deadline.saturating_duration_since(now)),
+            std::time::Duration::from_millis(100).min(deadline.saturating_duration_since(now)),
         );
     }
 }
