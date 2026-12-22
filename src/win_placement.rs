@@ -150,13 +150,36 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
     restored
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskbarEdgeMismatch {
+    pub configured: u8,
+    pub actual: u8,
+    pub taskbar: [i32; 4],
+    pub monitor: [i32; 4],
+}
+
+pub fn taskbar_edge_name(edge: u8) -> &'static str {
+    match edge {
+        0 => "left",
+        1 => "top",
+        2 => "right",
+        3 => "bottom",
+        _ => "unknown",
+    }
+}
+
 fn detect_taskbar_edge(tb: [i32; 4], mon: [i32; 4]) -> Option<u8> {
+    let mon_w = (i64::from(mon[2]) - i64::from(mon[0])).max(0);
+    let mon_h = (i64::from(mon[3]) - i64::from(mon[1])).max(0);
     let tb_w = (i64::from(tb[2]) - i64::from(tb[0])).max(0);
     let tb_h = (i64::from(tb[3]) - i64::from(tb[1])).max(0);
-    if tb_w == 0 || tb_h == 0 {
+    if mon_w == 0 || mon_h == 0 || tb_w == 0 || tb_h == 0 {
         return None;
     }
     if tb_h <= tb_w {
+        if tb_w * 10 < mon_w * 9 {
+            return None;
+        }
         if (i64::from(tb[1]) - i64::from(mon[1])).abs() <= 8
             && (i64::from(mon[3]) - i64::from(tb[3])).abs() > 24
         {
@@ -168,6 +191,9 @@ fn detect_taskbar_edge(tb: [i32; 4], mon: [i32; 4]) -> Option<u8> {
             return Some(3); // bottom
         }
     } else {
+        if tb_h * 10 < mon_h * 9 {
+            return None;
+        }
         if (i64::from(tb[0]) - i64::from(mon[0])).abs() <= 8
             && (i64::from(mon[2]) - i64::from(tb[2])).abs() > 24
         {
@@ -213,25 +239,25 @@ fn configured_taskbar_edge() -> Option<u8> {
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    if res.is_err() || typ != REG_BINARY || len < 13 {
+    if res.is_err() || typ != REG_BINARY || len < 16 {
         return None;
     }
-    let edge = buf[12];
-    (edge <= 3).then_some(edge)
+    let edge = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    u8::try_from(edge).ok().filter(|&e| e <= 3)
 }
 
-/// Returns `true` when the primary taskbar (`Shell_TrayWnd`) is visibly docked on
-/// a different monitor edge than `StuckRects3\Settings[12]`.
-pub fn primary_taskbar_edge_mismatch() -> bool {
-    let Some(configured) = configured_taskbar_edge() else {
-        return false;
-    };
-    let Ok(hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
-        return false;
-    };
+/// Returns mismatch details when the visible primary taskbar (`Shell_TrayWnd`) is
+/// docked on a different monitor edge than `StuckRects3\Settings[12..16]`.
+pub fn primary_taskbar_edge_mismatch() -> Option<TaskbarEdgeMismatch> {
+    let configured = configured_taskbar_edge()?;
+    let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
     let mut tb = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut tb) }.is_err() {
-        return false;
+    unsafe { GetWindowRect(hwnd, &mut tb) }.ok()?;
+    if tb.left >= tb.right || tb.top >= tb.bottom {
+        return None;
     }
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -239,18 +265,22 @@ pub fn primary_taskbar_edge_mismatch() -> bool {
         ..Default::default()
     };
     if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-        return false;
+        return None;
     }
-    let actual = detect_taskbar_edge(
-        [tb.left, tb.top, tb.right, tb.bottom],
-        [
-            mi.rcMonitor.left,
-            mi.rcMonitor.top,
-            mi.rcMonitor.right,
-            mi.rcMonitor.bottom,
-        ],
-    );
-    actual.is_some_and(|edge| edge != configured)
+    let taskbar = [tb.left, tb.top, tb.right, tb.bottom];
+    let monitor = [
+        mi.rcMonitor.left,
+        mi.rcMonitor.top,
+        mi.rcMonitor.right,
+        mi.rcMonitor.bottom,
+    ];
+    let actual = detect_taskbar_edge(taskbar, monitor)?;
+    (actual != configured).then_some(TaskbarEdgeMismatch {
+        configured,
+        actual,
+        taskbar,
+        monitor,
+    })
 }
 
 #[cfg(test)]
@@ -278,6 +308,7 @@ mod tests {
         assert_eq!(detect_taskbar_edge([0, 1438, 2560, 1440], mon), Some(3));
         assert_eq!(detect_taskbar_edge([0, 0, 48, 1440], mon), Some(0));
         assert_eq!(detect_taskbar_edge([2512, 0, 2560, 1440], mon), Some(2));
+        assert_eq!(detect_taskbar_edge([0, 0, 800, 48], mon), None);
         assert_eq!(detect_taskbar_edge([100, 100, 500, 500], mon), None);
     }
 }

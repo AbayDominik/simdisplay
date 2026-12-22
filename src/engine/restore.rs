@@ -421,30 +421,54 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
                     let place = move || {
                         for wait_ms in [settle_ms, followup_ms] {
                             thread::sleep(Duration::from_millis(wait_ms));
-                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen
-                                && !saved_windows.is_empty()
-                            {
+                            if RESTORE_GENERATION.load(Ordering::Acquire) != gen {
+                                return;
+                            }
+                            if !saved_windows.is_empty() {
                                 let _ = win_placement::restore_all(&saved_windows);
                             }
                         }
-                        if RESTORE_GENERATION.load(Ordering::Acquire) == gen
-                            && win_placement::primary_taskbar_edge_mismatch()
-                        {
-                            thread::sleep(Duration::from_millis(300));
-                            if RESTORE_GENERATION.load(Ordering::Acquire) == gen
-                                && win_placement::primary_taskbar_edge_mismatch()
-                            {
-                                match sys::restart_explorer_shell() {
-                                    Ok(()) => log(
-                                        &sh_bg,
-                                        "detected misplaced primary taskbar; restarted Windows Explorer",
-                                    ),
-                                    Err(e) => log(
-                                        &sh_bg,
-                                        format!("could not restart Windows Explorer to fix misplaced taskbar: {e:#}"),
-                                    ),
-                                }
-                            }
+                        if wait {
+                            return;
+                        }
+                        // Give Explorer extra time in the background before checking taskbar edge so
+                        // slow post-Surround repositioning never triggers an unnecessary restart.
+                        thread::sleep(Duration::from_millis(1500));
+                        if RESTORE_GENERATION.load(Ordering::Acquire) != gen {
+                            return;
+                        }
+                        let Some(first) = win_placement::primary_taskbar_edge_mismatch() else {
+                            return;
+                        };
+                        thread::sleep(Duration::from_millis(1500));
+                        if RESTORE_GENERATION.load(Ordering::Acquire) != gen {
+                            return;
+                        }
+                        let Some(second) = win_placement::primary_taskbar_edge_mismatch() else {
+                            return;
+                        };
+                        if second.actual != first.actual || second.configured != first.configured {
+                            return;
+                        }
+                        log(
+                            &sh_bg,
+                            format!(
+                                "primary taskbar mismatch confirmed: expected {}, found {}, rect {:?} on {:?}",
+                                win_placement::taskbar_edge_name(second.configured),
+                                win_placement::taskbar_edge_name(second.actual),
+                                second.taskbar,
+                                second.monitor
+                            ),
+                        );
+                        match sys::restart_explorer_shell() {
+                            Ok(()) => log(
+                                &sh_bg,
+                                "detected misplaced primary taskbar; restarted Windows Explorer",
+                            ),
+                            Err(e) => log(
+                                &sh_bg,
+                                format!("could not restart Windows Explorer to fix misplaced taskbar: {e:#}"),
+                            ),
                         }
                     };
                     if wait {

@@ -1,3 +1,8 @@
+## [1.2.7] - 2026-12-22
+- Fixed Explorer auto-recovery opening a File Explorer window by waiting for Windows (`winlogon AutoRestartShell`) to restart the shell before falling back to a manual launch.
+- Hardened primary taskbar edge detection (`IsWindowVisible`, full-edge span check, `u32` `StuckRects3` parsing, longer background settle with matching double-check) and logged mismatch coordinates when triggered.
+- Fixed a declined or failed automatic update retrying in a loop after restart.
+
 ## [1.2.6] - 2026-12-22
 
 ### Fixes

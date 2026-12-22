@@ -1002,17 +1002,27 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     if let Some(ver) = &just_updated_version {
         engine::log(&shared, format!("updated to v{ver}"));
     }
+    let mut failed_update = None;
     match updater::take_update_result() {
-        Ok(Some(result)) if !result.success => engine::log(
-            &shared,
-            format!("update to v{} failed: {}", result.version, result.message),
-        ),
+        Ok(Some(result)) if !result.success => {
+            engine::log(
+                &shared,
+                format!("update to v{} failed: {}", result.version, result.message),
+            );
+            failed_update = Some(result.version);
+        }
         Ok(Some(_)) | Ok(None) => {}
         Err(e) => engine::log(&shared, format!("could not read update result: {e:#}")),
     }
     let start_hidden = !reopen_flag && (tray_flag || engine::lock(&shared).cfg.start_hidden);
     let tray_ok = Arc::new(AtomicBool::new(false));
     let updates = new_update_handle();
+    // A declined admin prompt must not start the same automatic update again.
+    updates
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .auto_failed_version = failed_update;
     let Ok((ui_pipe, ipc_token)) =
         start_ipc_server(shared.clone(), tray_ok.clone(), updates.clone())
     else {

@@ -568,8 +568,11 @@ fn clean_env_block() -> Vec<u16> {
 /// When elevated, duplicates Explorer's non-elevated primary token *before* terminating it
 /// so Explorer always comes back de-elevated (and never terminates if token capture fails).
 pub fn restart_explorer_shell() -> Result<()> {
-    let explorer = std::env::var_os("SystemRoot")
+    let explorer_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let explorer = explorer_root
+        .as_ref()
         .map(|root| root.join("explorer.exe"))
         .filter(|p| p.is_file())
         .and_then(|p| p.to_str().map(str::to_string))
@@ -625,7 +628,8 @@ pub fn restart_explorer_shell() -> Result<()> {
             None
         };
 
-        let term_res = TerminateProcess(shell_proc, 0);
+        // Exit code 1 triggers winlogon AutoRestartShell cleanly (same as taskkill /f).
+        let term_res = TerminateProcess(shell_proc, 1);
         if term_res.is_ok() {
             let _ = WaitForSingleObject(shell_proc, 3000);
         }
@@ -637,22 +641,46 @@ pub fn restart_explorer_shell() -> Result<()> {
             return Err(e.into());
         }
 
+        // Wait for Windows to auto-restart the shell before launching explorer.exe manually;
+        // spawning a second explorer.exe while winlogon is restarting it opens a File Explorer window.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(4000);
+        while std::time::Instant::now() < wait_deadline {
+            let new_hwnd = GetShellWindow();
+            if !new_hwnd.0.is_null() {
+                let mut new_pid = 0u32;
+                GetWindowThreadProcessId(new_hwnd, Some(&mut new_pid));
+                if new_pid != 0 && new_pid != shell_pid {
+                    if let Some(tok) = primary_tok {
+                        let _ = CloseHandle(tok);
+                    }
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // Fallback only when AutoRestartShell is disabled and no shell returned.
         if let Some(tok) = primary_tok {
-            let mut wide_cmd = wide(&quote_win_arg(&explorer));
+            let wide_app = wide(&explorer);
+            let wide_dir = explorer_root.as_ref().and_then(|p| p.to_str()).map(wide);
+            let mut wide_desktop = wide(r"winsta0\default");
             let env_block = clean_env_block();
             let si = STARTUPINFOW {
                 cb: size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR(wide_desktop.as_mut_ptr()),
                 ..Default::default()
             };
             let mut pi = PROCESS_INFORMATION::default();
             let res = CreateProcessWithTokenW(
                 tok,
                 Default::default(),
-                PCWSTR::null(),
-                Some(PWSTR(wide_cmd.as_mut_ptr())),
+                PCWSTR(wide_app.as_ptr()),
+                None,
                 PROCESS_CREATION_FLAGS(0x0000_0400),
                 Some(env_block.as_ptr().cast::<c_void>()),
-                PCWSTR::null(),
+                wide_dir
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
                 &si,
                 &mut pi,
             );
@@ -661,7 +689,12 @@ pub fn restart_explorer_shell() -> Result<()> {
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
         } else {
-            Command::new(&explorer).env_remove(IPC_TOKEN_ENV).spawn()?;
+            let mut cmd = Command::new(&explorer);
+            cmd.env_remove(IPC_TOKEN_ENV);
+            if let Some(dir) = &explorer_root {
+                cmd.current_dir(dir);
+            }
+            cmd.spawn()?;
         }
     }
     Ok(())
