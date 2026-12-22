@@ -67,6 +67,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AbayDo
 ### Requirements
 - **Windows 10 / 11 (64-bit)**
 - No Rust toolchain or extra runtimes required
+- **Starting with Windows as administrator** only works from Program Files, where the installer puts the app.
 - **Administrator approval is needed to run the installer and its updates.** Profile switching and fullscreen automation do not need it (the portable version needs no installation). Approval is also requested for optional **EDID matching/resetting** and the **one-time NVIDIA Surround scaling-recovery setup**.
 
 > **Windows SmartScreen:** Release executables are currently unsigned, so Windows may show an unknown-publisher warning on first launch. Unreleased test builds are available in the [Actions](https://github.com/AbayDominik/simdisplay/actions) tab as `sim-display-downloads` artifacts.
@@ -119,7 +120,7 @@ Sim Display runs alongside your games without injecting into processes, adding o
 - Checks GitHub Releases over pinned official HTTPS hosts (HTTPS-only redirects).
 - Stages downloads in an ACL-restricted directory.
 - Verifies the release checksum file with **Minisign (Ed25519)** and every archive/installer with **SHA-256**.
-- Self-updates automatically while preserving custom install paths, with optional idle auto-updates.
+- Updates itself, with optional idle auto-updates. Installer updates go to Program Files and ask for administrator approval.
 - Surfaces installer and portable-update errors directly in the activity log on relaunch.
 
 Found a security issue? Please check [`SECURITY.md`](SECURITY.md) before opening a public issue.
@@ -153,7 +154,7 @@ sim-display.exe run
 | `restore` | Restore the saved recovery configuration. |
 | `isolate [monitor]` | Keep only the specified monitor active. |
 | `enable-all` | Re-enable all connected monitors. |
-| `run` | Start the background application. |
+| `run` | Run automation in this terminal. Ctrl+C restores your displays. |
 
 ```powershell
 sim-display.exe capture desktop
@@ -175,6 +176,7 @@ sim-display.exe enable-all
 | `config.json` | Settings, saved display profiles, and game rules. |
 | `log.txt` | Activity and recovery logs. |
 | `revert.json` | Recovery snapshot used if a display switch is interrupted. |
+| `revert.json.corrupt-*.bak`, `revert.json.expired-*.bak` | Recovery snapshots that could not be used, kept as backups. |
 | `config.json.corrupt.*.bak` | Preserved backup if `config.json` ever fails to parse (defaults load cleanly). |
 | `cpu-diagnostic.log` | Optional thread CPU sampling log (when built with `--features cpu-diag`). |
 
