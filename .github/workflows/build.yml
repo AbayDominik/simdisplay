@@ -78,6 +78,33 @@ jobs:
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           .\scripts\package-windows.ps1 -Version $version
+      - name: Test installer location and per-user migration
+        shell: pwsh
+        run: |
+          $old = Join-Path $env:TEMP "sd-old"
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F30E6179-5A4D-44B7-ACDF-4F180E8C33CB}_is1"
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          New-Item -ItemType Directory -Force $old | Out-Null
+          "x" | Set-Content "$old\sim-display-gui.exe"
+          New-Item -Path $key -Force | Out-Null
+          Set-ItemProperty -Path $key -Name InstallLocation -Value "$old\"
+          Set-ItemProperty -Path $run -Name SimDisplay -Value "`"$old\sim-display-gui.exe`" --tray"
+
+          $setup = (Resolve-Path "dist\sim-display-setup.exe").Path
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$old" -PassThru
+          if (-not $p.WaitForExit(180000)) { throw "installer timed out" }
+          if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+
+          $new = "$env:ProgramFiles\Sim Display\sim-display-gui.exe"
+          if (-not (Test-Path $new)) { throw "not installed in Program Files" }
+          if (Test-Path "$old\sim-display-gui.exe") { throw "old copy was not removed" }
+          if (Test-Path $key) { throw "old uninstall entry was not removed" }
+          $value = (Get-ItemProperty $run).SimDisplay
+          if ($value -ne "`"$new`" --tray") { throw "startup entry not updated: $value" }
+
+          Start-Sleep -Seconds 3
+          Get-Process sim-display-gui -ErrorAction SilentlyContinue | Stop-Process -Force
+          Remove-ItemProperty -Path $run -Name SimDisplay
       - name: Verify embedded EXE icons
         shell: pwsh
         run: |

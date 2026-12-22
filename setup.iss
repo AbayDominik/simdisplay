@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.2.3"
+#define AppVersion "1.2.4"
 #endif
 
 #define AppName "Sim Display"
@@ -29,8 +29,8 @@ DefaultDirName={autopf}\Sim Display
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 LicenseFile=LICENSE
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
+DisableDirPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
@@ -66,12 +66,75 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\sim-display-gui.exe"; Description: "Launch Sim Display"; Flags: nowait postinstall skipifsilent
+; Updating from a per-user copy removes the exe the old updater would relaunch.
+; Explorer starts the new one without administrator rights.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\sim-display-gui.exe"""; Flags: nowait skipifnotsilent; Check: WasMigrated
 
 [UninstallRun]
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v SimDisplay /f"; Flags: runhidden; RunOnceId: "RemoveRunKey"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN SimDisplay /F"; Flags: runhidden; RunOnceId: "RemoveScheduledTask"
 
 [Code]
+const
+  OldUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{F30E6179-5A4D-44B7-ACDF-4F180E8C33CB}_is1';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  Migrated: Boolean;
+
+function WasMigrated: Boolean;
+begin
+  Result := Migrated;
+end;
+
+// Always install to Program Files, even when an older updater passes /DIR.
+procedure InitializeWizard;
+begin
+  WizardForm.DirEdit.Text := ExpandConstant('{autopf}\{#AppName}');
+end;
+
+// Removes a per-user install made by v1.2.3 or earlier. Profiles and logs are kept.
+procedure RemovePerUserInstall;
+var
+  Dir, NewExe, DesktopLink, Command: String;
+  ResultCode: Integer;
+begin
+  if not RegQueryStringValue(HKCU, OldUninstallKey, 'InstallLocation', Dir) then
+    exit;
+  Dir := RemoveBackslashUnlessRoot(Dir);
+  if (Dir = '') or (CompareText(Dir, ExpandConstant('{app}')) = 0) then
+    exit;
+  NewExe := ExpandConstant('{app}\sim-display-gui.exe');
+
+  DeleteFile(Dir + '\sim-display-gui.exe');
+  DeleteFile(Dir + '\sim-display.exe');
+  DeleteFile(Dir + '\README.md');
+  DeleteFile(Dir + '\LICENSE');
+  DeleteFile(Dir + '\unins000.exe');
+  DeleteFile(Dir + '\unins000.dat');
+  RemoveDir(Dir);
+
+  DeleteFile(ExpandConstant('{userprograms}\Sim Display.lnk'));
+  DesktopLink := ExpandConstant('{userdesktop}\Sim Display.lnk');
+  if DeleteFile(DesktopLink) then
+    CreateShellLink(ExpandConstant('{commondesktop}\Sim Display.lnk'), '', NewExe, '', '', NewExe, 0, SW_SHOWNORMAL);
+  RegDeleteKeyIncludingSubkeys(HKCU, OldUninstallKey);
+
+  if RegValueExists(HKCU, RunKey, 'SimDisplay') then
+    RegWriteStringValue(HKCU, RunKey, 'SimDisplay', '"' + NewExe + '" --tray');
+
+  Command := '-NoProfile -NonInteractive -Command "if (Get-ScheduledTask -TaskName SimDisplay -ErrorAction SilentlyContinue) ' +
+    '{ Set-ScheduledTask -TaskName SimDisplay -Action (New-ScheduledTaskAction -Execute ''' + NewExe + ''' -Argument ''--tray'') }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Migrated := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RemovePerUserInstall;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;

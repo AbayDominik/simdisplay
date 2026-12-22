@@ -580,7 +580,6 @@ mod win {
         version: &str,
     ) -> Result<()> {
         let exe = std::env::current_exe()?;
-        let dest = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?;
         let flag = if reopen_gui { "--reopen" } else { "--tray" };
         let ps1 = stage.join("upd-setup.ps1");
         let script = r#"$ErrorActionPreference = 'Stop'
@@ -597,7 +596,6 @@ function Log-Msg([string]$msg) {
 $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
-$installDir = $env:UPD_DEST
 $updateSuccess = $false
 $updateMessage = 'The installer did not complete.'
 try {
@@ -622,10 +620,7 @@ try {
         Log-Msg "SHA-256 mismatch before install (expected $($env:UPD_SHA), got $hash)"
         throw 'SHA-256 mismatch'
     }
-    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART', $env:UPD_MODE)
-    if ($installDir) {
-        $setupArgs += "/DIR=`"$installDir`""
-    }
+    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART')
     $proc = Start-Process -FilePath $env:UPD_FILE -ArgumentList $setupArgs -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         throw "Installer exited with code $($proc.ExitCode)"
@@ -679,15 +674,6 @@ try {
             .env("UPD_PID", std::process::id().to_string())
             .env("UPD_FILE", setup)
             .env("UPD_SHA", expected_sha)
-            .env("UPD_DEST", dest)
-            .env(
-                "UPD_MODE",
-                if crate::sys::is_protected_location(&exe) {
-                    "/ALLUSERS"
-                } else {
-                    "/CURRENTUSER"
-                },
-            )
             .env("UPD_EXE", &exe)
             .env("UPD_FLAG", flag)
             .env("UPD_STAGE", stage)

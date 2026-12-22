@@ -59,7 +59,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AbayDo
 
 | Asset | Purpose |
 |---|---|
-| `sim-display-setup.exe` | Windows installer: per-user, or all users (Program Files), which is required for starting with Windows as administrator. |
+| `sim-display-setup.exe` | Windows installer (installs to Program Files, asks for administrator approval). |
 | `sim-display-portable-windows-x64.zip` | Extract and run anywhere — no installation required. |
 | `sim-display-checksums.sha256` | SHA-256 checksums for the installer and portable archive. |
 | `sim-display-checksums.sha256.minisig` | Minisign (Ed25519) signature for the checksum manifest. |
@@ -67,7 +67,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AbayDo
 ### Requirements
 - **Windows 10 / 11 (64-bit)**
 - No Rust toolchain or extra runtimes required
-- **No administrator rights needed** for normal installation, profile switching, or fullscreen automation. Admin approval is only requested for optional **EDID matching/resetting** and the **one-time NVIDIA Surround scaling-recovery setup**.
+- **Administrator approval is needed to run the installer and its updates.** Profile switching and fullscreen automation do not need it (the portable version needs no installation). Approval is also requested for optional **EDID matching/resetting** and the **one-time NVIDIA Surround scaling-recovery setup**.
 
 > **Windows SmartScreen:** Release executables are currently unsigned, so Windows may show an unknown-publisher warning on first launch. Unreleased test builds are available in the [Actions](https://github.com/AbayDominik/simdisplay/actions) tab as `sim-display-downloads` artifacts.
 

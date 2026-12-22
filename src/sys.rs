@@ -2170,7 +2170,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
                 }
             }
             set_run_entry(&cmdline)?;
-            Ok("will start with Windows without administrator rights; install for all users to enable administrator startup".into())
+            Ok("will start with Windows without administrator rights; install with the setup program to enable administrator startup".into())
         } else if is_elevated() {
             let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
                 (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!("{d}\\{u}"),

@@ -631,12 +631,12 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "Normál felhasználóként indul a Windowszal; rendszergazdai indításhoz rendszergazdaként indítsd újra, majd jelöld be ismét",
         ),
         (
-            "will start with Windows without administrator rights; install for all users to enable administrator startup",
-            "Rendszergazdai jogok nélkül indul a Windowszal; a rendszergazdai indításhoz telepítsd minden felhasználónak",
+            "will start with Windows without administrator rights; install with the setup program to enable administrator startup",
+            "Rendszergazdai jogok nélkül indul a Windowszal; a rendszergazdai indításhoz telepítsd a telepítőprogrammal",
         ),
         (
-            "removed the administrator startup task because its program folder is not protected; install for all users to enable it again",
-            "A rendszergazdai indítási feladat törölve, mert a program mappája nem védett; a visszakapcsoláshoz telepítsd minden felhasználónak",
+            "removed the administrator startup task because its program folder is not protected; install with the setup program to enable it again",
+            "A rendszergazdai indítási feladat törölve, mert a program mappája nem védett; a visszakapcsoláshoz telepítsd a telepítőprogrammal",
         ),
         (
             "start with Windows disabled",

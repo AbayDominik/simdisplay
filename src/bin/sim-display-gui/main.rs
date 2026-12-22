@@ -976,7 +976,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     match sys::secure_startup_task() {
         Ok(true) => engine::log(
             &shared,
-            "removed the administrator startup task because its program folder is not protected; install for all users to enable it again",
+            "removed the administrator startup task because its program folder is not protected; install with the setup program to enable it again",
         ),
         Ok(false) => {}
         Err(e) => engine::log(&shared, format!("could not check the startup task: {e:#}")),
