@@ -88,6 +88,7 @@ jobs:
           "x" | Set-Content "$old\sim-display-gui.exe"
           New-Item -Path $key -Force | Out-Null
           Set-ItemProperty -Path $key -Name InstallLocation -Value "$old\"
+          New-Item -Path $run -Force | Out-Null
           Set-ItemProperty -Path $run -Name SimDisplay -Value "`"$old\sim-display-gui.exe`" --tray"
 
           $setup = (Resolve-Path "dist\sim-display-setup.exe").Path
