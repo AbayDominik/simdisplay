@@ -848,21 +848,34 @@ mod win {
             );
         }
         for id in ids {
-            let out = Command::new(&exe)
-                .args(["/restart-device", &id])
-                .creation_flags(NO_WIN)
-                .output()
-                .with_context(|| format!("restart display adapter {id}"))?;
-            if !out.status.success() {
-                let code = out
-                    .status
-                    .code()
-                    .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+            let max_attempts = if nvidia_only { 2 } else { 1 };
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let out = Command::new(&exe)
+                    .args(["/restart-device", &id])
+                    .creation_flags(NO_WIN)
+                    .output()
+                    .with_context(|| format!("restart display adapter {id}"))?;
+                if out.status.success() {
+                    break;
+                }
+                let raw_code = out.status.code();
+                if raw_code == Some(3010) && nvidia_only && attempt < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    continue;
+                }
+                let code = raw_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
                 let detail = String::from_utf8_lossy(&out.stderr);
                 let detail = detail.trim();
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stdout = stdout.trim();
                 let msg = if !detail.is_empty() { detail } else { stdout };
+                if raw_code == Some(3010) && nvidia_only {
+                    bail!(
+                        "pnputil /restart-device requires a Windows reboot for {id} (exit 3010); scaling recovery will finish after reboot"
+                    );
+                }
                 if msg.is_empty() {
                     bail!(
                         "pnputil /restart-device failed for {id} (exit {code}); reboot Windows to apply EDID_OVERRIDE"

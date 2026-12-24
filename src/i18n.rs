@@ -596,6 +596,14 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             "Rossz szélre helyezett fő tálca észlelve; a Windows Fájlkezelő újraindítva",
         ),
         (
+            "deferring recovery until next startup (system shutting down)",
+            "Helyreállítás elhalasztva a következő indításig (a rendszer leáll)",
+        ),
+        (
+            "automatic NVIDIA scaling helper did not finish; scaling recovery will retry after reboot or next restore",
+            "Az automatikus NVIDIA méretezési segéd nem fejeződött be; a helyreállítás újraindítás után vagy a következő visszaállításkor újrapróbálkozik",
+        ),
+        (
             "previous layout restored, but NVIDIA scaling recovery is incomplete; recovery state retained",
             "Az előző elrendezés visszaállt, de az NVIDIA méretezés helyreállítása nem teljes; a helyreállítási állapot megmaradt",
         ),
@@ -1020,6 +1028,10 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
                 (
                     "scaling restore still failing after adapter restart: ",
                     "A méretezés visszaállítása a videokártya újraindítása után is sikertelen: ",
+                ),
+                (
+                    "primary taskbar mismatch confirmed: ",
+                    "Megerősített hibás fő tálca-elhelyezkedés: ",
                 ),
             ]
             .iter()

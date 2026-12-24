@@ -42,6 +42,7 @@ static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RESTORE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -49,8 +50,8 @@ static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
 mod restore;
 pub use restore::{
-    discard_revert, has_valid_revert, restore_now, revert, revert_and_wait, save_revert_for_cli,
-    RestoreResult,
+    discard_revert, has_unexpired_revert, has_valid_revert, mark_shutting_down, restore_now,
+    revert, revert_and_wait, revert_on_shutdown, save_revert_for_cli, RestoreResult,
 };
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
 

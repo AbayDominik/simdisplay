@@ -1,5 +1,6 @@
-## Sim Display v1.2.7
+## Sim Display v1.2.8
 
-- Fixed Windows Explorer recovery opening a File Explorer window by letting Windows auto-restart the shell cleanly first before any manual fallback launch.
-- Hardened primary taskbar edge detection to prevent false-positive Explorer restarts and added diagnostic logging of the detected taskbar and monitor rectangles if a mismatch is confirmed.
-- Fixed a declined or failed automatic update retrying repeatedly in a loop after restart.
+- Made Windows shutdown recovery safe: skips expired recovery files and defers NVIDIA scaling helper (`schtasks.exe`), GPU adapter restarts, and Explorer restarts until the next startup so shutdown never shows task errors.
+- Added one automatic 1.5 s retry when `pnputil /restart-device` returns exit code `3010` during NVIDIA scaling recovery, with clearer reboot-required wording.
+- Fixed the misleading "run elevated" log message when the automatic NVIDIA scaling helper fails to finish, and added Hungarian translations for the new recovery log messages.
+- Deduplicated environment-block construction when spawning de-elevated processes and tightened scaling helper polling from 200 ms to 100 ms.

@@ -490,30 +490,7 @@ fn spawn_with_shell_token(
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let mut env_entries: Vec<(String, Vec<u16>)> = std::env::vars_os()
-            .filter(|(k, v)| {
-                !k.to_string_lossy().eq_ignore_ascii_case(IPC_TOKEN_ENV)
-                    && !k.encode_wide().any(|c| c == 0)
-                    && !v.encode_wide().any(|c| c == 0)
-            })
-            .map(|(k, v)| {
-                let sort_key = k.to_string_lossy().to_ascii_uppercase();
-                let mut unit: Vec<u16> = k.encode_wide().collect();
-                unit.push(b'=' as u16);
-                unit.extend(v.encode_wide());
-                unit.push(0);
-                (sort_key, unit)
-            })
-            .collect();
-        env_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut env_block = Vec::new();
-        for (_, unit) in env_entries {
-            env_block.extend(unit);
-        }
-        if env_block.is_empty() {
-            env_block.push(0);
-        }
-        env_block.push(0);
+        let env_block = clean_env_block();
         let flags =
             PROCESS_CREATION_FLAGS(0x0000_0400 | if no_window { CREATE_NO_WINDOW.0 } else { 0 });
         let res = CreateProcessWithTokenW(
@@ -2287,7 +2264,7 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
             let _ = cleanup_request_file(&request_path);
             bail!("timed out waiting for automatic scaling recovery task");
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

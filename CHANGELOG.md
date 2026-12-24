@@ -1,3 +1,10 @@
+## [1.2.8] - 2026-12-24
+
+- Made Windows shutdown (`WM_ENDSESSION`) recovery safe: skips expired `revert.json` files, defers NVIDIA scaling helper (`schtasks.exe`) and GPU adapter restarts until the next startup, avoids unnecessary display re-applies when Surround is not active, and skips Explorer restarts during shutdown.
+- Retried `pnputil /restart-device` once after 1.5 s on exit code `3010` during NVIDIA scaling recovery and clarified the reboot-required error message instead of mentioning `EDID_OVERRIDE`.
+- Replaced the misleading "run elevated" log message when the automatic NVIDIA scaling helper ran and did not finish, while keeping the elevated direct adapter-restart fallback.
+- Reused `clean_env_block()` in `spawn_with_shell_token()`, tightened the scaling helper IPC poll interval from 200 ms to 100 ms, and added Hungarian translations for the new recovery log messages.
+
 ## [1.2.7] - 2026-12-22
 - Fixed Explorer auto-recovery opening a File Explorer window by waiting for Windows (`winlogon AutoRestartShell`) to restart the shell before falling back to a manual launch.
 - Hardened primary taskbar edge detection (`IsWindowVisible`, full-edge span check, `u32` `StuckRects3` parsing, longer background settle with matching double-check) and logged mismatch coordinates when triggered.

@@ -227,10 +227,11 @@ unsafe extern "system" fn tray_window_proc(
         }
         if message == WM_ENDSESSION && wparam.0 != 0 {
             engine::request_stop();
+            engine::mark_shutting_down();
             if let Some(sh) = ENGINE_SHARED.get() {
                 engine::notify_changed(sh);
-                if engine::has_valid_revert() {
-                    engine::revert(sh);
+                if engine::has_unexpired_revert() {
+                    engine::revert_on_shutdown(sh);
                 }
             }
             return Some(LRESULT(0));

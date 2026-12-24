@@ -101,6 +101,14 @@ pub fn has_valid_revert() -> bool {
     matches!(read_revert_state(false), RevertRead::Valid(_))
 }
 
+pub fn has_unexpired_revert() -> bool {
+    matches!(read_revert_state(true), RevertRead::Valid(_))
+}
+
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+}
+
 /// Saves `revert.json` for a CLI command using the same recovery checks as the engine.
 /// Returns `Ok(true)` if a new file was written or `Ok(false)` if a valid snapshot already existed.
 pub fn save_revert_for_cli() -> Result<bool> {
@@ -242,10 +250,17 @@ fn restore_nvapi_display_scaling(
         return finish_scaling_restore(sh, true, scaling_config_restored, false);
     }
     if !sys::is_elevated() {
-        log(
-            sh,
-            "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
-        );
+        if !scaling_config_restored {
+            log(
+                sh,
+                "automatic NVIDIA scaling helper did not finish; scaling recovery will retry after reboot or next restore",
+            );
+        } else {
+            log(
+                sh,
+                "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
+            );
+        }
         return finish_scaling_restore(sh, false, scaling_config_restored, false);
     }
     let expected_monitors = display::enumerate().map(|v| v.len()).unwrap_or(1).max(1);
@@ -314,21 +329,29 @@ pub enum RestoreResult {
 
 /// Restore used by the engine, tray and GUI.
 pub fn revert(sh: &SharedRef) -> RestoreResult {
-    restore(sh, false, false)
+    restore(sh, false, false, false)
 }
 
-/// Like `revert`, but finishes window placement before returning (for shutdown).
+/// Like `revert`, but finishes window placement before returning (for quit).
 pub fn revert_and_wait(sh: &SharedRef) -> RestoreResult {
-    restore(sh, false, true)
+    restore(sh, false, true, false)
+}
+
+/// Restore used during Windows shutdown: skips expired recovery files and defers
+/// scaling-helper / adapter-restart / Explorer recovery until the next startup.
+pub fn revert_on_shutdown(sh: &SharedRef) -> RestoreResult {
+    mark_shutting_down();
+    restore(sh, false, true, true)
 }
 
 /// Restore requested directly by the user from the command line: it overrides
 /// another process's ownership and finishes window placement before returning.
 pub fn restore_now(sh: &SharedRef) -> RestoreResult {
-    restore(sh, true, true)
+    restore(sh, true, true, false)
 }
 
-fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
+fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool) -> RestoreResult {
+    let shutting_down = shutting_down || SHUTTING_DOWN.load(Ordering::Acquire);
     let gen = bump_restore_generation();
     let mut exited_surround = false;
     match crate::nvapi::disable_surround() {
@@ -357,14 +380,22 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
             }
         }
     }
-    let should_restore_scaling = exited_surround || crate::nvapi::has_scaling_config_snapshot();
+    let scaling_pending = exited_surround || crate::nvapi::has_scaling_config_snapshot();
+    let scaling_deferred = shutting_down && scaling_pending;
+    let should_restore_scaling = !shutting_down && scaling_pending;
+    if scaling_deferred {
+        log(
+            sh,
+            "deferring recovery until next startup (system shutting down)",
+        );
+    }
     let Ok(path) = config::revert_path() else {
         if should_restore_scaling {
             let _ = restore_nvapi_scaling(sh);
         }
         return RestoreResult::Failed;
     };
-    let mut state = revert_state(sh, false);
+    let mut state = revert_state(sh, shutting_down);
     if take_ownership {
         if let RevertRead::OwnedByOther(_) = state {
             state = std::fs::read(&path)
@@ -375,6 +406,9 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
     }
     match state {
         RevertRead::Valid(rf) => {
+            if scaling_deferred && !exited_surround {
+                return RestoreResult::Incomplete;
+            }
             log(sh, "restoring previous layout...");
             let (restarted_adapter, scaling_config_restored) = if should_restore_scaling {
                 restore_nvapi_scaling_config(sh)
@@ -390,7 +424,7 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
             } else {
                 ScalingRestoreOutcome {
                     restarted_adapter: false,
-                    complete: true,
+                    complete: !scaling_deferred,
                 }
             };
             if scaling_outcome.restarted_adapter && !restarted_adapter {
@@ -428,7 +462,7 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
                                 let _ = win_placement::restore_all(&saved_windows);
                             }
                         }
-                        if wait {
+                        if wait || SHUTTING_DOWN.load(Ordering::Acquire) {
                             return;
                         }
                         // Give Explorer extra time in the background before checking taskbar edge so
@@ -509,7 +543,8 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool) -> RestoreResult {
             RestoreResult::Failed
         }
         RevertRead::Expired | RevertRead::Missing => RestoreResult::NoSavedLayout {
-            scaling_complete: !should_restore_scaling || restore_nvapi_scaling(sh).complete,
+            scaling_complete: !scaling_deferred
+                && (!should_restore_scaling || restore_nvapi_scaling(sh).complete),
         },
         RevertRead::Unreadable | RevertRead::Corrupt => {
             log(sh, "revert.json unreadable");
