@@ -1,3 +1,13 @@
+## [1.2.9] - 2026-12-24
+
+- Added a lock-free `FG_HOOK_NEEDED` guard so `EVENT_SYSTEM_FOREGROUND` skips mutex locks and thread wakeups completely when foreground watching is not needed.
+- Reordered `focus::fullscreen_monitor()` before `exe_for_pid()` and `fullscreen_process_allowed()` in `fg_tick()` to skip `OpenProcess`, cache lookups, and rule checks on normal desktop windows.
+- Eliminated the unconditional `restore_hotkey` `String` clone in `refresh_cached_cfg()` on every engine wakeup.
+- Only called `K32EmptyWorkingSet()` and the idle updater hook on an actual transition into `"idle"` to avoid redundant soft page faults and wakeups.
+- Avoided cloning `Pending` on non-matching Alt-Tabs and merged `check_foreground_rule()` into a single pass over `cfg.rules`.
+- Sliced raw UTF-16 paths in `process_exe_name()` and lowercased in-place with `make_ascii_lowercase()` to drop from 3 heap allocations to 1 (and 2 to 1 in `process_full_path()`).
+- Reduced `ProcessExitWatcher` reserved thread stack size from 2 MB to 64 KB.
+
 ## [1.2.8] - 2026-12-24
 
 - Made Windows shutdown (`WM_ENDSESSION`) recovery safe: skips expired `revert.json` files, defers NVIDIA scaling helper (`schtasks.exe`) and GPU adapter restarts until the next startup, avoids unnecessary display re-applies when Surround is not active, and skips Explorer restarts during shutdown.

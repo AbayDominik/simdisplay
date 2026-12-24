@@ -2394,7 +2394,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
     }
 }
 
-pub fn process_full_path(pid: u32) -> Option<String> {
+fn with_process_image_path_utf16<T>(pid: u32, f: impl FnOnce(&[u16]) -> Option<T>) -> Option<T> {
     if pid == 0 {
         return None;
     }
@@ -2413,10 +2413,7 @@ pub fn process_full_path(pid: u32) -> Option<String> {
             if len == 0 {
                 return None;
             }
-            let full = String::from_utf16_lossy(&stack[..len as usize])
-                .trim()
-                .to_ascii_lowercase();
-            return (!full.is_empty()).then_some(full);
+            return f(&stack[..len as usize]);
         }
         let mut buf = vec![0u16; 32768];
         let mut big_len = buf.len() as u32;
@@ -2431,17 +2428,35 @@ pub fn process_full_path(pid: u32) -> Option<String> {
         if big_len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..big_len as usize])
-            .trim()
-            .to_ascii_lowercase();
-        (!full.is_empty()).then_some(full)
+        f(&buf[..big_len as usize])
     }
 }
 
+fn lower_trimmed_utf16(slice: &[u16]) -> Option<String> {
+    let mut s = String::from_utf16_lossy(slice);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() != s.len() {
+        s = trimmed.to_string();
+    }
+    s.make_ascii_lowercase();
+    Some(s)
+}
+
+pub fn process_full_path(pid: u32) -> Option<String> {
+    with_process_image_path_utf16(pid, lower_trimmed_utf16)
+}
+
 pub fn process_exe_name(pid: u32) -> Option<String> {
-    let full = process_full_path(pid)?;
-    let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-    (!name.is_empty()).then(|| name.to_string())
+    with_process_image_path_utf16(pid, |raw| {
+        let start = raw
+            .iter()
+            .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+            .map_or(0, |idx| idx + 1);
+        lower_trimmed_utf16(&raw[start..])
+    })
 }
 
 pub fn open_folder(path: &std::path::Path) -> Result<()> {

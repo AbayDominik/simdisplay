@@ -39,6 +39,7 @@ const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static FG_HOOK_NEEDED: AtomicBool = AtomicBool::new(true);
 static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
@@ -75,6 +76,9 @@ pub fn request_stop() {
 }
 
 pub fn notify_foreground_changed(s: &SharedRef) {
+    if !FG_HOOK_NEEDED.load(Ordering::Acquire) {
+        return;
+    }
     FG_EVENT_PENDING.store(true, Ordering::Release);
     notify_changed(s);
 }
@@ -304,8 +308,12 @@ pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
 
 fn set_status(s: &SharedRef, st: impl Into<String>) {
     let next = st.into();
-    let became_idle = next == "idle";
-    lock(s).status = next;
+    let became_idle = {
+        let mut g = lock(s);
+        let changed_to_idle = next == "idle" && g.status != "idle";
+        g.status = next;
+        changed_to_idle
+    };
     if became_idle {
         let _ = sys::trim_working_set();
         if let Some(hook) = ON_IDLE_HOOK.get() {
@@ -426,6 +434,7 @@ impl ProcessExitWatcher {
         let raw_cancel = dup_cancel.0 as usize;
         let spawned = thread::Builder::new()
             .name("sim-display-proc-wait".into())
+            .stack_size(64 * 1024)
             .spawn(move || {
                 let h_proc = HANDLE(raw_proc as *mut std::ffi::c_void);
                 let h_cancel = HANDLE(raw_cancel as *mut std::ffi::c_void);
@@ -1391,12 +1400,13 @@ impl Engine {
     }
 
     fn refresh_cached_cfg(&mut self) {
-        let old_hotkey = self.cfg.restore_hotkey.clone();
+        let mut old_hotkey: Option<String> = None;
         let mut cfg_updated = false;
         let saved_rev = {
             let g = lock(&self.sh);
             self.observed_cfg_rev = g.wake_revision;
             if g.config_saved_revision != self.observed_saved_rev {
+                old_hotkey = Some(self.cfg.restore_hotkey.clone());
                 self.cfg = Arc::clone(&g.cfg);
                 self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
                 self.initial_fg_checked = false;
@@ -1410,7 +1420,7 @@ impl Engine {
             self.pending_cfg_sig = None;
             self.last_mtime_check = Instant::now();
             if cfg_updated {
-                if old_hotkey != self.cfg.restore_hotkey {
+                if old_hotkey.as_deref() != Some(self.cfg.restore_hotkey.as_str()) {
                     crate::tray::reload_hotkey();
                 }
                 self.reconcile_tracked_rules();
@@ -2280,39 +2290,51 @@ impl Engine {
         let Some(exe) = self.exe_for_pid(fpid) else {
             return false;
         };
-        if let Some(p) = self.pending.clone() {
-            if sys::process_matches_rule(
-                fpid,
-                &exe,
-                &p.rule.exe,
-                p.rule.exe_path.as_deref(),
-                p.rule.window_title.as_deref(),
-            ) {
-                self.start(&p.rule, fpid, cfg);
-                return true;
-            }
-        }
-        let matched = cfg.rules.iter().find(|r| {
-            r.enabled
-                && sys::process_matches_rule(
+        if let Some(rule) = self
+            .pending
+            .as_ref()
+            .filter(|p| {
+                sys::process_matches_rule(
                     fpid,
                     &exe,
-                    &r.exe,
-                    r.exe_path.as_deref(),
-                    r.window_title.as_deref(),
+                    &p.rule.exe,
+                    p.rule.exe_path.as_deref(),
+                    p.rule.window_title.as_deref(),
                 )
-        });
-        if let Some(rule) = matched.cloned() {
+            })
+            .map(|p| p.rule.clone())
+        {
             self.start(&rule, fpid, cfg);
             return true;
         }
+        let exe_trimmed = exe.trim();
+        let mut exe_has_title_rule = false;
+        for r in &cfg.rules {
+            if !r.enabled || !r.exe.trim().eq_ignore_ascii_case(exe_trimmed) {
+                continue;
+            }
+            if sys::process_matches_rule(
+                fpid,
+                &exe,
+                &r.exe,
+                r.exe_path.as_deref(),
+                r.window_title.as_deref(),
+            ) {
+                let rule = r.clone();
+                self.start(&rule, fpid, cfg);
+                return true;
+            }
+            if r.window_title.is_some() {
+                exe_has_title_rule = true;
+            }
+        }
         // If the exe matches an enabled rule (or pending rule) that filters by window_title,
         // re-check briefly in case the title is populated after EVENT_SYSTEM_FOREGROUND.
-        let exe_has_title_rule = cfg.rules.iter().any(|r| {
-            r.enabled && r.window_title.is_some() && r.exe.trim().eq_ignore_ascii_case(exe.trim())
-        }) || self.pending.as_ref().is_some_and(|p| {
-            p.rule.window_title.is_some() && p.rule.exe.trim().eq_ignore_ascii_case(exe.trim())
-        });
+        if !exe_has_title_rule {
+            exe_has_title_rule = self.pending.as_ref().is_some_and(|p| {
+                p.rule.window_title.is_some() && p.rule.exe.trim().eq_ignore_ascii_case(exe_trimmed)
+            });
+        }
         if exe_has_title_rule && self.fg_recheck_until.is_none() {
             let now = Instant::now();
             self.fg_recheck_until = Some(now + TITLE_RECHECK_WINDOW);
@@ -2715,6 +2737,10 @@ impl Engine {
             self.cand = None;
             return;
         }
+        let Some(gdi) = focus::fullscreen_monitor(hwnd) else {
+            self.cand = None;
+            return;
+        };
         let Some(exe) = self.exe_for_pid(pid) else {
             self.cand = None;
             return;
@@ -2723,10 +2749,6 @@ impl Engine {
             self.cand = None;
             return;
         }
-        let Some(gdi) = focus::fullscreen_monitor(hwnd) else {
-            self.cand = None;
-            return;
-        };
         let ready = match &self.cand {
             Some(c) if c.pid == pid && c.gdi == gdi => {
                 c.since.elapsed() >= Duration::from_secs(cfg.fullscreen.delay_s as u64)
@@ -2950,6 +2972,10 @@ impl Engine {
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
+                let fg_needed = want_focus
+                    || (self.active.is_none() && !self.enabled_rule_exes.is_empty())
+                    || self.pending.is_some();
+                FG_HOOK_NEEDED.store(fg_needed, Ordering::Release);
                 let focus_interval = focus_poll_interval(
                     &cfg,
                     active_rule_restores_on_alt_tab,
@@ -3056,6 +3082,7 @@ impl Engine {
                     }
                 }
             } else {
+                FG_HOOK_NEEDED.store(false, Ordering::Release);
                 let mut earliest_idle_deadline = cfg_mtime_deadline;
                 if let Some(a) = confirm_deadline {
                     earliest_idle_deadline = earliest_idle_deadline.min(a);
