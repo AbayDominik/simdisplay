@@ -1493,13 +1493,14 @@ impl Engine {
         let mut g = lock(&self.sh);
         g.cfg = Arc::clone(&arc_reloaded);
         g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
+        let hotkey_changed = self.cfg.restore_hotkey != arc_reloaded.restore_hotkey;
         self.cfg = arc_reloaded;
         self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
         self.observed_cfg_rev = g.wake_revision;
         self.observed_saved_rev = g.config_saved_revision;
         self.initial_fg_checked = false;
         drop(g);
-        if old_hotkey != self.cfg.restore_hotkey {
+        if hotkey_changed {
             crate::tray::reload_hotkey();
         }
         self.reconcile_tracked_rules();
