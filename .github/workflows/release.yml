@@ -1,4 +1,3 @@
-
 name: release
 
 on:
@@ -14,16 +13,141 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: Resolve build artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip_build: ${{ steps.check.outputs.skip_build }}
+      artifact_run_id: ${{ steps.check.outputs.artifact_run_id }}
+    steps:
+      - name: Checkout Cargo.toml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          pkg = re.search(r'(?ms)^\[package\]\s*(.*?)(?=^\[|\Z)', text)
+          assert pkg, "Could not find [package] in Cargo.toml"
+          ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pkg.group(1))
+          assert ver, "Could not read package version from Cargo.toml"
+          expected = f"v{ver.group(1)}"
+          actual = os.environ["GITHUB_REF_NAME"]
+          if actual != expected:
+              raise SystemExit(f"Tag must match Cargo.toml version: expected {expected}, got {actual}")
+          print(f"Verified tag {actual} matches Cargo.toml")
+          PY
+
+      - name: Check for existing main build for this commit
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          SHA="${GITHUB_SHA}"
+
+          fetch_run() {
+            gh api "repos/${REPO}/actions/workflows/build.yml/runs?head_sha=${SHA}&per_page=20" | jq -c '
+              [.workflow_runs[]? | select(.event == "push" and .head_branch == "main")]
+              | if length > 0 then sort_by(.created_at) | last else empty end
+            '
+          }
+
+          RUN_JSON=""
+          for attempt in 1 2 3; do
+            RUN_JSON="$(fetch_run || true)"
+            if [ -n "${RUN_JSON}" ]; then
+              break
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+
+          if [ -z "${RUN_JSON}" ]; then
+            echo "No main push build found for ${SHA}; running fallback build."
+            echo "skip_build=false" >> "${GITHUB_OUTPUT}"
+            echo "artifact_run_id=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          RUN_ID="$(jq -r '.id' <<< "${RUN_JSON}")"
+          RUN_URL="$(jq -r '.html_url' <<< "${RUN_JSON}")"
+          STATUS="$(jq -r '.status' <<< "${RUN_JSON}")"
+          CONCLUSION="$(jq -r '.conclusion // ""' <<< "${RUN_JSON}")"
+          echo "Found main build run ${RUN_ID} (${RUN_URL}): status=${STATUS}"
+
+          poll_count=0
+          while [ "${STATUS}" != "completed" ]; do
+            poll_count=$((poll_count + 1))
+            if [ "${poll_count}" -gt 80 ]; then
+              echo "Timed out waiting for main build run ${RUN_ID}; running fallback build."
+              echo "skip_build=false" >> "${GITHUB_OUTPUT}"
+              echo "artifact_run_id=" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            sleep 15
+            RUN_JSON="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" 2>/dev/null || true)"
+            if [ -n "${RUN_JSON}" ]; then
+              STATUS="$(jq -r '.status' <<< "${RUN_JSON}")"
+              CONCLUSION="$(jq -r '.conclusion // ""' <<< "${RUN_JSON}")"
+              echo "Polling run ${RUN_ID}: status=${STATUS} conclusion=${CONCLUSION}"
+            fi
+          done
+
+          if [ "${CONCLUSION}" != "success" ]; then
+            echo "::error::Main build run ${RUN_ID} finished with conclusion=${CONCLUSION} (${RUN_URL}). Fix it instead of rebuilding."
+            exit 1
+          fi
+
+          HAS_ARTIFACT="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" | jq -r '
+            any(.artifacts[]?; .name == "sim-display-downloads" and .expired == false)
+          ')"
+
+          if [ "${HAS_ARTIFACT}" = "true" ]; then
+            echo "Reusing verified artifact sim-display-downloads from run ${RUN_ID} (${RUN_URL})."
+            echo "skip_build=true" >> "${GITHUB_OUTPUT}"
+            echo "artifact_run_id=${RUN_ID}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Artifact sim-display-downloads missing or expired on run ${RUN_ID}; running fallback build."
+            echo "skip_build=false" >> "${GITHUB_OUTPUT}"
+            echo "artifact_run_id=" >> "${GITHUB_OUTPUT}"
+          fi
+
   build:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.skip_build != 'true' }}
     uses: ./.github/workflows/build.yml
     with:
       upload_artifacts: true
 
   publish:
-    needs: build
+    needs: [resolve, build]
+    if: >-
+      ${{
+        always() &&
+        needs.resolve.result == 'success' &&
+        (
+          needs.resolve.outputs.skip_build == 'true' ||
+          needs.build.result == 'success'
+        )
+      }}
     runs-on: windows-latest
+    timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
       id-token: write
       attestations: write
 
@@ -33,7 +157,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download build artifacts
+      - name: Download build artifacts (reused from main build)
+        if: ${{ needs.resolve.outputs.skip_build == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sim-display-downloads
+          path: dist
+          run-id: ${{ needs.resolve.outputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download build artifacts (from fallback build)
+        if: ${{ needs.resolve.outputs.skip_build != 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sim-display-downloads
@@ -43,8 +177,6 @@ jobs:
         id: meta
         shell: pwsh
         run: |
-          # Read the package version directly from Cargo.toml.
-          # This avoids requiring Rust/Cargo on the publishing runner.
           $cargoToml = Get-Content "Cargo.toml" -Raw
           $packageSection = [regex]::Match(
             $cargoToml,
@@ -71,7 +203,6 @@ jobs:
             throw "Tag must match Cargo.toml version: $expectedTag"
           }
 
-          # Verify that all expected build artifacts exist.
           $requiredAssets = @(
             "dist/sim-display-setup.exe",
             "dist/sim-display-portable-windows-x64.zip",
@@ -84,7 +215,6 @@ jobs:
             }
           }
 
-          # Extract the matching changelog section.
           $extracted = ""
 
           if (Test-Path "CHANGELOG.md") {
@@ -96,7 +226,6 @@ jobs:
             }
           }
 
-          # Fall back to the dedicated release notes if necessary.
           if (
             [string]::IsNullOrWhiteSpace($extracted) -and
             (Test-Path ".github/RELEASE_NOTES.md")
@@ -128,17 +257,14 @@ jobs:
           $url = "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip"
           $expectedHash = "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
 
-          # Download Minisign.
           Invoke-WebRequest -Uri $url -OutFile $archivePath
 
-          # Verify the downloaded archive before executing its contents.
           $actualHash = (Get-FileHash $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           if ($actualHash -ne $expectedHash) {
             throw "Minisign SHA-256 verification failed."
           }
 
-          # Extract the archive and select the executable for this runner's architecture.
           Expand-Archive $archivePath -DestinationPath $extractPath -Force
 
           $minisignArch = switch ($env:PROCESSOR_ARCHITECTURE) {
@@ -161,14 +287,11 @@ jobs:
           $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
 
           try {
-            # Write the signing key to a temporary file.
             [System.IO.File]::WriteAllText(
               $keyPath,
               $env:MINISIGN_SECRET_KEY.Trim() + "`n"
             )
 
-            # The supplied secret-key file is the existing Ed25519 key.
-            # Minisign 2.x selects the key type from -s; do not combine -E with -s.
             $env:MINISIGN_PASSWORD |
               & $minisignExe -S `
                 -s $keyPath `
