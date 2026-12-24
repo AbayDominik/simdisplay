@@ -1,5 +1,7 @@
 ## [1.2.9] - 2026-12-24
 
+- Removed the 30 s `config.json` polling timer; config updates remain immediate via GUI IPC and CLI `notify_tray_sync()`, allowing the idle engine to block indefinitely with zero wakeups.
+- Removed the 6-hour periodic background update check so "Check for updates on startup" checks once at startup or on manual request and then blocks indefinitely.
 - Added a lock-free `FG_HOOK_NEEDED` guard so `EVENT_SYSTEM_FOREGROUND` skips mutex locks and thread wakeups completely when foreground watching is not needed.
 - Reordered `focus::fullscreen_monitor()` before `exe_for_pid()` and `fullscreen_process_allowed()` in `fg_tick()` to skip `OpenProcess`, cache lookups, and rule checks on normal desktop windows.
 - Eliminated the unconditional `restore_hotkey` `String` clone in `refresh_cached_cfg()` on every engine wakeup.

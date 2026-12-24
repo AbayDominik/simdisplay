@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-
 pub struct UpdateShared {
     pub check_now: bool,
     pub install_req: Option<(ReleaseInfo, bool)>,
@@ -140,17 +138,11 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                 let _ = sys::trim_working_set();
             }
 
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if st.install_req.is_some() || st.check_now {
                 continue;
             }
-            let (next_st, timeout) = cvar
-                .wait_timeout(st, PERIODIC_UPDATE_CHECK_INTERVAL)
-                .unwrap_or_else(|e| e.into_inner());
-            st = next_st;
-            if timeout.timed_out() && check_updates {
-                st.startup_checked = false;
-            }
+            let _ = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     });
 }

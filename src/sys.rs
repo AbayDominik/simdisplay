@@ -2439,7 +2439,9 @@ fn lower_trimmed_utf16(slice: &[u16]) -> Option<String> {
         return None;
     }
     if trimmed.len() != s.len() {
-        s = trimmed.to_string();
+        let mut owned = trimmed.to_string();
+        owned.make_ascii_lowercase();
+        return Some(owned);
     }
     s.make_ascii_lowercase();
     Some(s)

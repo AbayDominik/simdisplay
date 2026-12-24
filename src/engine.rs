@@ -1063,8 +1063,6 @@ fn config_file_sig() -> Option<(SystemTime, u64)> {
         .and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
-const CFG_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-
 struct Engine {
     sh: SharedRef,
     cfg: Arc<Config>,
@@ -1082,7 +1080,6 @@ struct Engine {
     last_fg_recheck: Option<Instant>,
     last_scan: Option<Instant>,
     last_fg: Instant,
-    last_mtime_check: Instant,
     retry_after: Option<Instant>,
     last_cfg_sig: Option<(SystemTime, u64)>,
     pending_cfg_sig: Option<(SystemTime, u64, Instant)>,
@@ -1208,7 +1205,6 @@ impl Engine {
             last_fg_recheck: None,
             last_scan: None,
             last_fg: now,
-            last_mtime_check: now,
             retry_after: None,
             last_cfg_sig: config_file_sig(),
             pending_cfg_sig: None,
@@ -1418,7 +1414,6 @@ impl Engine {
             self.observed_saved_rev = saved_rev;
             self.last_cfg_sig = config_file_sig();
             self.pending_cfg_sig = None;
-            self.last_mtime_check = Instant::now();
             if cfg_updated {
                 if old_hotkey.as_deref() != Some(self.cfg.restore_hotkey.as_str()) {
                     crate::tray::reload_hotkey();
@@ -1432,13 +1427,9 @@ impl Engine {
             self.last_cfg_sig = None;
             self.pending_cfg_sig = None;
         }
-        if !sync_requested
-            && self.pending_cfg_sig.is_none()
-            && self.last_mtime_check.elapsed() < CFG_MTIME_CHECK_INTERVAL
-        {
+        if !sync_requested && self.pending_cfg_sig.is_none() {
             return;
         }
-        self.last_mtime_check = Instant::now();
         let Some(current_sig) = config_file_sig() else {
             if self
                 .pending_cfg_sig
@@ -2898,7 +2889,6 @@ impl Engine {
             let cfg_debounce_deadline = self
                 .pending_cfg_sig
                 .map(|(_, _, since)| since + CFG_RELOAD_DEBOUNCE);
-            let cfg_mtime_deadline = self.last_mtime_check + CFG_MTIME_CHECK_INTERVAL;
             if should_scan_processes(&cfg, tracked_work) {
                 let proc_exited = PROCESS_EXIT_PENDING.swap(false, Ordering::AcqRel);
                 let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
@@ -3070,8 +3060,6 @@ impl Engine {
                 if let Some(deadline) = cfg_debounce_deadline {
                     consider_wait(deadline.saturating_duration_since(Instant::now()));
                 }
-                consider_wait(cfg_mtime_deadline.saturating_duration_since(Instant::now()));
-
                 match wait_for {
                     Some(delay) => {
                         let clamped = delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT);
@@ -3083,17 +3071,21 @@ impl Engine {
                 }
             } else {
                 FG_HOOK_NEEDED.store(false, Ordering::Release);
-                let mut earliest_idle_deadline = cfg_mtime_deadline;
-                if let Some(a) = confirm_deadline {
-                    earliest_idle_deadline = earliest_idle_deadline.min(a);
-                }
+                let mut earliest_idle_deadline = confirm_deadline;
                 if let Some(b) = cfg_debounce_deadline {
-                    earliest_idle_deadline = earliest_idle_deadline.min(b);
+                    earliest_idle_deadline = Some(earliest_idle_deadline.map_or(b, |a| a.min(b)));
                 }
-                let rem = earliest_idle_deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(10));
-                wait_until_changed_or_timeout(&self.sh, observed_revision, rem);
+                match earliest_idle_deadline {
+                    Some(deadline) => {
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(10));
+                        wait_until_changed_or_timeout(&self.sh, observed_revision, rem);
+                    }
+                    None => {
+                        wait_until_changed(&self.sh, observed_revision);
+                    }
+                }
             }
         }
     }
