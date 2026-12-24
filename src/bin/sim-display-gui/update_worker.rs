@@ -142,7 +142,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
             if st.install_req.is_some() || st.check_now {
                 continue;
             }
-            let _ = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            drop(cvar.wait(st).unwrap_or_else(|e| e.into_inner()));
         }
     });
 }
