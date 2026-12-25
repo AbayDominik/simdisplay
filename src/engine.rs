@@ -49,11 +49,11 @@ static ON_IDLE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
 mod restore;
-use restore::{lock_display_seq, revert_locked};
 pub use restore::{
     discard_revert, has_unexpired_revert, has_valid_revert, mark_shutting_down, restore_now,
     revert, revert_and_wait, revert_on_shutdown, save_revert_for_cli, RestoreResult,
 };
+use restore::{lock_display_seq, revert_locked};
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
 
 fn log_display_warnings(sh: &SharedRef) {
