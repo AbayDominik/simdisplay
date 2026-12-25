@@ -36,7 +36,6 @@ pub enum IpcCmd {
     Revert,
     Isolate(Option<String>),
     Apply(String),
-    ConfirmProfile(String),
     ApplyWindow(String),
     Launch(String),
     EnableSurround(SurroundRule),
@@ -45,6 +44,7 @@ pub enum IpcCmd {
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -55,7 +55,11 @@ pub enum IpcRequest {
         #[serde(default)]
         since_cfg_rev: Option<u64>,
     },
-    ModifyConfig(Config),
+    ModifyConfig {
+        cfg: Config,
+        #[serde(default)]
+        base_rev: Option<u64>,
+    },
     SendCmd(IpcCmd),
     Log(String),
     CaptureWindowRect(String),
@@ -124,8 +128,6 @@ pub struct UiSnapshot {
     pub status: String,
     pub elevated: bool,
     pub tray_ok: bool,
-    #[serde(default)]
-    pub pending_confirm: Option<(String, u64)>,
     pub logs: Option<Vec<String>>,
     #[serde(default)]
     pub logs_incremental: bool,
@@ -151,16 +153,7 @@ fn build_snapshot(
     since_log_count: u64,
     since_cfg_rev: Option<u64>,
 ) -> UiSnapshot {
-    let (
-        cfg,
-        config_saved_revision,
-        status,
-        elevated,
-        pending_confirm,
-        logs,
-        logs_incremental,
-        log_count,
-    ) = {
+    let (cfg, config_saved_revision, status, elevated, logs, logs_incremental, log_count) = {
         let g = engine::lock(shared);
         let cfg = if since_cfg_rev == Some(g.config_saved_revision) {
             None
@@ -184,19 +177,11 @@ fn build_snapshot(
         } else {
             (None, false)
         };
-        let pending_confirm = g.pending_confirm.as_ref().map(|(name, deadline)| {
-            let secs = deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .max(1);
-            (name.clone(), secs)
-        });
         (
             cfg,
             g.config_saved_revision,
             g.status.clone(),
             g.elevated,
-            pending_confirm,
             logs,
             logs_incremental,
             g.log_count,
@@ -217,7 +202,6 @@ fn build_snapshot(
         status,
         elevated,
         tray_ok: tray_ok.load(Ordering::Acquire),
-        pending_confirm,
         logs,
         logs_incremental,
         log_count,
@@ -247,7 +231,24 @@ fn handle_ipc_request(
             since_log_count,
             since_cfg_rev,
         ))),
-        IpcRequest::ModifyConfig(mut new_cfg) => {
+        IpcRequest::ModifyConfig {
+            cfg: mut new_cfg,
+            base_rev,
+        } => {
+            let _save_guard = CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = {
+                let g = engine::lock(shared);
+                base_rev.is_some_and(|rev| rev != g.config_saved_revision)
+            };
+            if stale {
+                engine::log(
+                    shared,
+                    "ignored outdated GUI config save; reloaded newer config",
+                );
+                return IpcResponse::State(Box::new(build_snapshot(
+                    shared, tray_ok, updates, true, 0, None,
+                )));
+            }
             new_cfg.normalize();
             let arc_cfg = Arc::new(new_cfg);
             if let Err(e) = config::save(&arc_cfg) {
@@ -288,7 +289,6 @@ fn handle_ipc_request(
                 IpcCmd::Revert => Cmd::Revert,
                 IpcCmd::Isolate(path) => Cmd::Isolate(path),
                 IpcCmd::Apply(name) => Cmd::Apply(name),
-                IpcCmd::ConfirmProfile(name) => Cmd::ConfirmProfile(name),
                 IpcCmd::ApplyWindow(key) => Cmd::ApplyWindow(key),
                 IpcCmd::Launch(key) => Cmd::Launch(key),
                 IpcCmd::EnableSurround(sr) => Cmd::EnableSurround(sr),
@@ -691,7 +691,7 @@ pub struct IpcClientInner {
     wide_pipe: Vec<u16>,
     token: String,
     conn: Mutex<Option<BufReader<File>>>,
-    pub latest_cfg: Mutex<Config>,
+    pub latest_cfg: Mutex<(Config, u64)>,
     pub dirty: AtomicBool,
 }
 
@@ -703,7 +703,7 @@ pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
         wide_pipe,
         token,
         conn: Mutex::new(None),
-        latest_cfg: Mutex::new(Config::default()),
+        latest_cfg: Mutex::new((Config::default(), 0)),
         dirty: AtomicBool::new(false),
     })
 }
@@ -775,15 +775,22 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
 }
 
 pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
-    let mut next_cfg = ipc
+    let (mut next_cfg, base_rev) = ipc
         .latest_cfg
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     f(&mut next_cfg);
-    if let Some(IpcResponse::State(snap)) = ipc_call(ipc, &IpcRequest::ModifyConfig(next_cfg)) {
+    if let Some(IpcResponse::State(snap)) = ipc_call(
+        ipc,
+        &IpcRequest::ModifyConfig {
+            cfg: next_cfg,
+            base_rev: Some(base_rev),
+        },
+    ) {
         if let Some(cfg) = snap.cfg {
-            *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+            *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
+                (cfg, snap.config_saved_revision);
         }
     }
     ipc.dirty.store(true, Ordering::Release);

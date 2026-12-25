@@ -4,6 +4,29 @@ use crate::layout;
 pub use crate::layout::{MonitorState, Profile};
 use anyhow::{anyhow, bail, Context, Result};
 use std::mem::{size_of, zeroed};
+use std::sync::Mutex;
+
+static DISPLAY_OP_LOCK: Mutex<()> = Mutex::new(());
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn lock_display_op() -> std::sync::MutexGuard<'static, ()> {
+    DISPLAY_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn record_warning(msg: String) {
+    eprintln!("{msg}");
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if w.len() >= 32 {
+        w.remove(0);
+    }
+    w.push(msg);
+}
+
+/// Take any non-fatal display warnings (e.g. DPI scaling or HDR) recorded since the last call.
+pub fn drain_warnings() -> Vec<String> {
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *w)
+}
 use std::{
     thread,
     time::{Duration, Instant},
@@ -650,17 +673,39 @@ fn wait_for_hdr_states(pending: &[(LUID, u32, bool)]) {
 }
 
 pub fn set_hdr_for_all(enable: bool) -> Result<()> {
+    let _guard = lock_display_op();
     let (paths, _) = query_paths()?;
     let mut toggled = Vec::new();
+    let mut failures = Vec::new();
     for p in &paths {
         let (adapter, target_id) = (p.targetInfo.adapterId, p.targetInfo.id);
         if let Some((true, cur_enabled)) = get_hdr_info(adapter, target_id) {
-            if cur_enabled != enable && set_hdr_state_unchecked(adapter, target_id, enable) {
-                toggled.push((adapter, target_id, enable));
+            if cur_enabled != enable {
+                let label = names_for(p)
+                    .map(|(_, _, friendly)| friendly)
+                    .unwrap_or_else(|_| format!("target {target_id}"));
+                if set_hdr_state_unchecked(adapter, target_id, enable) {
+                    toggled.push((adapter, target_id, enable, label));
+                } else {
+                    failures.push(label);
+                }
             }
         }
     }
-    wait_for_hdr_states(&toggled);
+    let wait_targets: Vec<(LUID, u32, bool)> = toggled
+        .iter()
+        .map(|&(adapter, target_id, expected, _)| (adapter, target_id, expected))
+        .collect();
+    wait_for_hdr_states(&wait_targets);
+    for (adapter, target_id, expected, label) in toggled {
+        if get_hdr_state(adapter, target_id) != Some(expected) {
+            failures.push(label);
+        }
+    }
+    if !failures.is_empty() {
+        let action = if enable { "enable" } else { "disable" };
+        bail!("could not {action} HDR on: {}", failures.join(", "));
+    }
     Ok(())
 }
 
@@ -934,7 +979,7 @@ fn apply_inner(
     ignore_missing: bool,
     force_commit: bool,
     initial_active: Option<Vec<Active>>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let (mut wanted_monitors, mut primary_idx) =
         layout::normalize_primary_origin(&profile.monitors)?;
     let mut cur = match initial_active {
@@ -945,18 +990,22 @@ fn apply_inner(
         .iter()
         .any(Option::is_none)
     {
-        enable_all()?;
+        enable_all_unlocked()?;
         cur = enumerate()?;
     }
     let mut resolved = resolve_monitors(&cur, &wanted_monitors);
+    let mut missing = Vec::new();
     if ignore_missing && resolved.iter().any(Option::is_none) {
-        let present: Vec<MonitorState> = wanted_monitors
-            .iter()
-            .zip(resolved.iter())
-            .filter_map(|(t, slot)| slot.map(|_| t.clone()))
-            .collect();
+        let mut present = Vec::with_capacity(wanted_monitors.len());
+        for (t, slot) in wanted_monitors.iter().zip(resolved.iter()) {
+            if slot.is_some() {
+                present.push(t.clone());
+            } else {
+                missing.push(format!("{} ({})", t.name, t.device_path));
+            }
+        }
         if present.is_empty() {
-            return Ok(());
+            bail!("no saved monitors are active: {}", missing.join(", "));
         }
         let (norm, norm_primary) = layout::normalize_primary_origin(&present)?;
         wanted_monitors = norm;
@@ -1141,15 +1190,21 @@ fn apply_inner(
                 let m = &cur_after[mi];
                 if t.scale > 0 {
                     if let Err(e) = dpi::set_scale(m.adapter, m.source_id, t.scale) {
-                        eprintln!("DPI scale {}% failed for {}: {e:#}", t.scale, t.name);
+                        record_warning(format!(
+                            "DPI scale {}% failed for {}: {e:#}",
+                            t.scale, t.name
+                        ));
                     }
                 }
                 if let Some(want_hdr) = t.hdr {
                     if let Some((true, cur_hdr)) = get_hdr_info(m.target_adapter, m.target_id) {
-                        if cur_hdr != want_hdr
-                            && set_hdr_state_unchecked(m.target_adapter, m.target_id, want_hdr)
-                        {
-                            toggled_hdr.push((m.target_adapter, m.target_id, want_hdr));
+                        if cur_hdr != want_hdr {
+                            if set_hdr_state_unchecked(m.target_adapter, m.target_id, want_hdr) {
+                                toggled_hdr.push((m.target_adapter, m.target_id, want_hdr));
+                            } else {
+                                let action = if want_hdr { "enable" } else { "disable" };
+                                record_warning(format!("could not {action} HDR for {}", t.name));
+                            }
                         }
                     }
                 }
@@ -1157,18 +1212,18 @@ fn apply_inner(
         }
         wait_for_hdr_states(&toggled_hdr);
     }
-    Ok(())
+    Ok(missing)
 }
 
-fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
+fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec<String>)> {
     let before_active = enumerate()?;
     let before = capture_from_active(&before_active, true)?;
     let (normalized, _) = layout::normalize_primary_origin(&profile.monitors)?;
     if layout::same_layout(&before, &normalized) {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     }
     match apply_inner(profile, ignore_missing, false, Some(before_active)) {
-        Ok(()) => Ok(true),
+        Ok(missing) => Ok((true, missing)),
         Err(e) => {
             if let Err(rollback) = apply_inner(
                 &Profile {
@@ -1180,7 +1235,7 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
                 true,
                 None,
             ) {
-                let _ = enable_all();
+                let _ = enable_all_unlocked();
                 return Err(e.context(format!("rollback also failed: {rollback:#}")));
             }
             Err(e)
@@ -1191,16 +1246,25 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<bool> {
 /// Apply a profile. Returns Ok(false) if that layout was already active.
 /// If anything fails halfway, the previous layout is restored.
 pub fn apply(profile: &Profile) -> Result<bool> {
-    apply_with_mode(profile, false)
+    let _guard = lock_display_op();
+    apply_with_mode(profile, false).map(|(changed, _)| changed)
 }
 
 /// Apply a profile while ignoring any disconnected monitors, falling back to Extend on failure.
+/// Returns an error whenever the full layout could not be applied (including partial restores or
+/// Extend fallbacks) so callers retain recovery state.
 pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
+    let _guard = lock_display_op();
     match apply_with_mode(profile, true) {
-        Ok(changed) => Ok(changed),
+        Ok((changed, missing)) if missing.is_empty() => Ok(changed),
+        Ok((_, missing)) => Err(anyhow!(
+            "partially restored; missing monitor(s): {}",
+            missing.join(", ")
+        )),
         Err(e) => {
-            enable_all().map_err(|ext| e.context(format!("extend fallback failed: {ext:#}")))?;
-            Ok(true)
+            enable_all_unlocked()
+                .map_err(|ext| e.context(format!("extend fallback failed: {ext:#}")))?;
+            Err(anyhow!("{e:#}; fell back to Extend"))
         }
     }
 }
@@ -1393,6 +1457,7 @@ pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
 
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
 pub fn isolate(keep: &str) -> Result<()> {
+    let _guard = lock_display_op();
     let (mut paths, mut modes) = query_paths()?;
     let mut keep_idx = None;
     for (i, p) in paths.iter().enumerate() {
@@ -1486,6 +1551,11 @@ fn connected_target_count() -> usize {
 
 /// Switch all connected monitors back on (Windows "Extend").
 pub fn enable_all() -> Result<()> {
+    let _guard = lock_display_op();
+    enable_all_unlocked()
+}
+
+fn enable_all_unlocked() -> Result<()> {
     let before_count = enumerate().map(|v| v.len()).unwrap_or(0);
     let expected_count = connected_target_count().max(before_count).max(1);
     let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };

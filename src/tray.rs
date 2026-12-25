@@ -823,6 +823,8 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
 
         TRAY_HWND.store(0, Ordering::Relaxed);
         sys::close_ui_window();
+        engine::request_stop();
+        engine::notify_changed(&sh);
         if REVERT_ON_QUIT.load(Ordering::Acquire)
             && (engine::has_valid_revert()
                 || crate::nvapi::is_surround_active()

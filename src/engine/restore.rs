@@ -416,6 +416,7 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool
                 (false, true)
             };
             let mut apply_res = display::apply_best_effort(&rf.profile);
+            log_display_warnings(sh);
             if let Err(e) = &apply_res {
                 log(sh, format!("restore failed: {e:#} (revert.json kept)"));
             }
@@ -429,6 +430,7 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool
             };
             if scaling_outcome.restarted_adapter && !restarted_adapter {
                 apply_res = display::apply_best_effort(&rf.profile);
+                log_display_warnings(sh);
                 if let Err(e) = &apply_res {
                     log(
                         sh,

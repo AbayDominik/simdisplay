@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.2.9"
+#define AppVersion "1.3.0"
 #endif
 
 #define AppName "Sim Display"
@@ -125,8 +125,8 @@ begin
 
   PsExe := NewExe;
   StringChangeEx(PsExe, '''', '''''', True);
-  Command := '-NoProfile -NonInteractive -Command "if (Get-ScheduledTask -TaskName SimDisplay -ErrorAction SilentlyContinue) ' +
-    '{ Set-ScheduledTask -TaskName SimDisplay -Action (New-ScheduledTaskAction -Execute ''' + PsExe + ''' -Argument ''--tray'') }"';
+  Command := '-NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName SimDisplay -ErrorAction SilentlyContinue; ' +
+    'if ($t) { $s = $t.Settings; $s.Priority = 5; Set-ScheduledTask -TaskName SimDisplay -Action (New-ScheduledTaskAction -Execute ''' + PsExe + ''' -Argument ''--tray'') -Settings $s }"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Migrated := True;
 end;

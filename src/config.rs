@@ -261,6 +261,19 @@ impl Config {
     }
 }
 
+const LEGACY_DEFAULT_OVERLAY_EXCLUDE: &[&str] = &[
+    "gamebar.exe",
+    "gamebarftserver.exe",
+    "gameoverlayui.exe",
+    "nvidia overlay.exe",
+    "nvidia share.exe",
+    "rtss.exe",
+    "rtsshooksloader64.exe",
+    "simhubwpf.exe",
+    "msiafterburner.exe",
+    "discord.exe",
+];
+
 fn default_overlay_exclude() -> Vec<String> {
     [
         "gamebar.exe",
@@ -268,11 +281,6 @@ fn default_overlay_exclude() -> Vec<String> {
         "gameoverlayui.exe",
         "nvidia overlay.exe",
         "nvidia share.exe",
-        "rtss.exe",
-        "rtsshooksloader64.exe",
-        "simhubwpf.exe",
-        "msiafterburner.exe",
-        "discord.exe",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -664,6 +672,17 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
         changed = true;
     }
 
+    if config.overlay_exclude.len() == LEGACY_DEFAULT_OVERLAY_EXCLUDE.len()
+        && config
+            .overlay_exclude
+            .iter()
+            .zip(LEGACY_DEFAULT_OVERLAY_EXCLUDE.iter())
+            .all(|(entry, legacy)| entry.eq_ignore_ascii_case(legacy))
+    {
+        config.overlay_exclude = default_overlay_exclude();
+        changed = true;
+    }
+
     changed
 }
 
@@ -1010,6 +1029,37 @@ mod tests {
         assert_eq!(cfg.fullscreen.rules.len(), 1);
         assert_eq!(cfg.fullscreen.rules[0].exe, "lmu.exe");
         assert!(!cfg.fullscreen.rules[0].id.is_empty());
+    }
+
+    #[test]
+    fn overlay_exclude_defaults_and_legacy_migration() {
+        let defaults = default_overlay_exclude();
+        for app in [
+            "discord.exe",
+            "simhubwpf.exe",
+            "rtss.exe",
+            "rtsshooksloader64.exe",
+            "msiafterburner.exe",
+        ] {
+            assert!(!defaults.iter().any(|entry| entry.eq_ignore_ascii_case(app)));
+        }
+
+        let mut legacy_cfg = Config {
+            overlay_exclude: LEGACY_DEFAULT_OVERLAY_EXCLUDE
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ..Default::default()
+        };
+        assert!(legacy_cfg.normalize());
+        assert_eq!(legacy_cfg.overlay_exclude, defaults);
+
+        let mut custom_cfg = Config {
+            overlay_exclude: vec!["gamebar.exe".into(), "discord.exe".into()],
+            ..Default::default()
+        };
+        assert!(!custom_cfg.normalize());
+        assert_eq!(custom_cfg.overlay_exclude, ["gamebar.exe", "discord.exe"]);
     }
 
     #[test]

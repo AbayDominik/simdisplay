@@ -33,7 +33,6 @@ const TITLE_RECHECK_WINDOW: Duration = Duration::from_secs(3);
 const TITLE_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 const CFG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 const REVERT_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
-const PROFILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -55,6 +54,12 @@ pub use restore::{
     revert, revert_and_wait, revert_on_shutdown, save_revert_for_cli, RestoreResult,
 };
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
+
+fn log_display_warnings(sh: &SharedRef) {
+    for msg in display::drain_warnings() {
+        log(sh, msg);
+    }
+}
 
 fn bump_restore_generation() -> u64 {
     RESTORE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
@@ -91,8 +96,6 @@ pub fn request_config_sync(s: &SharedRef) {
 pub enum Cmd {
     /// Apply a saved profile now.
     Apply(String),
-    /// Confirm an unconfirmed profile so it is not reverted after 15 seconds.
-    ConfirmProfile(String),
     /// Restore the saved layout, or just switch every monitor on if nothing is saved.
     Revert,
     /// Switch the layout for this rule's id or exe and start its launch target.
@@ -175,7 +178,6 @@ pub struct Shared {
     pub status: String,
     pub cmds: VecDeque<Cmd>,
     pub elevated: bool,
-    pub pending_confirm: Option<(String, Instant)>,
     wake: Arc<Condvar>,
     wake_revision: u64,
     pub config_saved_revision: u64,
@@ -241,7 +243,6 @@ pub fn new_shared() -> SharedRef {
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
-        pending_confirm: None,
         wake: Arc::new(Condvar::new()),
         wake_revision: 0,
         config_saved_revision: 0,
@@ -590,6 +591,7 @@ struct AutoIso {
     proc_handle: Option<OwnedProcess>,
     exit_watcher: Option<ProcessExitWatcher>,
     away_since: Option<Instant>,
+    manually_reverted: bool,
 }
 
 struct Cand {
@@ -957,9 +959,7 @@ fn run_hook_command_with_wait(
         return;
     }
     let res = if is_batch_script {
-        let mut cmd_args = vec!["/C", program.as_str()];
-        cmd_args.extend(arg_refs);
-        sys::spawn_de_elevated("cmd.exe", &cmd_args, None, wait_timeout)
+        sys::spawn_batch_de_elevated(&program, &arg_refs, None, wait_timeout)
     } else {
         sys::spawn_de_elevated(&program, &arg_refs, None, wait_timeout)
     };
@@ -1073,7 +1073,6 @@ struct Engine {
     cand: Option<Cand>,
     pending: Option<Pending>,
     launching_rules: Vec<String>,
-    pending_confirm: Option<(String, Instant)>,
     names: HashMap<u32, (String, Instant)>,
     initial_fg_checked: bool,
     fg_recheck_until: Option<Instant>,
@@ -1198,7 +1197,6 @@ impl Engine {
             cand: None,
             pending: None,
             launching_rules: Vec::new(),
-            pending_confirm: None,
             names: HashMap::with_capacity(64),
             initial_fg_checked: false,
             fg_recheck_until: None,
@@ -1230,6 +1228,20 @@ impl Engine {
         Some(n)
     }
 
+    fn focus_rule_state(&self) -> Option<bool> {
+        if let Some(active) = &self.active {
+            return Some(
+                active.rule.restore_on_alt_tab
+                    && !active.rule.surround_enabled()
+                    && !active.manually_reverted,
+            );
+        }
+        if self.auto.as_ref().is_some_and(|au| au.manually_reverted) {
+            return Some(false);
+        }
+        None
+    }
+
     fn next_focus_countdown_deadline(&self, cfg: &Config) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         let mut consider = |t: Instant| {
@@ -1244,7 +1256,7 @@ impl Engine {
             consider(c.since + Duration::from_secs(cfg.fullscreen.delay_s as u64));
         }
         if let Some(au) = &self.auto {
-            if cfg.fullscreen.restore_on_alt_tab {
+            if !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab {
                 if let Some(away) = au.away_since {
                     consider(away + alt_tab_delay);
                 }
@@ -1314,7 +1326,6 @@ impl Engine {
                 }
                 if display_changed && a.entered {
                     if old_wants_revert {
-                        self.set_pending_confirm(None);
                         revert(&self.sh);
                     }
                     if !a.manually_reverted
@@ -1369,7 +1380,6 @@ impl Engine {
                     ),
                 );
                 if a.entered && a.rule.wants_revert() {
-                    self.set_pending_confirm(None);
                     revert(&self.sh);
                 }
                 set_status(&self.sh, "idle");
@@ -1384,7 +1394,6 @@ impl Engine {
                         format!("pending rule for {} was removed", removed.rule.exe),
                     );
                     if removed.rule.wants_revert() && self.active.is_none() {
-                        self.set_pending_confirm(None);
                         revert(&self.sh);
                     }
                     if self.active.is_none() {
@@ -1507,13 +1516,11 @@ impl Engine {
         log(&self.sh, "reloaded config.json after external change");
     }
 
-    fn set_pending_confirm(&mut self, value: Option<(String, Instant)>) {
-        self.pending_confirm = value.clone();
-        lock(&self.sh).pending_confirm = value;
-    }
-
     /// Switch to the game layout: save the current one, apply the profile, HDR, and monitor isolation.
     fn enter(&mut self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
+        if ENGINE_STOP.load(Ordering::Acquire) {
+            return false;
+        }
         let sh = self.sh.clone();
         let created_revert = if rule.wants_revert() {
             match save_revert_detailed(&sh) {
@@ -1524,8 +1531,6 @@ impl Engine {
         } else {
             false
         };
-        self.set_pending_confirm(None);
-        let mut unconfirmed = false;
         let mut layout_changed = false;
         if let Some(sr) = rule.surround.as_ref().filter(|s| s.enabled) {
             match display::gdi_names_for_device_paths(&sr.monitors).and_then(|gdi| {
@@ -1559,22 +1564,25 @@ impl Engine {
         }
         if !rule.profile.is_empty() {
             match profiles.get(&rule.profile) {
-                Some(p) => match display::apply(p) {
-                    Ok(true) => {
-                        bump_restore_generation();
-                        layout_changed = true;
-                        unconfirmed = !p.confirmed;
-                        log(&sh, format!("applied '{}'", rule.profile));
-                    }
-                    Ok(false) => log(&sh, format!("'{}' was already active", rule.profile)),
-                    Err(e) => {
-                        if created_revert {
-                            remove_revert_file();
+                Some(p) => {
+                    let res = display::apply(p);
+                    log_display_warnings(&sh);
+                    match res {
+                        Ok(true) => {
+                            bump_restore_generation();
+                            layout_changed = true;
+                            log(&sh, format!("applied '{}'", rule.profile));
                         }
-                        log(&sh, format!("apply failed: {e:#}"));
-                        return false;
+                        Ok(false) => log(&sh, format!("'{}' was already active", rule.profile)),
+                        Err(e) => {
+                            if created_revert {
+                                remove_revert_file();
+                            }
+                            log(&sh, format!("apply failed: {e:#}"));
+                            return false;
+                        }
                     }
-                },
+                }
                 None => {
                     if created_revert {
                         remove_revert_file();
@@ -1593,7 +1601,6 @@ impl Engine {
         if rule.isolate {
             if !isolate_keep(&sh, rule.keep_monitor.clone()) {
                 if rule.wants_revert() {
-                    self.set_pending_confirm(None);
                     revert(&sh);
                 }
                 return false;
@@ -1604,22 +1611,13 @@ impl Engine {
         if created_revert && !layout_changed {
             remove_revert_file();
         }
-        if unconfirmed {
-            self.set_pending_confirm(Some((
-                rule.profile.clone(),
-                Instant::now() + PROFILE_CONFIRM_TIMEOUT,
-            )));
-            log(
-                &sh,
-                "profile unconfirmed - reverting in 15 s unless confirmed",
-            );
-        }
         true
     }
 
     fn leave_auto(&mut self) {
-        self.set_pending_confirm(None);
-        revert(&self.sh);
+        if self.auto.as_ref().is_some_and(|au| !au.manually_reverted) {
+            revert(&self.sh);
+        }
         self.auto = None;
         self.cand = None;
         set_status(&self.sh, "idle");
@@ -1630,7 +1628,7 @@ impl Engine {
             .active
             .as_ref()
             .is_some_and(|a| a.entered && a.rule.wants_revert())
-            || self.auto.is_some()
+            || self.auto.as_ref().is_some_and(|au| !au.manually_reverted)
             || self.pending.as_ref().is_some_and(|p| p.rule.wants_revert());
         self.active = None;
         self.auto = None;
@@ -1640,7 +1638,6 @@ impl Engine {
         self.fg_recheck_until = None;
         self.last_fg_recheck = None;
         if should_revert {
-            self.set_pending_confirm(None);
             revert(&self.sh);
         }
         set_status(&self.sh, "idle");
@@ -1664,7 +1661,6 @@ impl Engine {
                                 &self.sh,
                                 "found a saved layout from a previous session, restoring",
                             );
-                            self.set_pending_confirm(None);
                             revert(&self.sh);
                         }
                     }
@@ -1696,7 +1692,6 @@ impl Engine {
                     &self.sh,
                     "found an NVIDIA scaling recovery snapshot from a previous session",
                 );
-                self.set_pending_confirm(None);
                 revert(&self.sh);
             }
             Err(e) => log(
@@ -1810,7 +1805,6 @@ impl Engine {
             Err(e) => {
                 log(&sh, format!("launch failed: {e:#}"));
                 if rule.wants_revert() {
-                    self.set_pending_confirm(None);
                     revert(&sh);
                 }
             }
@@ -1824,98 +1818,25 @@ impl Engine {
         match c {
             Cmd::Apply(name) => match cfg.profiles.get(&name) {
                 Some(p) => {
-                    let had_unconfirmed = self.pending_confirm.is_some();
-                    let created_revert = if !p.confirmed && !has_valid_revert() {
-                        matches!(save_revert_detailed(&sh), SaveRevertResult::Created)
-                    } else {
-                        false
-                    };
                     log(&sh, format!("applying '{name}'..."));
-                    match display::apply(p) {
+                    let res = display::apply(p);
+                    log_display_warnings(&sh);
+                    match res {
                         Ok(true) => {
                             bump_restore_generation();
                             log(&sh, format!("applied '{name}'"));
-                            if !p.confirmed {
-                                self.set_pending_confirm(Some((
-                                    name.clone(),
-                                    Instant::now() + PROFILE_CONFIRM_TIMEOUT,
-                                )));
-                                log(
-                                    &sh,
-                                    "profile unconfirmed - reverting in 15 s unless confirmed",
-                                );
-                            } else {
-                                if had_unconfirmed
-                                    && self.active.is_none()
-                                    && self.auto.is_none()
-                                    && self.pending.is_none()
-                                {
-                                    remove_revert_file();
-                                }
-                                self.set_pending_confirm(None);
-                            }
                         }
                         Ok(false) => {
-                            if created_revert {
-                                remove_revert_file();
-                            }
-                            if p.confirmed {
-                                if had_unconfirmed
-                                    && self.active.is_none()
-                                    && self.auto.is_none()
-                                    && self.pending.is_none()
-                                {
-                                    remove_revert_file();
-                                }
-                                self.set_pending_confirm(None);
-                            }
                             log(&sh, format!("'{name}' was already active"));
                         }
                         Err(e) => {
-                            if created_revert {
-                                remove_revert_file();
-                            }
                             log(&sh, format!("apply failed: {e:#}"));
                         }
                     }
                 }
                 None => log(&sh, format!("no profile '{name}'")),
             },
-            Cmd::ConfirmProfile(name) => {
-                let mut candidate_cfg = (*self.cfg).clone();
-                let Some(p) = candidate_cfg.profiles.get_mut(&name) else {
-                    log(&sh, format!("no profile '{name}'"));
-                    return;
-                };
-                p.confirmed = true;
-                if let Err(e) = config::save(&candidate_cfg) {
-                    log(&sh, format!("could not save confirmed profile: {e:#}"));
-                    return;
-                }
-                let arc_cfg = Arc::new(candidate_cfg);
-                {
-                    let mut g = lock(&sh);
-                    g.cfg = Arc::clone(&arc_cfg);
-                    g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
-                    self.observed_saved_rev = g.config_saved_revision;
-                    self.observed_cfg_rev = g.wake_revision;
-                }
-                self.cfg = arc_cfg;
-                self.last_cfg_sig = config_file_sig();
-                if self
-                    .pending_confirm
-                    .as_ref()
-                    .is_some_and(|(prof, _)| prof == &name)
-                {
-                    self.set_pending_confirm(None);
-                }
-                if self.active.is_none() && self.auto.is_none() && self.pending.is_none() {
-                    remove_revert_file();
-                }
-                log(&sh, format!("confirmed '{name}'"));
-            }
             Cmd::Revert => {
-                self.set_pending_confirm(None);
                 if has_valid_revert()
                     || crate::nvapi::is_surround_active()
                     || crate::nvapi::has_scaling_config_snapshot()
@@ -1928,9 +1849,41 @@ impl Engine {
                         Err(e) => log(&sh, format!("failed: {e:#}")),
                     }
                 }
-                self.auto = None;
+                if self.auto.is_none() && self.active.is_none() && self.pending.is_none() {
+                    if let Some(c) = self.cand.take() {
+                        let proc_handle = OwnedProcess::open(c.pid);
+                        let exit_watcher = proc_handle
+                            .as_ref()
+                            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
+                        self.auto = Some(AutoIso {
+                            exe_utf16_lower: encode_lower_utf16(&c.exe),
+                            exe: c.exe,
+                            pid: c.pid,
+                            proc_handle,
+                            exit_watcher,
+                            away_since: None,
+                            manually_reverted: true,
+                        });
+                    }
+                }
                 self.cand = None;
-                self.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                if let Some(au) = &mut self.auto {
+                    au.manually_reverted = true;
+                    au.away_since = None;
+                    log(
+                        &sh,
+                        format!(
+                            "automatic display changes for {} paused until it exits",
+                            au.exe
+                        ),
+                    );
+                }
+                self.retry_after =
+                    if self.active.is_none() && self.pending.is_none() && self.auto.is_none() {
+                        Some(Instant::now() + Duration::from_secs(30))
+                    } else {
+                        None
+                    };
                 if let Some(pending) = &mut self.pending {
                     pending.manually_reverted = true;
                     log(
@@ -1955,6 +1908,8 @@ impl Engine {
                     set_status(&sh, format!("{} paused", a.exe));
                 } else if let Some(pending) = &self.pending {
                     set_status(&sh, format!("{} paused", pending.rule.exe));
+                } else if let Some(au) = &self.auto {
+                    set_status(&sh, format!("{} paused", au.exe));
                 } else {
                     set_status(&sh, "idle");
                 }
@@ -1973,7 +1928,6 @@ impl Engine {
                         remove_revert_file();
                     }
                 } else {
-                    self.set_pending_confirm(None);
                     bump_restore_generation();
                 }
             }
@@ -2163,7 +2117,6 @@ impl Engine {
                     )
                 }) {
                     Ok(()) => {
-                        self.set_pending_confirm(None);
                         bump_restore_generation();
                         log(&sh, "NVIDIA Surround enabled");
                         set_status(&sh, "NVIDIA Surround active");
@@ -2177,7 +2130,6 @@ impl Engine {
                 }
             }
             Cmd::DisableSurround => {
-                self.set_pending_confirm(None);
                 revert(&sh);
                 self.auto = None;
                 self.cand = None;
@@ -2345,7 +2297,6 @@ impl Engine {
                 log(&sh, format!("{} did not start in time", p.rule.exe));
                 self.pending = None;
                 if wants && self.active.is_none() {
-                    self.set_pending_confirm(None);
                     revert(&sh);
                 }
                 if self.active.is_none() {
@@ -2395,7 +2346,6 @@ impl Engine {
                 }
                 log(&sh, format!("{} exited", a.exe));
                 if a.entered && a.rule.wants_revert() {
-                    self.set_pending_confirm(None);
                     revert_with_hook(&sh, a.rule.post_exit.as_deref());
                 } else {
                     run_hook_command(&sh, "post-exit", a.rule.post_exit.as_deref());
@@ -2485,36 +2435,42 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            let watcher_signaled = au
-                .exit_watcher
-                .as_ref()
-                .is_some_and(ProcessExitWatcher::has_exited);
-            let same_instance_alive = !watcher_signaled
-                && au.proc_handle.as_ref().map_or_else(
-                    || pid_is_alive_with_exe(au.pid, Some(&au.exe_utf16_lower)),
-                    OwnedProcess::is_alive,
-                );
-            if !same_instance_alive {
-                let replacement = find_pids_for_exe_utf16(&au.exe_utf16_lower, au.pid)
-                    .ok()
-                    .and_then(|pids| {
-                        pids.into_iter()
-                            .find(|&pid| window::capture_window_rect(pid).is_some())
-                    });
-                if let Some(new_pid) = replacement {
-                    au.pid = new_pid;
-                    au.proc_handle = OwnedProcess::open(new_pid);
-                    au.exit_watcher = au
-                        .proc_handle
-                        .as_ref()
-                        .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
-                    self.auto = Some(au);
-                } else {
-                    log(&sh, "fullscreen game closed");
-                    self.leave_auto();
-                }
+            if au.manually_reverted && !cfg.fullscreen.enabled {
+                self.cand = None;
+                set_status(&sh, "idle");
             } else {
-                self.auto = Some(au);
+                let watcher_signaled = au
+                    .exit_watcher
+                    .as_ref()
+                    .is_some_and(ProcessExitWatcher::has_exited);
+                let same_instance_alive = !watcher_signaled
+                    && au.proc_handle.as_ref().map_or_else(
+                        || pid_is_alive_with_exe(au.pid, Some(&au.exe_utf16_lower)),
+                        OwnedProcess::is_alive,
+                    );
+                if !same_instance_alive {
+                    let replacement = find_pids_for_exe_utf16(&au.exe_utf16_lower, au.pid)
+                        .ok()
+                        .and_then(|pids| {
+                            pids.into_iter()
+                                .find(|&pid| window::capture_window_rect(pid).is_some())
+                        });
+                    if let Some(new_pid) = replacement {
+                        au.pid = new_pid;
+                        au.proc_handle = OwnedProcess::open(new_pid);
+                        au.exit_watcher = au
+                            .proc_handle
+                            .as_ref()
+                            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
+                        self.auto = Some(au);
+                    } else {
+                        log(&sh, "fullscreen game closed");
+                        self.auto = Some(au);
+                        self.leave_auto();
+                    }
+                } else {
+                    self.auto = Some(au);
+                }
             }
         }
 
@@ -2579,6 +2535,8 @@ impl Engine {
                         })
                     };
                     if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
+                        a.focus_state = a.entered;
+                        a.focus_since = now;
                         self.active = Some(a);
                         return;
                     }
@@ -2654,7 +2612,6 @@ impl Engine {
                 }
             }
             if revert_needed {
-                self.set_pending_confirm(None);
                 revert(&sh);
             }
             self.active = Some(a);
@@ -2673,7 +2630,7 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            if cfg.fullscreen.restore_on_alt_tab {
+            if !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab {
                 match fg {
                     Some((hwnd, fpid)) => {
                         let same_exe = if fpid == au.pid {
@@ -2683,6 +2640,7 @@ impl Engine {
                                 .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe))
                         };
                         if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
+                            au.away_since = None;
                             self.auto = Some(au);
                             return;
                         }
@@ -2763,6 +2721,9 @@ impl Engine {
     }
 
     fn engage_auto(&mut self, cfg: &Config, c: Cand) {
+        if ENGINE_STOP.load(Ordering::Acquire) {
+            return;
+        }
         let sh = self.sh.clone();
         match display::enumerate() {
             Ok(monitors) if monitors.len() < 2 => {
@@ -2811,7 +2772,6 @@ impl Engine {
         }
         match display::isolate(&keep) {
             Ok(()) => {
-                self.set_pending_confirm(None);
                 bump_restore_generation();
                 set_status(&sh, format!("fullscreen: {}", c.exe));
                 let proc_handle = OwnedProcess::open(c.pid);
@@ -2825,11 +2785,11 @@ impl Engine {
                     proc_handle,
                     exit_watcher,
                     away_since: None,
+                    manually_reverted: false,
                 });
             }
             Err(e) => {
                 log(&sh, format!("could not switch monitors off: {e:#}"));
-                self.set_pending_confirm(None);
                 revert(&sh);
                 self.retry_after = Some(Instant::now() + Duration::from_secs(60));
             }
@@ -2844,39 +2804,6 @@ impl Engine {
             if ENGINE_STOP.load(Ordering::Acquire) {
                 break;
             }
-            if let Some((prof_name, deadline)) = self.pending_confirm.clone() {
-                if Instant::now() >= deadline {
-                    self.set_pending_confirm(None);
-                    if self
-                        .cfg
-                        .profiles
-                        .get(&prof_name)
-                        .is_some_and(|p| !p.confirmed)
-                    {
-                        log(
-                            &self.sh,
-                            "profile confirmation timed out - reverting layout",
-                        );
-                        revert(&self.sh);
-                        self.auto = None;
-                        self.cand = None;
-                        if let Some(a) = &mut self.active {
-                            a.entered = false;
-                            a.launch_grace_until = None;
-                            let status = if a.manually_reverted {
-                                format!("{} paused", a.exe)
-                            } else if a.rule.restore_on_alt_tab {
-                                format!("waiting for {} focus", a.exe)
-                            } else {
-                                format!("{} (profile timed out)", a.exe)
-                            };
-                            set_status(&self.sh, status);
-                        } else if self.pending.is_none() {
-                            set_status(&self.sh, "idle");
-                        }
-                    }
-                }
-            }
             let observed_revision = self.observed_cfg_rev;
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
@@ -2886,7 +2813,6 @@ impl Engine {
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
             let cfg = Arc::clone(&self.cfg);
-            let confirm_deadline = self.pending_confirm.as_ref().map(|(_, d)| *d);
             let cfg_debounce_deadline = self
                 .pending_cfg_sig
                 .map(|(_, _, since)| since + CFG_RELOAD_DEBOUNCE);
@@ -2952,14 +2878,10 @@ impl Engine {
                     self.last_scan = Some(Instant::now());
                 }
 
-                let active_rule_restores_on_alt_tab = self.active.as_ref().map(|active| {
-                    active.rule.restore_on_alt_tab
-                        && !active.rule.surround_enabled()
-                        && !active.manually_reverted
-                });
+                let focus_rule_state = self.focus_rule_state();
                 let want_focus = should_poll_focus(
                     &cfg,
-                    active_rule_restores_on_alt_tab,
+                    focus_rule_state,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
@@ -2969,7 +2891,7 @@ impl Engine {
                 FG_HOOK_NEEDED.store(fg_needed, Ordering::Release);
                 let focus_interval = focus_poll_interval(
                     &cfg,
-                    active_rule_restores_on_alt_tab,
+                    focus_rule_state,
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
@@ -3036,11 +2958,7 @@ impl Engine {
                 }
                 if let Some(f_interval) = focus_poll_interval(
                     &cfg,
-                    self.active.as_ref().map(|active| {
-                        active.rule.restore_on_alt_tab
-                            && !active.rule.surround_enabled()
-                            && !active.manually_reverted
-                    }),
+                    self.focus_rule_state(),
                     self.pending.is_some(),
                     self.auto.is_some(),
                 ) {
@@ -3054,9 +2972,6 @@ impl Engine {
                     if retry > now {
                         consider_wait(retry.duration_since(now));
                     }
-                }
-                if let Some((_, deadline)) = &self.pending_confirm {
-                    consider_wait(deadline.saturating_duration_since(Instant::now()));
                 }
                 if let Some(deadline) = cfg_debounce_deadline {
                     consider_wait(deadline.saturating_duration_since(Instant::now()));
@@ -3072,10 +2987,7 @@ impl Engine {
                 }
             } else {
                 FG_HOOK_NEEDED.store(false, Ordering::Release);
-                let mut earliest_idle_deadline = confirm_deadline;
-                if let Some(b) = cfg_debounce_deadline {
-                    earliest_idle_deadline = Some(earliest_idle_deadline.map_or(b, |a| a.min(b)));
-                }
+                let earliest_idle_deadline = cfg_debounce_deadline;
                 match earliest_idle_deadline {
                     Some(deadline) => {
                         let rem = deadline

@@ -896,7 +896,16 @@ impl App {
                                             if let Some(index) = edit_rule_index {
                                                 if let Some(existing) = c.rules.get_mut(index) {
                                                     let enabled = existing.enabled;
-                                                    *existing = Rule { enabled, ..rule };
+                                                    let prev_monitors = existing
+                                                        .surround
+                                                        .as_mut()
+                                                        .map(|sr| std::mem::take(&mut sr.monitors))
+                                                        .unwrap_or_default();
+                                                    let mut next = Rule { enabled, ..rule };
+                                                    if let Some(new_sr) = next.surround.as_mut() {
+                                                        new_sr.monitors = prev_monitors;
+                                                    }
+                                                    *existing = next;
                                                 }
                                             } else {
                                                 c.rules.push(rule);

@@ -126,6 +126,12 @@ struct App {
     hotkey_draft: String,
     last_synced_hotkey: String,
     hotkey_error: Option<&'static str>,
+    draft_poll_ms: Option<u64>,
+    draft_alt_tab_delay_s: Option<u32>,
+    draft_launch_timeout_s: Option<u64>,
+    draft_poll_ms: Option<u64>,
+    draft_alt_tab_delay_s: Option<u32>,
+    draft_launch_timeout_s: Option<u64>,
     // forms
     cap_name: String,
     sim_name: String,
@@ -142,7 +148,6 @@ struct App {
     update_available_version: Option<String>,
     update_status: Option<String>,
     just_updated_version: Option<String>,
-    pending_confirm: Option<(String, u64)>,
     rule_id: String,
     rule_exe: String,
     rule_picked_path: Option<String>,
@@ -266,7 +271,8 @@ impl App {
         let initial_cfg = initial.cfg.unwrap_or_default();
         let hotkey_draft = initial_cfg.restore_hotkey.clone();
         let last_synced_hotkey = hotkey_draft.clone();
-        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) = initial_cfg.clone();
+        *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
+            (initial_cfg.clone(), initial.config_saved_revision);
         App {
             ipc_failures: 0,
             last_sync: Instant::now(),
@@ -295,6 +301,12 @@ impl App {
             hotkey_draft,
             last_synced_hotkey,
             hotkey_error: None,
+            draft_poll_ms: None,
+            draft_alt_tab_delay_s: None,
+            draft_launch_timeout_s: None,
+            draft_poll_ms: None,
+            draft_alt_tab_delay_s: None,
+            draft_launch_timeout_s: None,
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
             sim_hz: 300,
@@ -310,7 +322,6 @@ impl App {
             update_available_version: initial.update_available_version,
             update_status: initial.update_status,
             just_updated_version,
-            pending_confirm: initial.pending_confirm,
             rule_id: String::new(),
             rule_exe: String::new(),
             rule_picked_path: None,
@@ -354,7 +365,6 @@ impl App {
     fn apply_snapshot(&mut self, snap: UiSnapshot) {
         self.tray_ok = snap.tray_ok;
         self.elevated = snap.elevated;
-        self.pending_confirm = snap.pending_confirm;
         if let Some(cfg) = snap.cfg {
             if snap.config_saved_revision != self.cached_cfg_rev {
                 if cfg.restore_hotkey != self.last_synced_hotkey
@@ -369,7 +379,7 @@ impl App {
                     .ipc
                     .latest_cfg
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = cfg;
+                    .unwrap_or_else(|e| e.into_inner()) = (cfg, snap.config_saved_revision);
             }
         }
         if self.cached_status != snap.status {
@@ -533,9 +543,40 @@ impl App {
     }
 }
 
+impl App {
+    fn flush_settings_drafts(&mut self) {
+        let poll = self
+            .draft_poll_ms
+            .take()
+            .filter(|&v| v != self.cached_cfg.poll_ms);
+        let alt = self
+            .draft_alt_tab_delay_s
+            .take()
+            .filter(|&v| v != self.cached_cfg.alt_tab_delay_s);
+        let launch = self
+            .draft_launch_timeout_s
+            .take()
+            .filter(|&v| v != self.cached_cfg.launch_timeout_s);
+        if poll.is_some() || alt.is_some() || launch.is_some() {
+            modify(&self.ipc, move |c| {
+                if let Some(v) = poll {
+                    c.poll_ms = v;
+                }
+                if let Some(v) = alt {
+                    c.alt_tab_delay_s = v;
+                }
+                if let Some(v) = launch {
+                    c.launch_timeout_s = v;
+                }
+            });
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.flush_settings_drafts();
             if !self.tray_ok {
                 let _ = ipc_call(&self.ipc, &IpcRequest::Quit);
             }
@@ -603,7 +644,7 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         let repaint_after = if self.scaling_restore_task_setup_pending {
             Duration::from_millis(1500)
-        } else if self.pending_confirm.is_some() || self.ipc_failures > 0 {
+        } else if self.ipc_failures > 0 {
             Duration::from_secs(1)
         } else {
             idle_repaint_interval(focused)
@@ -623,12 +664,7 @@ impl eframe::App for App {
             self.last_page = self.page;
         }
         let dirty = self.ipc.dirty.swap(false, Ordering::AcqRel);
-        if dirty
-            || page_changed
-            || self.last_sync.elapsed() >= SYNC_MIN_INTERVAL
-            || (self.pending_confirm.is_some()
-                && self.last_sync.elapsed() >= Duration::from_millis(250))
-        {
+        if dirty || page_changed || self.last_sync.elapsed() >= SYNC_MIN_INTERVAL {
             self.sync_from_daemon();
         }
     }
@@ -772,36 +808,6 @@ impl eframe::App for App {
                             egui::Color32::from_rgb(250, 175, 145),
                             i18n::text(language, "Reconnecting to background engine..."),
                         );
-                    });
-            }
-            if let Some((prof_name, secs_left)) = self.pending_confirm.clone() {
-                egui::Frame::group(ui.style())
-                    .fill(egui::Color32::from_rgb(60, 48, 22))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(235, 185, 78),
-                    ))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(250, 212, 120),
-                                format!(
-                                    "{} '{}' ({}s)",
-                                    i18n::text(
-                                        language,
-                                        "Profile unconfirmed — confirm to keep this layout:"
-                                    ),
-                                    prof_name,
-                                    secs_left
-                                ),
-                            );
-                            if ui.button(i18n::text(language, "Confirm layout")).clicked() {
-                                send_cmd(&ipc, IpcCmd::ConfirmProfile(prof_name));
-                            }
-                            if ui.button(i18n::text(language, "Revert now")).clicked() {
-                                send_cmd(&ipc, IpcCmd::Revert);
-                            }
-                        });
                     });
             }
             if let Some(ver) = self.just_updated_version.clone() {

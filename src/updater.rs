@@ -723,6 +723,8 @@ function Invoke-WithRetry([scriptblock]$action) {
 $targetExe = $env:UPD_EXE
 $targetFlag = $env:UPD_FLAG
 $stageDir = $env:UPD_STAGE
+$backupDir = $env:UPD_BACKUP
+$rollbackOk = $true
 $updateSuccess = $false
 $updateMessage = 'The portable update did not complete.'
 try {
@@ -753,25 +755,39 @@ try {
     }
     Expand-Archive -Force -LiteralPath $env:UPD_FILE -DestinationPath $env:UPD_EXT
     New-Item -ItemType Directory -Path $env:UPD_BACKUP -Force | Out-Null
-    $files = @('sim-display-gui.exe', 'sim-display.exe', 'README.md', 'LICENSE')
-    foreach ($f in $files) {
-        $src = Join-Path $env:UPD_DEST $f
-        if (Test-Path -LiteralPath $src) {
-            $dst = Join-Path $env:UPD_BACKUP $f
-            Invoke-WithRetry { Move-Item -LiteralPath $src -Destination $dst -Force }
-        }
+    $items = @(Get-ChildItem -LiteralPath $env:UPD_EXT)
+    if ($items.Count -eq 0) {
+        throw 'Portable update archive was empty.'
     }
+    $files = @($items | ForEach-Object { $_.Name })
     try {
-        Get-ChildItem -LiteralPath $env:UPD_EXT | ForEach-Object {
-            $itemPath = $_.FullName
+        foreach ($f in $files) {
+            $src = Join-Path $env:UPD_DEST $f
+            if (Test-Path -LiteralPath $src) {
+                $dst = Join-Path $env:UPD_BACKUP $f
+                Invoke-WithRetry { Move-Item -LiteralPath $src -Destination $dst -Force }
+            }
+        }
+        foreach ($item in $items) {
+            $itemPath = $item.FullName
             Invoke-WithRetry { Copy-Item -LiteralPath $itemPath -Destination $env:UPD_DEST -Recurse -Force }
         }
     } catch {
-        Log-Msg "Portable copy failed, rolling back: $_"
-        foreach ($f in $files) {
+        Log-Msg "Portable update step failed, rolling back: $_"
+        for ($i = $files.Count - 1; $i -ge 0; $i--) {
+            $f = $files[$i]
             $bak = Join-Path $env:UPD_BACKUP $f
             if (Test-Path -LiteralPath $bak) {
-                Move-Item -LiteralPath $bak -Destination (Join-Path $env:UPD_DEST $f) -Force -ErrorAction SilentlyContinue
+                $dst = Join-Path $env:UPD_DEST $f
+                try {
+                    if ((Test-Path -LiteralPath $dst) -and (Get-Item -LiteralPath $bak).PSIsContainer) {
+                        Invoke-WithRetry { Remove-Item -LiteralPath $dst -Recurse -Force }
+                    }
+                    Invoke-WithRetry { Move-Item -LiteralPath $bak -Destination $dst -Force }
+                } catch {
+                    $rollbackOk = $false
+                    Log-Msg "Rollback failed for $f (backup kept at $bak): $_"
+                }
             }
         }
         throw
@@ -804,11 +820,15 @@ try {
         Log-Msg "Relaunch failed: $_"
     }
     Start-Sleep -Milliseconds 500
-    try {
-        if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
-            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    } catch {}
+    if ($updateSuccess -or $rollbackOk) {
+        try {
+            if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    } else {
+        Log-Msg "Keeping backup directory after incomplete rollback: $backupDir"
+    }
 }
 "#;
         std::fs::write(&ps1, script)?;

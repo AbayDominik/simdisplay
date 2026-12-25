@@ -1,3 +1,24 @@
+## [1.3.0] - 2026-12-25
+
+### Fixes
+- Kept `revert.json` when display restore is incomplete (missing monitors or fallback to Extend) instead of treating a partial restore as fully successful.
+- Made emergency restore (`Cmd::Revert`) pause fullscreen automation until the active game process exits rather than only 30 seconds.
+- Trimmed default overlay exclusions to 5 overlay-only executables (removing `discord.exe`, `simhubwpf.exe`, `rtss.exe`, `rtsshooksloader64.exe`, and `msiafterburner.exe`) with automatic migration for existing configs using the legacy default list.
+- Fixed a ~1 ms CPU busy wake loop in `fg_tick()` when Alt-Tabbing to an ignored overlay before the restore delay expires.
+- Serialized display operations with `DISPLAY_OP_LOCK` so shutdown recovery cannot race an active engine apply, and stopped the engine before tray quit recovery.
+- Surfaced DPI scaling and HDR toggle errors to the activity log instead of silently dropping them or writing only to stderr.
+- Removed the unreachable 15 s profile confirmation flow.
+- De-elevated `.bat`/`.cmd` hooks, URLs (such as `steam://`), and `.lnk` launches when running as administrator, and fixed `cmd /C` quoting for batch paths with spaces plus quoted arguments.
+- Blocked automatic updates while a non-rule fullscreen game is active.
+- Preserved Surround monitor order when editing an existing Surround rule.
+- Added revision checking (`base_rev`) and a save lock to `ModifyConfig` so the GUI cannot overwrite newer config revisions.
+- Used `SWP_ASYNCWINDOWPOS` on `SetWindowPos` calls so hung game windows are less likely to freeze the engine.
+- Hardened portable ZIP updates: derive backup/rollback targets dynamically from the archive (rejecting empty archives), wrap backup moves and copies in a shared rollback block, handle directory rollbacks safely, and preserve the backup directory if rollback fails.
+- Bumped `SCALING_RESTORE_TASK_PROTOCOL` from `7` to `8` so existing installations refresh the elevated scaling helper (including v1.2.8's `3010` retry). Users with the helper enabled will be prompted to click **Set up once** once after updating.
+- Set admin autostart scheduled task priority to Normal (`<Priority>5</Priority>`) in both `set_startup()` and installer migration instead of Task Scheduler's default Below Normal (`7`).
+- Fixed `patch_edid_for_timing()` to patch matching resolution+Hz DTDs in base block `0` as well as extension blocks, recomputing each modified block's checksum once.
+- Deferred Settings numeric `DragValue` saves (`poll_ms`, `alt_tab_delay_s`, `launch_timeout_s`) until drag release or blur using a shared helper without optimistic `cached_cfg` mutation, and coalesced/flushed any pending edits on window close.
+
 ## [1.2.9] - 2026-12-24
 
 - Removed the 30 s `config.json` polling timer; config updates remain immediate via GUI IPC and CLI `notify_tray_sync()`, allowing the idle engine to block indefinitely with zero wakeups.

@@ -371,9 +371,9 @@ pub fn check_surround_timing_compatibility(
     }
 }
 
-/// Patch `target_blocks` so its CTA-861 extension block advertises the exact `ref_timing`
-/// (preserving physical image size bytes, Base Block native resolution, Range Limits/VRR,
-/// and DisplayID extension blocks verbatim).
+/// Patch `target_blocks` so matching resolution+Hz DTD(s) in any block (including Base Block 0)
+/// advertise the exact `ref_timing` (preserving physical image size bytes, non-matching native
+/// modes, Range Limits/VRR, and DisplayID extension blocks verbatim).
 pub fn patch_edid_for_timing(
     target_blocks: &[[u8; 128]],
     ref_timing: &DetailedTiming,
@@ -391,16 +391,28 @@ pub fn patch_edid_for_timing(
         dtd[12..15].copy_from_slice(&first_dtd.timing.raw[12..15]);
     }
 
-    // 1. If target already has a matching resolution+Hz DTD in a CTA-861 block, replace it
-    //    in-place so NVIDIA Surround sees one unambiguous timing with identical polarity.
-    if let Some(existing) = find_dtds(&patched).into_iter().find(|loc| {
-        loc.block_index > 0
-            && loc.timing.width == ref_timing.width
-            && loc.timing.height == ref_timing.height
-            && (loc.timing.refresh_hz() - ref_timing.refresh_hz()).abs() <= 1.25
-    }) {
-        patched[existing.block_index][existing.offset..existing.offset + 18].copy_from_slice(&dtd);
-        recompute_checksum(&mut patched[existing.block_index]);
+    // 1. If target already has matching resolution+Hz DTD(s) in any block (including base block 0),
+    //    replace them in-place so the checker and Windows/NVIDIA Surround see the patched timing.
+    let matches: Vec<DtdLocation> = find_dtds(&patched)
+        .into_iter()
+        .filter(|loc| {
+            loc.timing.width == ref_timing.width
+                && loc.timing.height == ref_timing.height
+                && (loc.timing.refresh_hz() - ref_timing.refresh_hz()).abs() <= 1.25
+        })
+        .collect();
+    if !matches.is_empty() {
+        let mut touched_blocks = Vec::new();
+        for existing in matches {
+            patched[existing.block_index][existing.offset..existing.offset + 18]
+                .copy_from_slice(&dtd);
+            if touched_blocks.last() != Some(&existing.block_index) {
+                touched_blocks.push(existing.block_index);
+            }
+        }
+        for bi in touched_blocks {
+            recompute_checksum(&mut patched[bi]);
+        }
         return Ok(patched);
     }
 
@@ -990,6 +1002,64 @@ mod tests {
         let report_after = check_surround_timing_compatibility(&after, 1920, 1080, 240);
         assert!(report_after.all_matched());
         assert!(!report_after.needs_patch());
+    }
+
+    #[test]
+    fn patches_mismatched_timing_in_base_and_extension_blocks() {
+        let aoc = parse_edid_blocks(&decode_b64_fixture(AOC_27G4ZR_B64)).unwrap();
+        let asus = parse_edid_blocks(&decode_b64_fixture(ASUS_VG27AQML5A_B64)).unwrap();
+        let mismatch_dtd = find_matching_mode(&asus, 1920, 1080, 240)
+            .unwrap()
+            .timing
+            .raw;
+
+        // Place the mismatched 1920x1080@240Hz DTD in block 0 as well as its extension block.
+        let mut base_mismatch = asus;
+        base_mismatch[0][54..72].copy_from_slice(&mismatch_dtd);
+        recompute_checksum(&mut base_mismatch[0]);
+        assert!(base_mismatch.iter().all(checksum_valid));
+
+        let monitors = vec![
+            MonitorEdid {
+                name: "27G4ZR Left".into(),
+                device_path: r"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4355#{e6f07b5f}".into(),
+                blocks: aoc.clone(),
+                has_override: false,
+            },
+            MonitorEdid {
+                name: "Base Block Mismatch".into(),
+                device_path: r"\\?\DISPLAY#AUS271D#5&5ede980&0&UID4353#{e6f07b5f}".into(),
+                blocks: base_mismatch.clone(),
+                has_override: false,
+            },
+            MonitorEdid {
+                name: "27G4ZR Right".into(),
+                device_path: r"\\?\DISPLAY#AOCB492#5&5ede980&0&UID4357#{e6f07b5f}".into(),
+                blocks: aoc,
+                has_override: false,
+            },
+        ];
+
+        let report = check_surround_timing_compatibility(&monitors, 1920, 1080, 240);
+        assert!(!report.all_matched());
+        let ref_timing = report.reference_timing.as_ref().unwrap();
+        let patched = patch_edid_for_timing(&base_mismatch, ref_timing).unwrap();
+        assert_ne!(patched[0], base_mismatch[0]);
+        assert_ne!(patched[1], base_mismatch[1]);
+        assert!(patched.iter().all(checksum_valid));
+        assert!(find_dtds(&patched)
+            .into_iter()
+            .filter(|loc| {
+                loc.timing.width == ref_timing.width
+                    && loc.timing.height == ref_timing.height
+                    && (loc.timing.refresh_hz() - ref_timing.refresh_hz()).abs() <= 1.25
+            })
+            .all(|loc| loc.timing.timing_matches(ref_timing)));
+
+        let mut after = monitors;
+        after[1].blocks = patched;
+        let report_after = check_surround_timing_compatibility(&after, 1920, 1080, 240);
+        assert!(report_after.all_matched());
     }
 
     #[test]

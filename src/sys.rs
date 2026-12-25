@@ -55,7 +55,7 @@ pub const IPC_TOKEN_ENV: &str = "SIM_DISPLAY_IPC_TOKEN";
 const TASK: &str = "SimDisplay";
 const SCALING_RESTORE_TASK: &str = "SimDisplayScalingRestore";
 // Bump when the protected helper needs refreshing after a behavior/protocol change.
-const SCALING_RESTORE_TASK_PROTOCOL: &str = "7";
+const SCALING_RESTORE_TASK_PROTOCOL: &str = "8";
 const SCALING_IPC_MUTEX: PCWSTR = w!("Local\\SimDisplayScalingHelperIpc");
 const SCALING_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -138,15 +138,36 @@ pub fn shell_open_with_args(target: &str, args: Option<&str>) -> Result<()> {
     } else {
         None
     };
-    if is_elevated()
-        && path.is_file()
-        && path
+    if is_elevated() {
+        let ext = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-    {
-        let parsed = args.map(split_win_args).unwrap_or_default();
-        let arg_refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
-        return spawn_de_elevated(t, &arg_refs, dir, None);
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if path.is_file() && ext.as_deref() == Some("exe") {
+            let parsed = args.map(split_win_args).unwrap_or_default();
+            let arg_refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+            return spawn_de_elevated(t, &arg_refs, dir, None);
+        }
+        if path.is_file() && matches!(ext.as_deref(), Some("bat" | "cmd")) {
+            let parsed = args.map(split_win_args).unwrap_or_default();
+            let arg_refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+            return spawn_batch_de_elevated(t, &arg_refs, dir, None);
+        }
+        let params = args.map(str::trim).filter(|s| !s.is_empty());
+        if params.is_none() {
+            let explorer = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .map(|root| root.join("explorer.exe"))
+                .filter(|p| p.is_file());
+            let explorer_str = explorer
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("explorer.exe");
+            return spawn_de_elevated(explorer_str, &[t], dir, None);
+        }
+        bail!(
+            "refusing to launch '{t}' with arguments elevated; use the target .exe directly or remove launch arguments"
+        );
     }
     let params = args.map(str::trim).filter(|s| !s.is_empty());
     shell_execute("open", t, params, dir)
@@ -401,6 +422,79 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+fn quote_cmd_token(token: &str) -> Result<String> {
+    if token.contains(['"', '\r', '\n', '\0']) {
+        bail!("batch command token contains unsafe character");
+    }
+    if token.is_empty() || token.contains([' ', '\t']) {
+        Ok(format!("\"{token}\""))
+    } else {
+        Ok(token.to_string())
+    }
+}
+
+fn build_cmd_c_args(script: &str, args: &[&str]) -> Result<String> {
+    let mut inner = quote_cmd_token(script)?;
+    for arg in args {
+        inner.push(' ');
+        inner.push_str(&quote_cmd_token(arg)?);
+    }
+    Ok(format!("/C \"{inner}\""))
+}
+
+fn wait_and_close_child(child: HANDLE, wait_timeout: Option<std::time::Duration>) {
+    if let Some(timeout) = wait_timeout {
+        let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+        unsafe {
+            let _ = WaitForSingleObject(child, ms);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(child);
+    }
+}
+
+fn wait_std_child(child: &mut std::process::Child, wait_timeout: Option<std::time::Duration>) {
+    if let Some(timeout) = wait_timeout {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+pub fn spawn_batch_de_elevated(
+    script: &str,
+    args: &[&str],
+    dir: Option<&str>,
+    wait_timeout: Option<std::time::Duration>,
+) -> Result<()> {
+    let cmd_c = build_cmd_c_args(script, args)?;
+    if is_elevated() {
+        let cmdline = format!("cmd.exe {cmd_c}");
+        let child =
+            spawn_with_shell_token_cmdline(&cmdline, dir, wait_timeout.is_some()).map_err(|e| {
+                anyhow!("refusing to launch '{script}' elevated after de-elevation failed: {e:#}")
+            })?;
+        wait_and_close_child(child, wait_timeout);
+        return Ok(());
+    }
+    let mut cmd = Command::new("cmd.exe");
+    cmd.raw_arg(&cmd_c).env_remove(IPC_TOKEN_ENV);
+    if wait_timeout.is_some() {
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd.spawn()?;
+    wait_std_child(&mut child, wait_timeout);
+    Ok(())
+}
+
 pub fn spawn_de_elevated(
     program: &str,
     args: &[&str],
@@ -412,15 +506,7 @@ pub fn spawn_de_elevated(
             spawn_with_shell_token(program, args, dir, wait_timeout.is_some()).map_err(|e| {
                 anyhow!("refusing to launch '{program}' elevated after de-elevation failed: {e:#}")
             })?;
-        if let Some(timeout) = wait_timeout {
-            let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
-            unsafe {
-                let _ = WaitForSingleObject(child, ms);
-            }
-        }
-        unsafe {
-            let _ = CloseHandle(child);
-        }
+        wait_and_close_child(child, wait_timeout);
         return Ok(());
     }
     let mut cmd = Command::new(program);
@@ -432,21 +518,26 @@ pub fn spawn_de_elevated(
         cmd.current_dir(d);
     }
     let mut child = cmd.spawn()?;
-    if let Some(timeout) = wait_timeout {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
+    wait_std_child(&mut child, wait_timeout);
     Ok(())
 }
 
 fn spawn_with_shell_token(
     program: &str,
     args: &[&str],
+    dir: Option<&str>,
+    no_window: bool,
+) -> Result<HANDLE> {
+    let mut cmdline = quote_win_arg(program);
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_win_arg(a));
+    }
+    spawn_with_shell_token_cmdline(&cmdline, dir, no_window)
+}
+
+fn spawn_with_shell_token_cmdline(
+    cmdline: &str,
     dir: Option<&str>,
     no_window: bool,
 ) -> Result<HANDLE> {
@@ -478,12 +569,7 @@ fn spawn_with_shell_token(
         let _ = CloseHandle(shell_tok);
         dup_res?;
 
-        let mut cmdline = quote_win_arg(program);
-        for a in args {
-            cmdline.push(' ');
-            cmdline.push_str(&quote_win_arg(a));
-        }
-        let mut wide_cmd = wide(&cmdline);
+        let mut wide_cmd = wide(cmdline);
         let wide_dir = dir.map(wide);
         let si = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -2347,6 +2433,7 @@ pub fn set_startup(enable: bool) -> Result<String> {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
     <AllowHardTerminate>false</AllowHardTerminate>\r\n\
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>5</Priority>\r\n\
     <Enabled>true</Enabled>\r\n\
   </Settings>\r\n\
   <Actions Context=\"Author\">\r\n\

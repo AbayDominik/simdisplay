@@ -1,5 +1,27 @@
 use crate::*;
 
+fn handle_drag_draft<T: Copy + PartialEq>(
+    resp: &egui::Response,
+    value: T,
+    current: T,
+    draft: &mut Option<T>,
+    commit: impl FnOnce(T),
+) {
+    let should_commit = resp.drag_stopped()
+        || resp.lost_focus()
+        || (!resp.dragged() && !resp.has_focus() && resp.changed());
+    if should_commit {
+        if value != current {
+            commit(value);
+        }
+        *draft = None;
+    } else if resp.dragged() || resp.has_focus() || resp.changed() {
+        *draft = Some(value);
+    } else {
+        *draft = None;
+    }
+}
+
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let ipc = self.ipc.clone();
@@ -184,13 +206,14 @@ impl App {
                                     );
                                 }
                                 ui.horizontal(|ui| {
-                                    let mut v = self.cached_cfg.poll_ms;
+                                    let mut v =
+                                        self.draft_poll_ms.unwrap_or(self.cached_cfg.poll_ms);
                                     ui.label(i18n::text(language, "process check every"))
                                         .on_hover_text(i18n::text(
                                             language,
                                             "How often active automation checks whether configured processes are running.",
                                         ));
-                                    if ui
+                                    let poll_resp = ui
                                         .add(
                                             egui::DragValue::new(&mut v)
                                                 .range(250..=10000)
@@ -199,18 +222,23 @@ impl App {
                                         .on_hover_text(i18n::text(
                                             language,
                                             "Lower values detect games sooner but perform process checks more often.",
-                                        ))
-                                        .changed()
-                                    {
-                                        modify(&ipc, |c| c.poll_ms = v);
-                                    }
-                                    let mut a = self.cached_cfg.alt_tab_delay_s;
+                                        ));
+                                    handle_drag_draft(
+                                        &poll_resp,
+                                        v,
+                                        self.cached_cfg.poll_ms,
+                                        &mut self.draft_poll_ms,
+                                        |next| modify(&ipc, move |c| c.poll_ms = next),
+                                    );
+                                    let mut a = self
+                                        .draft_alt_tab_delay_s
+                                        .unwrap_or(self.cached_cfg.alt_tab_delay_s);
                                     ui.label(i18n::text(language, "   alt-tab delay"))
                                         .on_hover_text(i18n::text(
                                             language,
                                             "Wait this long after focus changes before restoring or reapplying a layout.",
                                         ));
-                                    if ui
+                                    let alt_resp = ui
                                         .add(
                                             egui::DragValue::new(&mut a)
                                                 .range(0..=30)
@@ -219,18 +247,23 @@ impl App {
                                         .on_hover_text(i18n::text(
                                             language,
                                             "Use 0 for immediate switching; higher values ignore brief focus changes.",
-                                        ))
-                                        .changed()
-                                    {
-                                        modify(&ipc, |c| c.alt_tab_delay_s = a);
-                                    }
-                                    let mut l = self.cached_cfg.launch_timeout_s;
+                                        ));
+                                    handle_drag_draft(
+                                        &alt_resp,
+                                        a,
+                                        self.cached_cfg.alt_tab_delay_s,
+                                        &mut self.draft_alt_tab_delay_s,
+                                        |next| modify(&ipc, move |c| c.alt_tab_delay_s = next),
+                                    );
+                                    let mut l = self
+                                        .draft_launch_timeout_s
+                                        .unwrap_or(self.cached_cfg.launch_timeout_s);
                                     ui.label(i18n::text(language, "   launch timeout"))
                                         .on_hover_text(i18n::text(
                                             language,
                                             "How long to wait for a game started with Launch before giving up and restoring displays.",
                                         ));
-                                    if ui
+                                    let launch_resp = ui
                                         .add(
                                             egui::DragValue::new(&mut l)
                                                 .range(10..=1800)
@@ -239,18 +272,25 @@ impl App {
                                         .on_hover_text(i18n::text(
                                             language,
                                             "Increase this for games or launchers that take longer to start.",
-                                        ))
-                                        .changed()
-                                    {
-                                        modify(&ipc, |c| c.launch_timeout_s = l);
-                                    }
+                                        ));
+                                    handle_drag_draft(
+                                        &launch_resp,
+                                        l,
+                                        self.cached_cfg.launch_timeout_s,
+                                        &mut self.draft_launch_timeout_s,
+                                        |next| modify(&ipc, move |c| c.launch_timeout_s = next),
+                                    );
                                 });
                                 ui.add_space(8.0);
                                 let poll_info = i18n::text(language, "When no enabled or active automation needs monitoring, process and focus polling is skipped. Active process checks run every {} ms; focus checks run only when needed.");
                                 ui.small(
                                     poll_info.replace(
                                         "{}",
-                                        &self.cached_cfg.poll_ms.max(250).to_string(),
+                                        &self
+                                            .draft_poll_ms
+                                            .unwrap_or(self.cached_cfg.poll_ms)
+                                            .max(250)
+                                            .to_string(),
                                     ),
                                 );
                             });

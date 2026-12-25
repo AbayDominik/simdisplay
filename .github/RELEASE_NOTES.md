@@ -1,7 +1,6 @@
-## Sim Display v1.2.9
+## Sim Display v1.3.0
 
-- Removed the 30 s `config.json` polling timer and the 6-hour background update check so the daemon blocks indefinitely with zero timer wakeups when idle (updates now run once on startup or manually, matching the checkbox label).
-- Skipped foreground hook mutex locks and engine wakeups completely when watching is not needed (lock-free `FG_HOOK_NEEDED` guard).
-- Reordered fullscreen checks in `fg_tick()` so normal desktop windows never trigger `OpenProcess`, cache lookups, or rule matching every 500 ms.
-- Eliminated unnecessary heap allocations in `refresh_cached_cfg()`, `check_foreground_rule()`, `process_exe_name()`, and `process_full_path()`.
-- Prevented redundant working-set trims and updater wakes when already idle, and reduced `ProcessExitWatcher` reserved stack size from 2 MB to 64 KB.
+- **Display recovery & shutdown safety:** Preserves `revert.json` on partial restores/Extend fallback, pauses fullscreen automation until exit after emergency restore, serializes display operations (`DISPLAY_OP_LOCK`), stops the engine before tray quit restore, and surfaces scaling/HDR errors in the activity log.
+- **Automation & Alt-Tab fixes:** Fixes the ~1 ms busy wake loop on ignored overlays, removes Discord/SimHub/RTSS/Afterburner from default overlay exclusions (with migration), blocks auto-updates during non-rule fullscreen games, preserves Surround monitor order when editing rules, and uses `SWP_ASYNCWINDOWPOS`.
+- **Security, launching & config integrity:** De-elevates `.bat`/`.cmd`, URL (`steam://`), and `.lnk` launches when running as admin, fixes `cmd /C` quoting for spaced batch paths, removes the unreachable 15 s profile confirmation flow, and adds `base_rev` revision checks + locking on `ModifyConfig`.
+- **Updater, helper, EDID & startup priority:** Hardens portable ZIP updates with dynamic backup lists, full rollback, and preserved backups on rollback failure; bumps `SCALING_RESTORE_TASK_PROTOCOL` to `8` (re-approve **Set up once** once to refresh the helper); sets admin autostart task priority to Normal (`5`) in new tasks and installer migration; patches matching EDID timings in base block `0` as well as extension blocks; and saves Settings numeric sliders on release/blur (flushing pending edits on window close).

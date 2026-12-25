@@ -34,6 +34,17 @@ pub fn new_update_handle() -> UpdateHandle {
     ))
 }
 
+fn foreign_fullscreen_active() -> bool {
+    let Some((hwnd, pid)) = sim_display::focus::foreground() else {
+        return false;
+    };
+    pid != std::process::id() && sim_display::focus::fullscreen_monitor(hwnd).is_some()
+}
+
+fn can_auto_update(shared: &SharedRef) -> bool {
+    engine::lock(shared).status == "idle" && !foreign_fullscreen_active()
+}
+
 pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates: UpdateHandle) {
     std::thread::spawn(move || {
         sim_display::cpu_diag::register_current_thread("updater");
@@ -43,10 +54,11 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
             let _ = cvar.wait_timeout(st, Duration::from_secs(3));
         }
         loop {
-            let (check_updates, auto_update, is_idle) = {
+            let (check_updates, auto_update) = {
                 let g = engine::lock(&shared);
-                (g.cfg.check_updates, g.cfg.auto_update, g.status == "idle")
+                (g.cfg.check_updates, g.cfg.auto_update)
             };
+            let is_idle = can_auto_update(&shared);
 
             let (do_install, do_check, silent) = {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,7 +124,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                             st.status = Some(format!("v{}", rel.version));
                             st.available = Some(rel.clone());
                             if auto_update
-                                && engine::lock(&shared).status == "idle"
+                                && can_auto_update(&shared)
                                 && st.auto_failed_version.as_deref() != Some(rel.version.as_str())
                             {
                                 auto_rel = Some(rel);

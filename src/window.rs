@@ -199,7 +199,12 @@ unsafe fn restore_window_frame(hwnd: HWND, style: isize, ex_style: isize) -> Res
         0,
         0,
         0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_NOACTIVATE
+            | SWP_FRAMECHANGED
+            | SWP_ASYNCWINDOWPOS,
     )
     .context("could not refresh the original game window frame")
 }
@@ -308,7 +313,7 @@ fn apply_with_title(pid: u32, rule: &WindowRule, title_filter: Option<&str>) -> 
             y,
             w,
             h,
-            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
         ) {
             let mut rollback_errors = Vec::new();
             if rule.borderless {
