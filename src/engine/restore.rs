@@ -327,13 +327,28 @@ pub enum RestoreResult {
     Failed,
 }
 
+static DISPLAY_SEQ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes full display/Surround/scaling/restore sequences across engine and tray shutdown.
+/// Lock order is strictly `DISPLAY_SEQ_LOCK` -> `display::DISPLAY_OP_LOCK` -> `Shared` mutex.
+pub(super) fn lock_display_seq() -> std::sync::MutexGuard<'static, ()> {
+    DISPLAY_SEQ_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Restore used when the caller already holds `DISPLAY_SEQ_LOCK`.
+pub(super) fn revert_locked(sh: &SharedRef) -> RestoreResult {
+    restore(sh, false, false, false)
+}
+
 /// Restore used by the engine, tray and GUI.
 pub fn revert(sh: &SharedRef) -> RestoreResult {
+    let _seq = lock_display_seq();
     restore(sh, false, false, false)
 }
 
 /// Like `revert`, but finishes window placement before returning (for quit).
 pub fn revert_and_wait(sh: &SharedRef) -> RestoreResult {
+    let _seq = lock_display_seq();
     restore(sh, false, true, false)
 }
 
@@ -341,12 +356,14 @@ pub fn revert_and_wait(sh: &SharedRef) -> RestoreResult {
 /// scaling-helper / adapter-restart / Explorer recovery until the next startup.
 pub fn revert_on_shutdown(sh: &SharedRef) -> RestoreResult {
     mark_shutting_down();
+    let _seq = lock_display_seq();
     restore(sh, false, true, true)
 }
 
 /// Restore requested directly by the user from the command line: it overrides
 /// another process's ownership and finishes window placement before returning.
 pub fn restore_now(sh: &SharedRef) -> RestoreResult {
+    let _seq = lock_display_seq();
     restore(sh, true, true, false)
 }
 

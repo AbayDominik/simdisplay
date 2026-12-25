@@ -672,7 +672,7 @@ fn wait_for_hdr_states(pending: &[(LUID, u32, bool)]) {
     }
 }
 
-pub fn set_hdr_for_all(enable: bool) -> Result<()> {
+pub fn set_hdr_for_all(enable: bool) -> Result<bool> {
     let _guard = lock_display_op();
     let (paths, _) = query_paths()?;
     let mut toggled = Vec::new();
@@ -697,16 +697,24 @@ pub fn set_hdr_for_all(enable: bool) -> Result<()> {
         .map(|&(adapter, target_id, expected, _)| (adapter, target_id, expected))
         .collect();
     wait_for_hdr_states(&wait_targets);
+    let mut changed = false;
     for (adapter, target_id, expected, label) in toggled {
-        if get_hdr_state(adapter, target_id) != Some(expected) {
+        if get_hdr_state(adapter, target_id) == Some(expected) {
+            changed = true;
+        } else {
             failures.push(label);
         }
     }
     if !failures.is_empty() {
         let action = if enable { "enable" } else { "disable" };
-        bail!("could not {action} HDR on: {}", failures.join(", "));
+        let msg = format!("could not {action} HDR on: {}", failures.join(", "));
+        if changed {
+            record_warning(msg);
+        } else {
+            bail!("{msg}");
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Active (non-clone) displays with their GDI name, stable device path and position.

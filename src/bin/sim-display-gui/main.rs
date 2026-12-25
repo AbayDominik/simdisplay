@@ -804,6 +804,32 @@ impl eframe::App for App {
                         );
                     });
             }
+            let config_error = self
+                .ipc
+                .last_config_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(err) = config_error {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(66, 36, 28))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(220, 120, 96),
+                    ))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(egui::Color32::from_rgb(250, 175, 145), err);
+                            if ui.button(i18n::text(language, "Dismiss")).clicked() {
+                                *self
+                                    .ipc
+                                    .last_config_error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                            }
+                        });
+                    });
+            }
             if let Some(ver) = self.just_updated_version.clone() {
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(24, 52, 42))

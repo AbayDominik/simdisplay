@@ -131,10 +131,23 @@ begin
   Migrated := True;
 end;
 
+procedure EnsureStartupTaskPriority;
+var
+  Command: String;
+  ResultCode: Integer;
+begin
+  Command := '-NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName SimDisplay -ErrorAction SilentlyContinue; ' +
+    'if ($t -and $t.Settings.Priority -gt 5) { $s = $t.Settings; $s.Priority = 5; Set-ScheduledTask -TaskName SimDisplay -Settings $s }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
+  begin
     RemovePerUserInstall;
+    EnsureStartupTaskPriority;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

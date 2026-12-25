@@ -50,8 +50,9 @@ static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 
 mod restore;
 pub use restore::{
-    discard_revert, has_unexpired_revert, has_valid_revert, mark_shutting_down, restore_now,
-    revert, revert_and_wait, revert_on_shutdown, save_revert_for_cli, RestoreResult,
+    discard_revert, has_unexpired_revert, has_valid_revert, lock_display_seq, mark_shutting_down,
+    restore_now, revert, revert_and_wait, revert_locked, revert_on_shutdown, save_revert_for_cli,
+    RestoreResult,
 };
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
 
@@ -1518,6 +1519,7 @@ impl Engine {
 
     /// Switch to the game layout: save the current one, apply the profile, HDR, and monitor isolation.
     fn enter(&mut self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
+        let _seq = lock_display_seq();
         if ENGINE_STOP.load(Ordering::Acquire) {
             return false;
         }
@@ -1556,7 +1558,9 @@ impl Engine {
             }
             if let Some(want_hdr) = rule.hdr {
                 thread::sleep(Duration::from_millis(400));
-                if let Err(e) = display::set_hdr_for_all(want_hdr) {
+                let res = display::set_hdr_for_all(want_hdr);
+                log_display_warnings(&sh);
+                if let Err(e) = res {
                     log(&sh, format!("could not set HDR state: {e:#}"));
                 }
             }
@@ -1593,15 +1597,21 @@ impl Engine {
             }
         }
         if let Some(want_hdr) = rule.hdr {
-            match display::set_hdr_for_all(want_hdr) {
-                Ok(_) => layout_changed = true,
+            let res = display::set_hdr_for_all(want_hdr);
+            log_display_warnings(&sh);
+            match res {
+                Ok(true) => {
+                    bump_restore_generation();
+                    layout_changed = true;
+                }
+                Ok(false) => {}
                 Err(e) => log(&sh, format!("could not set HDR state: {e:#}")),
             }
         }
         if rule.isolate {
             if !isolate_keep(&sh, rule.keep_monitor.clone()) {
                 if rule.wants_revert() {
-                    revert(&sh);
+                    revert_locked(&sh);
                 }
                 return false;
             }
@@ -1818,6 +1828,7 @@ impl Engine {
         match c {
             Cmd::Apply(name) => match cfg.profiles.get(&name) {
                 Some(p) => {
+                    let _seq = lock_display_seq();
                     log(&sh, format!("applying '{name}'..."));
                     let res = display::apply(p);
                     log_display_warnings(&sh);
@@ -1915,6 +1926,7 @@ impl Engine {
                 }
             }
             Cmd::Isolate(keep) => {
+                let _seq = lock_display_seq();
                 if matches!(display::enumerate(), Ok(ref m) if m.len() <= 1) {
                     log(&sh, "only one monitor is active");
                     return;
@@ -2094,6 +2106,7 @@ impl Engine {
                 log(&sh, "no window found for that process yet");
             }
             Cmd::EnableSurround(sr) => {
+                let _seq = lock_display_seq();
                 let created = save_revert_detailed(&sh);
                 if matches!(created, SaveRevertResult::Failed) {
                     return;
@@ -2721,6 +2734,7 @@ impl Engine {
     }
 
     fn engage_auto(&mut self, cfg: &Config, c: Cand) {
+        let _seq = lock_display_seq();
         if ENGINE_STOP.load(Ordering::Acquire) {
             return;
         }
@@ -2790,7 +2804,7 @@ impl Engine {
             }
             Err(e) => {
                 log(&sh, format!("could not switch monitors off: {e:#}"));
-                revert(&sh);
+                revert_locked(&sh);
                 self.retry_after = Some(Instant::now() + Duration::from_secs(60));
             }
         }

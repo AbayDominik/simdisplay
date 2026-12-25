@@ -136,6 +136,8 @@ pub struct UiSnapshot {
     pub update_installing: bool,
     pub update_available_version: Option<String>,
     pub update_status: Option<String>,
+    #[serde(default)]
+    pub config_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,6 +211,7 @@ fn build_snapshot(
         update_installing,
         update_available_version,
         update_status,
+        config_error: None,
     }
 }
 
@@ -245,17 +248,20 @@ fn handle_ipc_request(
                     shared,
                     "ignored outdated GUI config save; reloaded newer config",
                 );
-                return IpcResponse::State(Box::new(build_snapshot(
-                    shared, tray_ok, updates, true, 0, None,
-                )));
+                let mut snap = build_snapshot(shared, tray_ok, updates, true, 0, None);
+                snap.config_error = Some(
+                    "Your change was not saved because settings were updated elsewhere. The newer settings were reloaded."
+                        .into(),
+                );
+                return IpcResponse::State(Box::new(snap));
             }
             new_cfg.normalize();
             let arc_cfg = Arc::new(new_cfg);
             if let Err(e) = config::save(&arc_cfg) {
                 engine::log(shared, format!("save failed: {e:#}"));
-                return IpcResponse::State(Box::new(build_snapshot(
-                    shared, tray_ok, updates, false, 0, None,
-                )));
+                let mut snap = build_snapshot(shared, tray_ok, updates, false, 0, None);
+                snap.config_error = Some(format!("Could not save settings: {e:#}"));
+                return IpcResponse::State(Box::new(snap));
             }
             let (hotkey_changed, check_enabled, auto_enabled) = {
                 let mut g = engine::lock(shared);
@@ -692,6 +698,7 @@ pub struct IpcClientInner {
     token: String,
     conn: Mutex<Option<BufReader<File>>>,
     pub latest_cfg: Mutex<(Config, u64)>,
+    pub last_config_error: Mutex<Option<String>>,
     pub dirty: AtomicBool,
 }
 
@@ -704,6 +711,7 @@ pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
         token,
         conn: Mutex::new(None),
         latest_cfg: Mutex::new((Config::default(), 0)),
+        last_config_error: Mutex::new(None),
         dirty: AtomicBool::new(false),
     })
 }
@@ -792,6 +800,9 @@ pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
             *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
                 (cfg, snap.config_saved_revision);
         }
+        *ipc.last_config_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = snap.config_error;
     }
     ipc.dirty.store(true, Ordering::Release);
 }

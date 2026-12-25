@@ -426,7 +426,11 @@ fn quote_cmd_token(token: &str) -> Result<String> {
     if token.contains(['"', '\r', '\n', '\0']) {
         bail!("batch command token contains unsafe character");
     }
-    if token.is_empty() || token.contains([' ', '\t']) {
+    if token.is_empty()
+        || token.contains([
+            ' ', '\t', '&', '|', '^', '(', ')', '<', '>', ';', ',', '=', '%', '!',
+        ])
+    {
         Ok(format!("\"{token}\""))
     } else {
         Ok(token.to_string())
@@ -434,7 +438,10 @@ fn quote_cmd_token(token: &str) -> Result<String> {
 }
 
 fn build_cmd_c_args(script: &str, args: &[&str]) -> Result<String> {
-    let mut inner = quote_cmd_token(script)?;
+    if script.is_empty() || script.contains(['"', '\r', '\n', '\0']) {
+        bail!("batch command token contains unsafe character");
+    }
+    let mut inner = format!("\"{script}\"");
     for arg in args {
         inner.push(' ');
         inner.push_str(&quote_cmd_token(arg)?);
@@ -2593,6 +2600,21 @@ pub fn process_matches_rule(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_cmd_c_args_quotes_script_and_cmd_metacharacters() {
+        assert_eq!(
+            super::build_cmd_c_args(r"C:\R&D\start.bat", &[]).unwrap(),
+            r#"/C ""C:\R&D\start.bat"""#
+        );
+        assert_eq!(
+            super::build_cmd_c_args(r"C:\My Dir\run(1).bat", &["a&b", "plain", "two words"])
+                .unwrap(),
+            r#"/C ""C:\My Dir\run(1).bat" "a&b" plain "two words"""#
+        );
+        assert!(super::build_cmd_c_args("", &[]).is_err());
+        assert!(super::build_cmd_c_args(r#"C:\a"b.bat"#, &[]).is_err());
+        assert!(super::quote_cmd_token("bad\narg").is_err());
+    }
     use super::*;
 
     #[test]
