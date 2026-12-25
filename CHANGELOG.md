@@ -1,3 +1,12 @@
+## [1.3.1] - 2026-12-25
+
+### Fixes
+- Upgraded existing `SimDisplay` scheduled startup tasks from priority `> 5` to Normal (`5`) during installer `ssPostInstall` for all upgraders (not only pre-1.2.4 per-user migrations).
+- Changed `display::set_hdr_for_all()` to return `Result<bool>` and emit partial failures via `record_warning` so `revert.json` is kept when some monitors changed HDR state before another failed.
+- Added coarse `DISPLAY_SEQ_LOCK` serialization across full display/Surround/scaling/restore sequences (with `revert_locked()` for internal rollbacks) to eliminate races between the engine and tray shutdown recovery.
+- Quoted all `cmd.exe` metacharacters (`&`, `|`, `^`, `(`, `)`, `<`, `>`, `;`, `,`, `=`, `%`, `!`, whitespace) and unconditionally quoted batch script paths in `build_cmd_c_args()`, with unit test coverage.
+- Added a dismissible GUI error banner (`config_error` / `last_config_error`) when a `ModifyConfig` save is rejected as outdated or fails to write to disk.
+
 ## [1.3.0] - 2026-12-25
 
 ### Fixes
