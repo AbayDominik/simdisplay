@@ -1262,9 +1262,11 @@ pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
             missing.join(", ")
         )),
         Err(e) => {
-            enable_all_unlocked()
-                .map_err(|ext| e.context(format!("extend fallback failed: {ext:#}")))?;
-            Err(anyhow!("{e:#}; fell back to Extend"))
+            if let Err(ext) = enable_all_unlocked() {
+                Err(e.context(format!("extend fallback failed: {ext:#}")))
+            } else {
+                Err(anyhow!("{e:#}; fell back to Extend"))
+            }
         }
     }
 }
