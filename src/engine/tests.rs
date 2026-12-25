@@ -84,3 +84,167 @@ fn active_focus_action_transitions_correctly() {
         Some(ActiveFocusAction::Restore)
     );
 }
+
+#[test]
+fn effective_process_interval_is_event_only_when_hook_active() {
+    let mut cfg = Config {
+        poll_ms: 1000,
+        ..Default::default()
+    };
+
+    // Without foreground hook, rule detection still polls.
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, false, false, false, false, false),
+        Some(Duration::from_millis(1000))
+    );
+    // With foreground hook and no title rule, idle sleeps indefinitely.
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        None
+    );
+    // Active game with exit watcher and no pending window rule sleeps indefinitely.
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, true, false, false, false, true, true),
+        None
+    );
+    // Auto-isolated game with exit watcher sleeps even when rules exist if hook is active.
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, true, false, true, false, true),
+        None
+    );
+    // Without foreground hook, auto-isolated game still polls when rules exist.
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, true, false, true, false, false),
+        Some(Duration::from_millis(1000))
+    );
+    // Blank window_title does not disable event-only idle.
+    cfg.rules.push(Rule {
+        exe: "sim.exe".into(),
+        window_title: Some("   ".into()),
+        enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        None
+    );
+    // Non-empty window_title rule keeps process polling active.
+    cfg.rules[0].window_title = Some("Session".into());
+    assert_eq!(
+        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        Some(Duration::from_millis(1000))
+    );
+}
+
+#[test]
+fn focus_poll_interval_only_polls_when_needed() {
+    let mut cfg = Config {
+        watcher_enabled: true,
+        fullscreen: FullscreenCfg {
+            enabled: true,
+            only_selected: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Hook inactive -> fallback poll.
+    assert_eq!(
+        focus_poll_interval_inner(&cfg, None, false, false, false, false),
+        Some(FOCUS_POLL_INTERVAL)
+    );
+    // Hook active + location hook healthy (or non-game focused) -> zero polling.
+    assert_eq!(
+        focus_poll_interval_inner(&cfg, None, false, false, true, false),
+        None
+    );
+    // Hook active + location fallback or title watch needed -> light poll.
+    assert_eq!(
+        focus_poll_interval_inner(&cfg, None, false, false, true, true),
+        Some(FOCUS_POLL_INTERVAL)
+    );
+    // only_selected with no enabled rules/include never polls even if hook is unavailable.
+    cfg.fullscreen.only_selected = true;
+    assert_eq!(
+        focus_poll_interval_inner(&cfg, None, false, false, false, true),
+        None
+    );
+}
+
+#[test]
+fn has_enabled_fullscreen_target_respects_only_selected() {
+    let mut fs = FullscreenCfg {
+        enabled: true,
+        only_selected: false,
+        ..Default::default()
+    };
+    assert!(has_enabled_fullscreen_target(&fs));
+
+    fs.only_selected = true;
+    assert!(!has_enabled_fullscreen_target(&fs));
+
+    fs.rules.push(config::FullscreenRule {
+        exe: "   ".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    fs.rules.push(config::FullscreenRule {
+        exe: "cs2.exe".into(),
+        enabled: false,
+        ..Default::default()
+    });
+    assert!(!has_enabled_fullscreen_target(&fs));
+
+    fs.rules[1].enabled = true;
+    assert!(has_enabled_fullscreen_target(&fs));
+
+    fs.rules.clear();
+    fs.include.push("   ".into());
+    assert!(!has_enabled_fullscreen_target(&fs));
+
+    fs.include.push("cs2.exe".into());
+    assert!(has_enabled_fullscreen_target(&fs));
+
+    fs.enabled = false;
+    assert!(!has_enabled_fullscreen_target(&fs));
+}
+
+#[test]
+fn classify_fullscreen_target_filters_correctly() {
+    let mut fs = FullscreenCfg {
+        enabled: true,
+        only_selected: true,
+        ..Default::default()
+    };
+    fs.rules.push(config::FullscreenRule {
+        exe: "player.exe".into(),
+        window_title: Some("Game Mode".into()),
+        enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        classify_fullscreen_target(&fs, 1, "player.exe"),
+        FullscreenTarget::TitleRule
+    );
+    assert_eq!(
+        classify_fullscreen_target(&fs, 1, "PLAYER.EXE"),
+        FullscreenTarget::TitleRule
+    );
+    assert_eq!(
+        classify_fullscreen_target(&fs, 1, "chrome.exe"),
+        FullscreenTarget::Ignored
+    );
+
+    fs.exclude.push("player.exe".into());
+    assert_eq!(
+        classify_fullscreen_target(&fs, 1, "player.exe"),
+        FullscreenTarget::Ignored
+    );
+
+    fs.exclude.clear();
+    fs.rules[0].window_title = Some("   ".into());
+    assert_eq!(
+        classify_fullscreen_target(&fs, 1, "player.exe"),
+        FullscreenTarget::Allowed
+    );
+}

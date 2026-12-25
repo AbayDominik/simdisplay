@@ -1,3 +1,15 @@
+## [1.3.2] - 2026-12-25
+
+### Performance
+- **Event-only game & fullscreen detection:** Eliminated periodic idle scans (5 s), fullscreen polling (500 ms), title recheck timers (250 ms), and the 60 s in-game safety wake when WinEvent hooks and the process exit watcher are active.
+- **Zero hooks on desktop apps:** Window move/resize (`EVENT_OBJECT_LOCATIONCHANGE`) and temporary title (`EVENT_OBJECT_NAMECHANGE`) hooks are now attached only to matching target PIDs (respecting `only_selected`, `rules`, `include`, and `exclude`) with a 200 ms trailing-edge debounce, and are immediately removed once fullscreen, unfocused, or exited.
+- **Lower per-switch overhead:** Reuses the foreground window sample inside each engine cycle and classifies fullscreen targets in a single pass, checking short `rules`/`include` lists before `exclude` in `only_selected` mode.
+- **Safe fallbacks & lifecycle:** Falls back to light polling automatically if a WinEvent hook fails to install, wakes immediately on failure, clears stale retry/watch state cleanly on config reload or shutdown, and adds unit tests for the scheduling and target-matching logic.
+
+### Notes
+- No new dependencies, no extra logging, and no extra disk writes.
+- Background-only game launches (windows that never take focus) are detected once focused when the foreground hook is active; games with non-empty `window_title` rules keep background rule scanning so unfocused title changes are still caught.
+
 ## [1.3.1] - 2026-12-25
 
 ### Fixes

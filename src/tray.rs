@@ -27,12 +27,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
-    EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, MSGFLT_ALLOW, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer,
+    PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PM_REMOVE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -41,6 +43,12 @@ pub const TRAY_OPEN_GUI_MESSAGE: u32 = WM_APP + 4;
 pub const TRAY_SYNC_CONFIG_MESSAGE: u32 = WM_APP + 5;
 const TRAY_RELOAD_HOTKEY_MESSAGE: u32 = WM_APP + 6;
 const TRAY_QUIT_MESSAGE: u32 = WM_APP + 7;
+const TRAY_LOCATION_WATCH_MESSAGE: u32 = WM_APP + 8;
+const LOCATION_TIMER_ID: usize = 1;
+const TRAY_NAME_WATCH_MESSAGE: u32 = WM_APP + 9;
+const LOCATION_EVENT_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const NAME_TIMER_ID: usize = 2;
+const NAME_EVENT_MIN_INTERVAL: Duration = Duration::from_millis(200);
 const ICON_ID: u32 = 1;
 const EMERGENCY_HOTKEY_ID: i32 = 1;
 const OPEN_ITEM: u32 = 1001;
@@ -119,6 +127,14 @@ pub fn reload_hotkey() {
     post_to_tray(TRAY_RELOAD_HOTKEY_MESSAGE);
 }
 
+pub fn refresh_location_watch() {
+    post_to_tray(TRAY_LOCATION_WATCH_MESSAGE);
+}
+
+pub fn refresh_name_watch() {
+    post_to_tray(TRAY_NAME_WATCH_MESSAGE);
+}
+
 pub fn request_quit() {
     REVERT_ON_QUIT.store(true, Ordering::Release);
     post_to_tray(TRAY_QUIT_MESSAGE);
@@ -173,6 +189,256 @@ fn mark_shutdown_done() {
     cvar.notify_all();
 }
 
+thread_local! {
+    static LOCATION_HOOK: std::cell::Cell<Option<(HWINEVENTHOOK, u32)>> =
+        const { std::cell::Cell::new(None) };
+    static LAST_LOCATION_NOTIFY: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+    static LOCATION_DEBOUNCE_ARMED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static NAME_HOOK: std::cell::Cell<Option<(HWINEVENTHOOK, u32)>> =
+        const { std::cell::Cell::new(None) };
+    static LAST_NAME_NOTIFY: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+    static NAME_DEBOUNCE_ARMED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn tray_hwnd() -> Option<HWND> {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    (raw != 0).then_some(HWND(raw as *mut std::ffi::c_void))
+}
+
+fn cancel_location_timer() {
+    if !LOCATION_DEBOUNCE_ARMED.replace(false) {
+        return;
+    }
+    if let Some(hwnd) = tray_hwnd() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), LOCATION_TIMER_ID);
+        }
+    }
+}
+
+fn foreground_matches_pid(pid: u32) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut fg_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    }
+    fg_pid == pid
+}
+
+fn update_location_hook() {
+    let pid = engine::location_watch_pid();
+    if let Some((_, current_pid)) = LOCATION_HOOK.get() {
+        if current_pid == pid {
+            return;
+        }
+    } else if pid == 0 {
+        engine::set_location_hook_failed(false);
+        return;
+    }
+
+    cancel_location_timer();
+    LAST_LOCATION_NOTIFY.set(None);
+
+    if let Some((hook, _)) = LOCATION_HOOK.take() {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+
+    if pid == 0 || pid == std::process::id() {
+        engine::set_location_hook_failed(false);
+        return;
+    }
+
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(location_event_proc),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let failed = hook.is_invalid();
+    engine::set_location_hook_failed(failed);
+    if !failed {
+        LOCATION_HOOK.set(Some((hook, pid)));
+    }
+    // Close the install race (target resized before hook attached) and wake fallback on failure.
+    if failed || foreground_matches_pid(pid) {
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_foreground_changed(sh);
+        }
+    }
+}
+
+unsafe extern "system" fn location_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
+            return;
+        }
+        if LOCATION_HOOK.get().is_none() || hwnd != unsafe { GetForegroundWindow() } {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = LAST_LOCATION_NOTIFY
+            .get()
+            .map(|last| now.saturating_duration_since(last));
+        if elapsed.is_none_or(|d| d >= LOCATION_EVENT_MIN_INTERVAL) {
+            cancel_location_timer();
+            LAST_LOCATION_NOTIFY.set(Some(now));
+            if let Some(sh) = ENGINE_SHARED.get() {
+                engine::notify_foreground_changed(sh);
+            }
+            return;
+        }
+        if LOCATION_DEBOUNCE_ARMED.get() {
+            return;
+        }
+        if let Some(hwnd_tray) = tray_hwnd() {
+            let remaining = LOCATION_EVENT_MIN_INTERVAL.saturating_sub(elapsed.unwrap_or_default());
+            let wait_ms = u32::try_from(remaining.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let timer = unsafe { SetTimer(Some(hwnd_tray), LOCATION_TIMER_ID, wait_ms, None) };
+            if timer != 0 {
+                LOCATION_DEBOUNCE_ARMED.set(true);
+                return;
+            }
+        }
+        LAST_LOCATION_NOTIFY.set(Some(now));
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_foreground_changed(sh);
+        }
+    });
+}
+
+fn cancel_name_timer() {
+    if !NAME_DEBOUNCE_ARMED.replace(false) {
+        return;
+    }
+    if let Some(hwnd) = tray_hwnd() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), NAME_TIMER_ID);
+        }
+    }
+}
+
+fn update_name_hook() {
+    let pid = engine::name_watch_pid();
+    if let Some((_, current_pid)) = NAME_HOOK.get() {
+        if current_pid == pid {
+            return;
+        }
+    } else if pid == 0 {
+        engine::set_name_hook_failed(false);
+        return;
+    }
+
+    cancel_name_timer();
+    LAST_NAME_NOTIFY.set(None);
+
+    if let Some((hook, _)) = NAME_HOOK.take() {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+
+    if pid == 0 || pid == std::process::id() {
+        engine::set_name_hook_failed(false);
+        return;
+    }
+
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            None,
+            Some(name_event_proc),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let failed = hook.is_invalid();
+    engine::set_name_hook_failed(failed);
+    if !failed {
+        NAME_HOOK.set(Some((hook, pid)));
+    }
+    // Close the install race (title updated before hook attached) and wake fallback on failure.
+    if failed || foreground_matches_pid(pid) {
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_foreground_changed(sh);
+        }
+    }
+}
+
+unsafe extern "system" fn name_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
+            return;
+        }
+        if NAME_HOOK.get().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = LAST_NAME_NOTIFY
+            .get()
+            .map(|last| now.saturating_duration_since(last));
+        if elapsed.is_none_or(|d| d >= NAME_EVENT_MIN_INTERVAL) {
+            cancel_name_timer();
+            LAST_NAME_NOTIFY.set(Some(now));
+            if let Some(sh) = ENGINE_SHARED.get() {
+                engine::notify_foreground_changed(sh);
+            }
+            return;
+        }
+        if NAME_DEBOUNCE_ARMED.get() {
+            return;
+        }
+        if let Some(hwnd_tray) = tray_hwnd() {
+            let remaining = NAME_EVENT_MIN_INTERVAL.saturating_sub(elapsed.unwrap_or_default());
+            let wait_ms = u32::try_from(remaining.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let timer = unsafe { SetTimer(Some(hwnd_tray), NAME_TIMER_ID, wait_ms, None) };
+            if timer != 0 {
+                NAME_DEBOUNCE_ARMED.set(true);
+                return;
+            }
+        }
+        LAST_NAME_NOTIFY.set(Some(now));
+        if let Some(sh) = ENGINE_SHARED.get() {
+            engine::notify_foreground_changed(sh);
+        }
+    });
+}
+
 unsafe extern "system" fn foreground_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -217,6 +483,37 @@ unsafe extern "system" fn tray_window_proc(
         }
         if message == TRAY_QUIT_MESSAGE {
             push_tray_event(TrayEvent::Quit);
+            return Some(LRESULT(0));
+        }
+        if message == TRAY_LOCATION_WATCH_MESSAGE {
+            update_location_hook();
+            return Some(LRESULT(0));
+        }
+        if message == TRAY_NAME_WATCH_MESSAGE {
+            update_name_hook();
+            return Some(LRESULT(0));
+        }
+        if message == WM_TIMER && wparam.0 == NAME_TIMER_ID {
+            cancel_name_timer();
+            if NAME_HOOK.get().is_some() {
+                LAST_NAME_NOTIFY.set(Some(Instant::now()));
+                if let Some(sh) = ENGINE_SHARED.get() {
+                    engine::notify_foreground_changed(sh);
+                }
+            }
+            return Some(LRESULT(0));
+        }
+        if message == WM_TIMER && wparam.0 == LOCATION_TIMER_ID {
+            cancel_location_timer();
+            if LOCATION_HOOK
+                .get()
+                .is_some_and(|(_, hooked_pid)| foreground_matches_pid(hooked_pid))
+            {
+                LAST_LOCATION_NOTIFY.set(Some(Instant::now()));
+                if let Some(sh) = ENGINE_SHARED.get() {
+                    engine::notify_foreground_changed(sh);
+                }
+            }
             return Some(LRESULT(0));
         }
         if message == WM_DISPLAYCHANGE {
@@ -724,6 +1021,8 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
             )
         };
         engine::set_fg_hook_active(!fg_hook.is_invalid());
+        update_location_hook();
+        update_name_hook();
         let _ = sys::trim_working_set();
 
         let mut last_status = status;
@@ -813,6 +1112,10 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                 push_tray_event(TrayEvent::ReloadHotkey);
             } else if msg.message == TRAY_QUIT_MESSAGE {
                 push_tray_event(TrayEvent::Quit);
+            } else if msg.message == TRAY_LOCATION_WATCH_MESSAGE {
+                update_location_hook();
+            } else if msg.message == TRAY_NAME_WATCH_MESSAGE {
+                update_name_hook();
             } else {
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -821,6 +1124,8 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
             }
         }
 
+        cancel_location_timer();
+        cancel_name_timer();
         TRAY_HWND.store(0, Ordering::Relaxed);
         sys::close_ui_window();
         engine::request_stop();
@@ -832,6 +1137,18 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
         {
             engine::revert_and_wait(&sh);
         }
+        if let Some((hook, _)) = LOCATION_HOOK.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        engine::set_location_hook_failed(false);
+        if let Some((hook, _)) = NAME_HOOK.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        engine::set_name_hook_failed(false);
         if !fg_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(fg_hook);

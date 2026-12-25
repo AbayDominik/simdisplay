@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -26,7 +26,6 @@ use windows::Win32::System::Threading::{
 };
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
-const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(5000);
 const MIN_ALT_TAB_SETTLE: Duration = Duration::from_millis(250);
 const LAUNCH_FOCUS_GRACE: Duration = Duration::from_secs(10);
 const TITLE_RECHECK_WINDOW: Duration = Duration::from_secs(3);
@@ -39,6 +38,10 @@ const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_HOOK_NEEDED: AtomicBool = AtomicBool::new(true);
+static LOCATION_WATCH_PID: AtomicU32 = AtomicU32::new(0);
+static LOCATION_HOOK_FAILED: AtomicBool = AtomicBool::new(false);
+static NAME_WATCH_PID: AtomicU32 = AtomicU32::new(0);
+static NAME_HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
@@ -72,6 +75,42 @@ pub fn set_on_idle_hook(f: impl Fn() + Send + Sync + 'static) {
 
 pub fn set_fg_hook_active(active: bool) {
     FG_HOOK_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub fn location_watch_pid() -> u32 {
+    LOCATION_WATCH_PID.load(Ordering::Acquire)
+}
+
+pub fn set_location_hook_failed(failed: bool) {
+    LOCATION_HOOK_FAILED.store(failed, Ordering::Release);
+}
+
+fn set_location_watch_pid(pid: u32) {
+    if LOCATION_WATCH_PID.load(Ordering::Acquire) == pid {
+        return;
+    }
+    // Clear before publishing the new PID so a tray-side failure for the new PID is never overwritten.
+    LOCATION_HOOK_FAILED.store(false, Ordering::Release);
+    LOCATION_WATCH_PID.store(pid, Ordering::Release);
+    crate::tray::refresh_location_watch();
+}
+
+pub fn name_watch_pid() -> u32 {
+    NAME_WATCH_PID.load(Ordering::Acquire)
+}
+
+pub fn set_name_hook_failed(failed: bool) {
+    NAME_HOOK_FAILED.store(failed, Ordering::Release);
+}
+
+fn set_name_watch_pid(pid: u32) {
+    if NAME_WATCH_PID.load(Ordering::Acquire) == pid {
+        return;
+    }
+    // Clear before publishing the new PID so a tray-side failure for the new PID is never overwritten.
+    NAME_HOOK_FAILED.store(false, Ordering::Release);
+    NAME_WATCH_PID.store(pid, Ordering::Release);
+    crate::tray::refresh_name_watch();
 }
 
 pub fn request_stop() {
@@ -146,30 +185,87 @@ fn has_running_enabled_rule(cfg: &Config, processes: &[(u32, String)]) -> bool {
         })
 }
 
-fn fullscreen_process_allowed(cfg: &FullscreenCfg, pid: u32, exe: &str) -> bool {
+fn has_enabled_fullscreen_target(cfg: &FullscreenCfg) -> bool {
+    cfg.enabled
+        && (!cfg.only_selected
+            || cfg.include.iter().any(|entry| !entry.trim().is_empty())
+            || cfg
+                .rules
+                .iter()
+                .any(|rule| rule.enabled && !rule.exe.trim().is_empty()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenTarget {
+    Ignored,
+    TitleRule,
+    Allowed,
+}
+
+fn classify_fullscreen_target(cfg: &FullscreenCfg, pid: u32, exe: &str) -> FullscreenTarget {
+    if !cfg.enabled {
+        return FullscreenTarget::Ignored;
+    }
+    if !cfg.only_selected {
+        return if cfg
+            .exclude
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(exe))
+        {
+            FullscreenTarget::Ignored
+        } else {
+            FullscreenTarget::Allowed
+        };
+    }
+    // Check the short rules/include lists before the exclude list in only_selected mode.
+    let mut matched = cfg
+        .include
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(exe));
+    let mut has_title_rule = false;
+    if !matched {
+        for rule in &cfg.rules {
+            if !rule.enabled || !exe.eq_ignore_ascii_case(rule.exe.trim()) {
+                continue;
+            }
+            if !sys::process_matches_rule(pid, exe, &rule.exe, rule.exe_path.as_deref(), None) {
+                continue;
+            }
+            let title = rule
+                .window_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            match title {
+                None => {
+                    matched = true;
+                    break;
+                }
+                Some(expected) => {
+                    has_title_rule = true;
+                    if window::process_has_window_title(pid, expected) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !matched && !has_title_rule {
+        return FullscreenTarget::Ignored;
+    }
     if cfg
         .exclude
         .iter()
         .any(|entry| entry.eq_ignore_ascii_case(exe))
     {
-        return false;
+        return FullscreenTarget::Ignored;
     }
-    if !cfg.only_selected {
-        return true;
+    if matched {
+        FullscreenTarget::Allowed
+    } else {
+        FullscreenTarget::TitleRule
     }
-    cfg.rules.iter().any(|rule| {
-        rule.enabled
-            && sys::process_matches_rule(
-                pid,
-                exe,
-                &rule.exe,
-                rule.exe_path.as_deref(),
-                rule.window_title.as_deref(),
-            )
-    }) || cfg
-        .include
-        .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(exe))
 }
 
 pub struct Shared {
@@ -1075,6 +1171,8 @@ struct Engine {
     pending: Option<Pending>,
     launching_rules: Vec<String>,
     names: HashMap<u32, (String, Instant)>,
+    fg_title_watch: bool,
+    fg_recheck_pid: Option<u32>,
     initial_fg_checked: bool,
     fg_recheck_until: Option<Instant>,
     last_fg_recheck: Option<Instant>,
@@ -1097,7 +1195,9 @@ fn build_enabled_rule_exes(cfg: &Config) -> Vec<(usize, Vec<u16>)> {
 
 fn should_scan_processes(cfg: &Config, tracked_work: bool) -> bool {
     cfg.watcher_enabled
-        && (tracked_work || cfg.fullscreen.enabled || cfg.rules.iter().any(|rule| rule.enabled))
+        && (tracked_work
+            || has_enabled_fullscreen_target(&cfg.fullscreen)
+            || cfg.rules.iter().any(|rule| rule.enabled))
 }
 
 fn should_poll_focus(
@@ -1118,26 +1218,29 @@ fn should_poll_focus(
     if auto_active {
         return cfg.fullscreen.restore_on_alt_tab;
     }
-    cfg.fullscreen.enabled
+    has_enabled_fullscreen_target(&cfg.fullscreen)
 }
 
-fn focus_poll_interval(
+fn focus_poll_interval_inner(
     cfg: &Config,
     active_rule_restores_on_alt_tab: Option<bool>,
     pending: bool,
     auto_active: bool,
+    fg_hook_active: bool,
+    location_poll_needed: bool,
 ) -> Option<Duration> {
     if !should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
         return None;
     }
 
-    // When the Windows foreground event hook is active, active countdowns compute exact deadlines.
-    // Keep a light poll only while waiting for an already-focused window to enter fullscreen.
-    if FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
-        if cfg.fullscreen.enabled
+    // With WinEvent hooks active, sleep until an event or exact countdown deadline fires.
+    // Poll only when a focused fullscreen target lacks a working location hook or uses title matching.
+    if fg_hook_active {
+        if has_enabled_fullscreen_target(&cfg.fullscreen)
             && active_rule_restores_on_alt_tab.is_none()
             && !pending
             && !auto_active
+            && location_poll_needed
         {
             return Some(FOCUS_POLL_INTERVAL);
         }
@@ -1153,6 +1256,57 @@ fn focus_poll_interval(
     })
 }
 
+fn focus_poll_interval(
+    cfg: &Config,
+    active_rule_restores_on_alt_tab: Option<bool>,
+    pending: bool,
+    auto_active: bool,
+    location_poll_needed: bool,
+) -> Option<Duration> {
+    focus_poll_interval_inner(
+        cfg,
+        active_rule_restores_on_alt_tab,
+        pending,
+        auto_active,
+        FG_HOOK_ACTIVE.load(Ordering::Relaxed),
+        location_poll_needed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effective_process_interval_inner(
+    cfg: &Config,
+    has_enabled_rules: bool,
+    active_handled_by_watcher: bool,
+    auto_handled_by_watcher: bool,
+    pending: bool,
+    auto_active: bool,
+    active_present: bool,
+    fg_hook_active: bool,
+) -> Option<Duration> {
+    if active_present && active_handled_by_watcher && !pending {
+        return None;
+    }
+    if auto_active && auto_handled_by_watcher && !pending && (!has_enabled_rules || fg_hook_active)
+    {
+        return None;
+    }
+    if !active_present && !pending && !auto_active && !has_enabled_rules {
+        // Pure fullscreen automation mode: no process snapshots needed while idle.
+        return None;
+    }
+    let has_title_rule = cfg.rules.iter().any(|r| {
+        r.enabled
+            && r.window_title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty())
+    });
+    if !active_present && !pending && !auto_active && !has_title_rule && fg_hook_active {
+        return None;
+    }
+    Some(Duration::from_millis(cfg.poll_ms.max(250)))
+}
+
 fn effective_process_interval(
     cfg: &Config,
     has_enabled_rules: bool,
@@ -1162,21 +1316,16 @@ fn effective_process_interval(
     auto_active: bool,
     active_present: bool,
 ) -> Option<Duration> {
-    if active_present && active_handled_by_watcher && !pending {
-        return Some(MAX_ENGINE_WAIT);
-    }
-    if auto_active && auto_handled_by_watcher && !pending && !has_enabled_rules {
-        return Some(MAX_ENGINE_WAIT);
-    }
-    if !active_present && !pending && !auto_active && !has_enabled_rules {
-        // Pure fullscreen automation mode: no process snapshots needed while idle.
-        return None;
-    }
-    let mut process_interval = Duration::from_millis(cfg.poll_ms.max(250));
-    if !active_present && !pending && !auto_active && FG_HOOK_ACTIVE.load(Ordering::Relaxed) {
-        process_interval = process_interval.max(IDLE_SCAN_INTERVAL);
-    }
-    Some(process_interval)
+    effective_process_interval_inner(
+        cfg,
+        has_enabled_rules,
+        active_handled_by_watcher,
+        auto_handled_by_watcher,
+        pending,
+        auto_active,
+        active_present,
+        FG_HOOK_ACTIVE.load(Ordering::Relaxed),
+    )
 }
 
 impl Engine {
@@ -1199,6 +1348,8 @@ impl Engine {
             pending: None,
             launching_rules: Vec::new(),
             names: HashMap::with_capacity(64),
+            fg_title_watch: false,
+            fg_recheck_pid: None,
             initial_fg_checked: false,
             fg_recheck_until: None,
             last_fg_recheck: None,
@@ -1416,6 +1567,7 @@ impl Engine {
                 self.cfg = Arc::clone(&g.cfg);
                 self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
                 self.initial_fg_checked = false;
+                self.last_scan = None;
                 cfg_updated = true;
             }
             g.config_saved_revision
@@ -1509,6 +1661,7 @@ impl Engine {
         self.observed_cfg_rev = g.wake_revision;
         self.observed_saved_rev = g.config_saved_revision;
         self.initial_fg_checked = false;
+        self.last_scan = None;
         drop(g);
         if hotkey_changed {
             crate::tray::reload_hotkey();
@@ -1645,6 +1798,7 @@ impl Engine {
         self.cand = None;
         self.pending = None;
         self.launching_rules.clear();
+        self.fg_recheck_pid = None;
         self.fg_recheck_until = None;
         self.last_fg_recheck = None;
         if should_revert {
@@ -2171,6 +2325,7 @@ impl Engine {
             self.leave_auto();
         }
         self.cand = None;
+        self.fg_recheck_pid = None;
         self.fg_recheck_until = None;
         self.last_fg_recheck = None;
 
@@ -2233,6 +2388,39 @@ impl Engine {
         });
     }
 
+    /// Returns `(location_pid, name_pid, fs_title_watch)` for the current foreground window.
+    fn desired_watch_pids(
+        &mut self,
+        cfg: &Config,
+        fg_sample: Option<Option<(HWND, u32)>>,
+    ) -> (u32, u32, bool) {
+        if !cfg.watcher_enabled
+            || !has_enabled_fullscreen_target(&cfg.fullscreen)
+            || self.active.is_some()
+            || self.auto.is_some()
+            || self.pending.is_some()
+            || self.cand.is_some()
+            || self.retry_after.is_some()
+        {
+            return (0, 0, false);
+        }
+        let fg = fg_sample.unwrap_or_else(focus::foreground);
+        let Some((_, pid)) = fg else {
+            return (0, 0, false);
+        };
+        if pid == 0 || pid == std::process::id() {
+            return (0, 0, false);
+        }
+        let Some(exe) = self.exe_for_pid(pid) else {
+            return (0, 0, false);
+        };
+        match classify_fullscreen_target(&cfg.fullscreen, pid, &exe) {
+            FullscreenTarget::Allowed => (pid, 0, false),
+            FullscreenTarget::TitleRule => (0, pid, true),
+            FullscreenTarget::Ignored => (0, 0, false),
+        }
+    }
+
     /// Instant foreground rule detection on EVENT_SYSTEM_FOREGROUND (0ms latency without full process scan).
     fn check_foreground_rule(&mut self, cfg: &Config) -> bool {
         if self.active.is_some() || (self.enabled_rule_exes.is_empty() && self.pending.is_none()) {
@@ -2292,10 +2480,17 @@ impl Engine {
                 p.rule.window_title.is_some() && p.rule.exe.trim().eq_ignore_ascii_case(exe_trimmed)
             });
         }
-        if exe_has_title_rule && self.fg_recheck_until.is_none() {
-            let now = Instant::now();
-            self.fg_recheck_until = Some(now + TITLE_RECHECK_WINDOW);
-            self.last_fg_recheck = Some(now);
+        if exe_has_title_rule {
+            if self.fg_recheck_pid != Some(fpid) || self.fg_recheck_until.is_none() {
+                let now = Instant::now();
+                self.fg_recheck_pid = Some(fpid);
+                self.fg_recheck_until = Some(now + TITLE_RECHECK_WINDOW);
+                self.last_fg_recheck = Some(now);
+            }
+        } else if self.fg_recheck_pid.is_some_and(|pid| pid != fpid) {
+            self.fg_recheck_pid = None;
+            self.fg_recheck_until = None;
+            self.last_fg_recheck = None;
         }
         false
     }
@@ -2524,7 +2719,7 @@ impl Engine {
     }
 
     /// Runs on foreground WinEvents (or fallback timer when hook unavailable).
-    fn fg_tick(&mut self, cfg: &Config) {
+    fn fg_tick(&mut self, cfg: &Config) -> Option<(HWND, u32)> {
         let sh = self.sh.clone();
         let fg = focus::foreground();
         let delay = Duration::from_secs(u64::from(cfg.alt_tab_delay_s)).max(MIN_ALT_TAB_SETTLE);
@@ -2551,7 +2746,7 @@ impl Engine {
                         a.focus_state = a.entered;
                         a.focus_since = now;
                         self.active = Some(a);
-                        return;
+                        return fg;
                     }
                     if same_exe {
                         if fpid != a.pid {
@@ -2628,10 +2823,10 @@ impl Engine {
                 revert(&sh);
             }
             self.active = Some(a);
-            return;
+            return fg;
         }
         if self.pending.is_some() {
-            return;
+            return fg;
         }
 
         if !cfg.fullscreen.enabled {
@@ -2639,7 +2834,7 @@ impl Engine {
                 self.leave_auto();
             }
             self.cand = None;
-            return;
+            return fg;
         }
 
         if let Some(mut au) = self.auto.take() {
@@ -2655,7 +2850,7 @@ impl Engine {
                         if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
                             au.away_since = None;
                             self.auto = Some(au);
-                            return;
+                            return fg;
                         }
                         if same_exe {
                             if fpid != au.pid {
@@ -2673,7 +2868,7 @@ impl Engine {
                                 log(&sh, "left the fullscreen game - monitors back on");
                                 self.auto = Some(au);
                                 self.leave_auto();
-                                return;
+                                return fg;
                             }
                         }
                     }
@@ -2683,34 +2878,34 @@ impl Engine {
                             log(&sh, "left the fullscreen game - monitors back on");
                             self.auto = Some(au);
                             self.leave_auto();
-                            return;
+                            return fg;
                         }
                     }
                 }
             }
             self.auto = Some(au);
-            return;
+            return fg;
         }
 
         if matches!(self.retry_after, Some(t) if Instant::now() < t) {
-            return;
+            return fg;
         }
-        let Some((hwnd, pid)) = fg else { return };
+        let Some((hwnd, pid)) = fg else { return None };
         if pid == std::process::id() {
             self.cand = None;
-            return;
+            return fg;
         }
         let Some(gdi) = focus::fullscreen_monitor(hwnd) else {
             self.cand = None;
-            return;
+            return fg;
         };
         let Some(exe) = self.exe_for_pid(pid) else {
             self.cand = None;
-            return;
+            return fg;
         };
-        if !fullscreen_process_allowed(&cfg.fullscreen, pid, &exe) {
+        if classify_fullscreen_target(&cfg.fullscreen, pid, &exe) != FullscreenTarget::Allowed {
             self.cand = None;
-            return;
+            return fg;
         }
         let ready = match &self.cand {
             Some(c) if c.pid == pid && c.gdi == gdi => {
@@ -2731,6 +2926,7 @@ impl Engine {
                 self.engage_auto(cfg, c);
             }
         }
+        fg
     }
 
     fn engage_auto(&mut self, cfg: &Config, c: Cand) {
@@ -2842,17 +3038,22 @@ impl Engine {
                     self.check_foreground_rule(&cfg);
                 }
 
+                let name_hook_ok = NAME_WATCH_PID.load(Ordering::Acquire) != 0
+                    && !NAME_HOOK_FAILED.load(Ordering::Acquire);
                 if let Some(until) = self.fg_recheck_until {
                     let now = Instant::now();
                     if self.active.is_some() || now >= until {
+                        self.fg_recheck_pid = None;
                         self.fg_recheck_until = None;
                         self.last_fg_recheck = None;
-                    } else if self
-                        .last_fg_recheck
-                        .is_none_or(|t| t.elapsed() >= TITLE_RECHECK_INTERVAL)
+                    } else if !name_hook_ok
+                        && self
+                            .last_fg_recheck
+                            .is_none_or(|t| t.elapsed() >= TITLE_RECHECK_INTERVAL)
                     {
                         self.last_fg_recheck = Some(now);
                         if self.check_foreground_rule(&cfg) {
+                            self.fg_recheck_pid = None;
                             self.fg_recheck_until = None;
                             self.last_fg_recheck = None;
                         }
@@ -2882,14 +3083,21 @@ impl Engine {
                     .as_ref()
                     .and_then(Active::next_window_scan_deadline)
                     .is_some_and(|d| Instant::now() >= d);
-                let due = proc_exited
+                let due = self.last_scan.is_none()
+                    || proc_exited
                     || window_scan_due
-                    || scan_interval.is_some_and(|interval| {
-                        self.last_scan.is_none() || scan_elapsed >= interval
-                    });
+                    || scan_interval.is_some_and(|interval| scan_elapsed >= interval);
                 if due {
+                    let was_tracking = self.active.is_some() || self.auto.is_some();
                     self.scan(&cfg);
                     self.last_scan = Some(Instant::now());
+                    if was_tracking && self.active.is_none() && self.auto.is_none() {
+                        self.initial_fg_checked = false;
+                        if !self.enabled_rule_exes.is_empty() {
+                            self.last_scan = None;
+                            notify_changed(&self.sh);
+                        }
+                    }
                 }
 
                 let focus_rule_state = self.focus_rule_state();
@@ -2903,11 +3111,19 @@ impl Engine {
                     || (self.active.is_none() && !self.enabled_rule_exes.is_empty())
                     || self.pending.is_some();
                 FG_HOOK_NEEDED.store(fg_needed, Ordering::Release);
+                let retry_due = self.retry_after.is_some_and(|t| Instant::now() >= t);
+                if retry_due {
+                    self.retry_after = None;
+                }
+                let location_poll_needed = (LOCATION_WATCH_PID.load(Ordering::Acquire) != 0
+                    && LOCATION_HOOK_FAILED.load(Ordering::Acquire))
+                    || (self.fg_title_watch && !name_hook_ok);
                 let focus_interval = focus_poll_interval(
                     &cfg,
                     focus_rule_state,
                     self.pending.is_some(),
                     self.auto.is_some(),
+                    location_poll_needed,
                 );
                 let countdown_due = self
                     .next_focus_countdown_deadline(&cfg)
@@ -2916,13 +3132,20 @@ impl Engine {
                     && (!self.initial_fg_checked
                         || fg_woken
                         || countdown_due
+                        || retry_due
                         || focus_interval
                             .is_some_and(|interval| self.last_fg.elapsed() >= interval || due));
+                let mut fg_sample = None;
                 if run_fg {
                     self.initial_fg_checked = true;
-                    self.fg_tick(&cfg);
+                    fg_sample = Some(self.fg_tick(&cfg));
                     self.last_fg = Instant::now();
                 }
+                let (watch_pid, fs_name_pid, title_watch) =
+                    self.desired_watch_pids(&cfg, fg_sample);
+                self.fg_title_watch = title_watch;
+                set_location_watch_pid(watch_pid);
+                set_name_watch_pid(self.fg_recheck_pid.unwrap_or(fs_name_pid));
 
                 // Compute exact sleep duration: only wake for the earliest real deadline.
                 let mut wait_for: Option<Duration> = None;
@@ -2960,31 +3183,46 @@ impl Engine {
                 {
                     consider_wait(deadline.saturating_duration_since(Instant::now()));
                 }
+                let name_hook_ok_after = NAME_WATCH_PID.load(Ordering::Acquire) != 0
+                    && !NAME_HOOK_FAILED.load(Ordering::Acquire);
                 if let Some(until) = self.fg_recheck_until {
                     let now = Instant::now();
                     if until > now {
-                        let next_recheck = self
-                            .last_fg_recheck
-                            .map_or(now, |t| t + TITLE_RECHECK_INTERVAL)
-                            .min(until);
-                        consider_wait(next_recheck.saturating_duration_since(now));
+                        let wake_at = if name_hook_ok_after {
+                            until
+                        } else {
+                            self.last_fg_recheck
+                                .map_or(now, |t| t + TITLE_RECHECK_INTERVAL)
+                                .min(until)
+                        };
+                        consider_wait(wake_at.saturating_duration_since(now));
                     }
                 }
+                let location_poll_after = (LOCATION_WATCH_PID.load(Ordering::Acquire) != 0
+                    && LOCATION_HOOK_FAILED.load(Ordering::Acquire))
+                    || (self.fg_title_watch && !name_hook_ok_after);
                 if let Some(f_interval) = focus_poll_interval(
                     &cfg,
                     self.focus_rule_state(),
                     self.pending.is_some(),
                     self.auto.is_some(),
+                    location_poll_after,
                 ) {
                     consider_wait(f_interval.saturating_sub(self.last_fg.elapsed()));
                 }
                 if let Some(deadline) = self.next_focus_countdown_deadline(&cfg) {
                     consider_wait(deadline.saturating_duration_since(Instant::now()));
                 }
-                if let Some(retry) = self.retry_after {
-                    let now = Instant::now();
-                    if retry > now {
-                        consider_wait(retry.duration_since(now));
+                if has_enabled_fullscreen_target(&cfg.fullscreen)
+                    && self.active.is_none()
+                    && self.auto.is_none()
+                    && self.pending.is_none()
+                {
+                    if let Some(retry) = self.retry_after {
+                        let now = Instant::now();
+                        if retry > now {
+                            consider_wait(retry.duration_since(now));
+                        }
                     }
                 }
                 if let Some(deadline) = cfg_debounce_deadline {
@@ -3001,6 +3239,12 @@ impl Engine {
                 }
             } else {
                 FG_HOOK_NEEDED.store(false, Ordering::Release);
+                self.fg_title_watch = false;
+                self.fg_recheck_pid = None;
+                self.fg_recheck_until = None;
+                self.last_fg_recheck = None;
+                set_location_watch_pid(0);
+                set_name_watch_pid(0);
                 let earliest_idle_deadline = cfg_debounce_deadline;
                 match earliest_idle_deadline {
                     Some(deadline) => {
