@@ -2890,7 +2890,7 @@ impl Engine {
         if matches!(self.retry_after, Some(t) if Instant::now() < t) {
             return fg;
         }
-        let Some((hwnd, pid)) = fg else { return None };
+        let (hwnd, pid) = fg?;
         if pid == std::process::id() {
             self.cand = None;
             return fg;
