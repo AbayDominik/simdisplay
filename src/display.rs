@@ -1532,6 +1532,112 @@ pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Saved desktop mode for the single monitor kept active while isolated.
+#[derive(Clone)]
+pub struct DesktopMode {
+    pub device_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+}
+
+fn read_devmode(gdi: &str, mode: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
+    let mut dm: DEVMODEW = unsafe { zeroed() };
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    let ok = with_wide(gdi, |name| unsafe {
+        EnumDisplaySettingsW(name, mode, &mut dm)
+    });
+    if ok.as_bool() && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
+        Some(dm)
+    } else {
+        None
+    }
+}
+
+/// Capture `keep`'s saved desktop mode only when the live resolution differs from the persistent
+/// registry mode (e.g. a game already switched to 1280x960 before isolating).
+pub fn capture_desktop_mode_if_temp(keep: &str) -> Option<DesktopMode> {
+    let active = enumerate().ok()?;
+    let m = active.iter().find(|m| m.device_path == keep)?;
+    let cur = read_devmode(&m.gdi, ENUM_CURRENT_SETTINGS)?;
+    let reg = read_devmode(&m.gdi, ENUM_REGISTRY_SETTINGS)?;
+    if (cur.dmPelsWidth, cur.dmPelsHeight) == (reg.dmPelsWidth, reg.dmPelsHeight) {
+        return None;
+    }
+    Some(DesktopMode {
+        device_path: m.device_path.clone(),
+        width: reg.dmPelsWidth,
+        height: reg.dmPelsHeight,
+        refresh: reg.dmDisplayFrequency,
+    })
+}
+
+/// When only the isolated monitor is active, restore its saved desktop resolution (keeping side
+/// monitors off) and save that single-monitor desktop mode to the Windows display database.
+pub fn restore_isolated_desktop_mode(target: &DesktopMode) -> Result<bool> {
+    let _guard = lock_display_op()?;
+    let active = enumerate()?;
+    if active.len() != 1 || active[0].device_path != target.device_path {
+        return Ok(false);
+    }
+    let m = &active[0];
+    if read_devmode(&m.gdi, ENUM_CURRENT_SETTINGS)
+        .is_some_and(|dm| dm.dmPelsWidth == target.width && dm.dmPelsHeight == target.height)
+    {
+        return Ok(false);
+    }
+    let (mut paths, mut modes) = query_paths()?;
+    let mut updated = false;
+    if let Some(p) = paths
+        .iter()
+        .find(|p| same_target(p, m.target_adapter, m.target_id))
+    {
+        if let Some(mode) = source_mode_index(p).and_then(|mi| modes.get_mut(mi)) {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                mode.Anonymous.sourceMode.width = target.width;
+                mode.Anonymous.sourceMode.height = target.height;
+                mode.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        let flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_SAVE_TO_DATABASE.0
+                | SDC_ALLOW_CHANGES.0
+                | sdc_virtual_flags(&paths),
+        );
+        if unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) } == 0 {
+            return Ok(true);
+        }
+    }
+    let mut dm: DEVMODEW = unsafe { zeroed() };
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    dm.dmPelsWidth = target.width;
+    dm.dmPelsHeight = target.height;
+    dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+    if target.refresh > 0 {
+        dm.dmDisplayFrequency = target.refresh;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    let rc = with_wide(&m.gdi, |name| unsafe {
+        ChangeDisplaySettingsExW(
+            name,
+            Some(&dm as *const DEVMODEW),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        )
+    });
+    if rc != DISP_CHANGE_SUCCESSFUL {
+        bail!("ChangeDisplaySettingsExW failed ({})", rc.0);
+    }
+    Ok(true)
+}
+
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
 pub fn isolate(keep: &str) -> Result<()> {
     let _guard = lock_display_op()?;
@@ -1558,13 +1664,14 @@ pub fn isolate(keep: &str) -> Result<()> {
             m.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
         }
     }
-    let flags = SET_DISPLAY_CONFIG_FLAGS(
-        SDC_APPLY.0
-            | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
-            | SDC_ALLOW_CHANGES.0
-            | sdc_virtual_flags(&paths),
-    );
-    let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+    let base = SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | sdc_virtual_flags(&paths);
+    let persist_flags =
+        SET_DISPLAY_CONFIG_FLAGS(base | SDC_SAVE_TO_DATABASE.0 | SDC_ALLOW_CHANGES.0);
+    let mut r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), persist_flags) };
+    if r != 0 {
+        let fallback_flags = SET_DISPLAY_CONFIG_FLAGS(base | SDC_ALLOW_CHANGES.0);
+        r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), fallback_flags) };
+    }
     if r == 0 {
         wait_until_displays(Duration::from_millis(4000), |active| {
             active.len() == 1 && active[0].device_path == keep
@@ -1653,7 +1760,7 @@ fn enable_all_unlocked() -> Result<()> {
             stable_count = count;
             stable_ticks = 0;
         }
-        started.elapsed() >= Duration::from_millis(500)
+        started.elapsed() >= Duration::from_millis(150)
             && count >= expected_count
             && stable_ticks >= 3
     });

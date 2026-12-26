@@ -1,3 +1,14 @@
+## [1.3.5] - 2026-12-26
+
+### Fixes
+- **Keep side monitors off on Alt-Tab:** Restored `SDC_SAVE_TO_DATABASE` (with non-DB and legacy detach fallbacks) in `display::isolate()` so Windows no longer re-enables side monitors when tabbing out of exclusive fullscreen games.
+- **Native desktop resolution on Alt-Tab with zero flash:** For games listed under Fullscreen game rules (`only_selected`), side monitors now disconnect immediately on foreground focus while the desktop is still at native resolution. If a game still changes mode before isolation runs, a one-shot Alt-Tab settle pass restores and saves the registry desktop resolution once, then turns the focus hook off completely (zero polling and zero in-match overhead).
+- **Hungarian activity log match:** Fixed the stale translation key for `"pending rule for {} was disabled or removed"`.
+
+### Performance
+- **Faster restore readiness check:** Lowered the blind minimum wait in `enable_all_unlocked()` from 500 ms to 150 ms while keeping the full display-count and stability checks intact.
+- **Skip unused location hooks:** Avoided attaching location hooks for `only_selected` fullscreen games that isolate immediately on foreground switch.
+
 ## [1.3.4] - 2026-12-26
 
 ### Fixes

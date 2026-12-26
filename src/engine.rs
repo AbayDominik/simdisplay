@@ -822,6 +822,8 @@ fn active_focus_action(
     None
 }
 
+const ISOLATED_DESKTOP_SETTLE: Duration = Duration::from_millis(400);
+
 struct AutoIso {
     exe: String,
     exe_utf16_lower: Vec<u16>,
@@ -829,9 +831,14 @@ struct AutoIso {
     proc_handle: Option<OwnedProcess>,
     exit_watcher: Option<ProcessExitWatcher>,
     away_since: Option<Instant>,
+    desktop_mode: Option<display::DesktopMode>,
     manually_reverted: bool,
     restore_failures: u8,
     restore_retry_at: Option<Instant>,
+}
+
+fn auto_needs_desktop_restore(cfg: &Config, au: &AutoIso) -> bool {
+    !au.manually_reverted && !cfg.fullscreen.restore_on_alt_tab && au.desktop_mode.is_some()
 }
 
 struct Cand {
@@ -1511,8 +1518,13 @@ impl Engine {
                     && !active.manually_reverted,
             );
         }
-        if self.auto.as_ref().is_some_and(|au| au.manually_reverted) {
-            return Some(false);
+        if let Some(au) = &self.auto {
+            if au.manually_reverted {
+                return Some(false);
+            }
+            if !self.cfg.fullscreen.restore_on_alt_tab && au.desktop_mode.is_some() {
+                return Some(true);
+            }
         }
         None
     }
@@ -1547,6 +1559,10 @@ impl Engine {
             {
                 if let Some(away) = au.away_since {
                     consider(away + alt_tab_delay);
+                }
+            } else if auto_needs_desktop_restore(cfg, au) {
+                if let Some(away) = au.away_since {
+                    consider(away + ISOLATED_DESKTOP_SETTLE);
                 }
             }
         }
@@ -2234,6 +2250,7 @@ impl Engine {
                             proc_handle,
                             exit_watcher,
                             away_since: None,
+                            desktop_mode: None,
                             manually_reverted: true,
                             restore_failures: 0,
                             restore_retry_at: None,
@@ -2622,6 +2639,7 @@ impl Engine {
             return (0, 0, false);
         };
         match classify_fullscreen_target(&cfg.fullscreen, pid, &exe) {
+            FullscreenTarget::Allowed if cfg.fullscreen.only_selected => (0, 0, false),
             FullscreenTarget::Allowed => (pid, 0, false),
             FullscreenTarget::TitleRule => (0, pid, true),
             FullscreenTarget::Ignored => (0, 0, false),
@@ -3085,7 +3103,9 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            if !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab {
+            let restore_full = !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab;
+            let restore_desktop = auto_needs_desktop_restore(cfg, &au);
+            if restore_full || restore_desktop {
                 let mut stayed = false;
                 if let Some((hwnd, fpid)) = fg {
                     let same_exe = if fpid == au.pid {
@@ -3115,21 +3135,31 @@ impl Engine {
                     }
                 }
                 if !stayed {
-                    let should_leave = if let Some(retry_at) = au.restore_retry_at {
-                        now >= retry_at
-                    } else {
-                        RESTORE_RETRY_DELAYS
-                            .get(usize::from(au.restore_failures))
-                            .is_some()
-                            && au.away_since.get_or_insert(now).elapsed() >= delay
-                    };
-                    if should_leave {
-                        if au.restore_failures == 0 {
-                            log(&sh, "left the fullscreen game - monitors back on");
+                    if restore_full {
+                        let should_leave = if let Some(retry_at) = au.restore_retry_at {
+                            now >= retry_at
+                        } else {
+                            RESTORE_RETRY_DELAYS
+                                .get(usize::from(au.restore_failures))
+                                .is_some()
+                                && au.away_since.get_or_insert(now).elapsed() >= delay
+                        };
+                        if should_leave {
+                            if au.restore_failures == 0 {
+                                log(&sh, "left the fullscreen game - monitors back on");
+                            }
+                            self.auto = Some(au);
+                            self.leave_auto(LeaveAutoMode::AltTab);
+                            return fg;
                         }
-                        self.auto = Some(au);
-                        self.leave_auto(LeaveAutoMode::AltTab);
-                        return fg;
+                    } else if au.away_since.get_or_insert(now).elapsed() >= ISOLATED_DESKTOP_SETTLE
+                    {
+                        au.away_since = None;
+                        if let Some(target) = au.desktop_mode.take() {
+                            if let Err(e) = display::restore_isolated_desktop_mode(&target) {
+                                log(&sh, format!("could not restore desktop resolution: {e:#}"));
+                            }
+                        }
                     }
                 }
             }
@@ -3143,6 +3173,31 @@ impl Engine {
         let (hwnd, pid) = fg?;
         if pid == std::process::id() {
             self.cand = None;
+            return fg;
+        }
+        if cfg.fullscreen.only_selected {
+            let Some(gdi) = focus::monitor_for_window(hwnd) else {
+                self.cand = None;
+                return fg;
+            };
+            let Some(exe) = self.exe_for_pid(pid) else {
+                self.cand = None;
+                return fg;
+            };
+            if classify_fullscreen_target(&cfg.fullscreen, pid, &exe) != FullscreenTarget::Allowed {
+                self.cand = None;
+                return fg;
+            }
+            self.cand = None;
+            self.engage_auto(
+                cfg,
+                Cand {
+                    pid,
+                    exe,
+                    gdi,
+                    since: now,
+                },
+            );
             return fg;
         }
         let Some(gdi) = focus::fullscreen_monitor(hwnd) else {
@@ -3234,6 +3289,11 @@ impl Engine {
             self.retry_after = Some(Instant::now() + Duration::from_secs(60));
             return;
         }
+        let desktop_mode = if cfg.fullscreen.restore_on_alt_tab {
+            None
+        } else {
+            display::capture_desktop_mode_if_temp(&keep)
+        };
         match display::isolate(&keep) {
             Ok(()) => {
                 bump_restore_generation();
@@ -3249,6 +3309,7 @@ impl Engine {
                     proc_handle,
                     exit_watcher,
                     away_since: None,
+                    desktop_mode,
                     manually_reverted: false,
                     restore_failures: 0,
                     restore_retry_at: None,

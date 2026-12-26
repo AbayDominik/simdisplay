@@ -849,9 +849,11 @@ pub fn log_line(language: Language, value: &str) -> Cow<'_, str> {
             }
             if let Some(exe) = message
                 .strip_prefix("pending rule for ")
-                .and_then(|value| value.strip_suffix(" was removed"))
+                .and_then(|value| value.strip_suffix(" was disabled or removed"))
             {
-                return Some(format!("A(z) {exe} függőben lévő szabálya el lett távolítva"));
+                return Some(format!(
+                    "A(z) {exe} függőben lévő szabálya le lett tiltva vagy el lett távolítva"
+                ));
             }
             if let Some(err) = message
                 .strip_prefix("ignored malformed config.json reload (")

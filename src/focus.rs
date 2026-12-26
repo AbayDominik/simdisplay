@@ -48,6 +48,43 @@ pub fn foreground() -> Option<(HWND, u32)> {
     }
 }
 
+fn is_shell_or_overlay(hwnd: HWND) -> bool {
+    const SHELL_CLASSES: &[PCWSTR] = &[
+        w!("Progman"),
+        w!("WorkerW"),
+        w!("Shell_TrayWnd"),
+        w!("Shell_SecondaryTrayWnd"),
+        w!("Windows.UI.Core.CoreWindow"),
+        w!("ApplicationManager_DesktopShellWindow"),
+    ];
+    unsafe {
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut cls).max(0) as usize;
+        let class_utf16 = &cls[..n];
+        SHELL_CLASSES.iter().any(|c| c.as_wide() == class_utf16) || is_overlay_window(hwnd)
+    }
+}
+
+/// Returns the GDI name (`\\.\DISPLAYn`) of the monitor containing a visible, non-minimized,
+/// non-shell, non-overlay window.
+pub fn monitor_for_window(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        if is_shell_or_overlay(hwnd) {
+            return None;
+        }
+        let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hm, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        Some(from_wide(&mi.szDevice))
+    }
+}
+
 /// If the window has no title bar and covers a single whole monitor (borderless or exclusive
 /// fullscreen), returns that monitor's GDI name (\\.\DISPLAYn). Windows spanning multiple
 /// monitors return None so triple-screen games are not isolated to a single monitor.
@@ -61,18 +98,7 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<String> {
         if style & WS_CAPTION.0 == WS_CAPTION.0 {
             return None;
         }
-        const SHELL_CLASSES: &[PCWSTR] = &[
-            w!("Progman"),
-            w!("WorkerW"),
-            w!("Shell_TrayWnd"),
-            w!("Shell_SecondaryTrayWnd"),
-            w!("Windows.UI.Core.CoreWindow"),
-            w!("ApplicationManager_DesktopShellWindow"),
-        ];
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(hwnd, &mut cls).max(0) as usize;
-        let class_utf16 = &cls[..n];
-        if SHELL_CLASSES.iter().any(|c| c.as_wide() == class_utf16) || is_overlay_window(hwnd) {
+        if is_shell_or_overlay(hwnd) {
             return None;
         }
         let mut r = RECT::default();
