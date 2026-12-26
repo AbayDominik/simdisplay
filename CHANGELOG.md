@@ -1,3 +1,22 @@
+## [1.3.3] - 2026-12-26
+
+### Fixes
+- **Mid-game restart recovery:** Adopts an unexpired `revert.json` when restarting Sim Display while a `restore_on_alt_tab` rule is already running, so exiting the game without refocusing still restores the desktop layout.
+- **Retried failed restores:** Keeps active/auto session state when an alt-tab or fullscreen exit restore fails or is incomplete, retrying with capped backoff (5 s, 15 s, 60 s) instead of dropping state and leaving the layout stuck.
+- **Stale `revert.json` protection:** Enforces the 12-hour max age inside `save_revert_detailed()` and sets aside a stale file left behind by an earlier failed restore when a new session starts (while preserving active, mid-game restart, manual Isolate, and CLI recovery files).
+- **Pending rule sync & cleanup:** Checks `r.enabled` and refreshes edited rule settings for pending launches in `reconcile_tracked_rules()`, and prevents a timed-out or removed pending launch from being skipped when another active rule does not own a revert.
+- **External `config.json` reloads:** Watches the config directory with a zero-CPU kernel wait (`ConfigDirWatcher`) and re-enables the 400 ms debounce so hand edits to `config.json` reload cleanly without polling or being overwritten by the next GUI save.
+- **Display switching & capture accuracy:** Tries `SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES` first in `display::isolate()` (with fallbacks to `SDC_ALLOW_CHANGES` and legacy detach), and captures `ENUM_REGISTRY_SETTINGS` for revert snapshots so games using temporary resolutions do not corrupt the saved desktop mode.
+- **Cross-process safety & sleep/resume:** Serializes display operations across CLI and tray with a named mutex (`Local\SimDisplayDisplayOp`) and handles `WM_POWERBROADCAST` resume events to reset stale scan/Alt-Tab timers cleanly after sleep.
+- **Focus & rule normalization:** Excludes the game PID from `capture_all_excluding()`, skips unchanged windows and uses non-activating show commands in `restore_all()` to avoid stealing focus on Alt-Tab, and clears `isolate`/`keep_monitor` when normalizing Surround-enabled rules.
+
+### Refactoring & Tests
+- Replaced repeated `TH32CS_SNAPPROCESS` loops with an RAII `ProcessSnapshot`, shared `rule_exe_already_running()`, `constant_time_eq()`, and display detach/commit helpers.
+- Added unit tests for revert-capture selection, window placement filtering, Surround normalization, and restore retry backoff/exhaustion.
+
+### Notes
+- No new dependencies, no extra logging, and no extra disk writes.
+
 ## [1.3.2] - 2026-12-25
 
 ### Performance

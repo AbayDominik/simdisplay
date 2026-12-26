@@ -9,8 +9,41 @@ use std::sync::Mutex;
 static DISPLAY_OP_LOCK: Mutex<()> = Mutex::new(());
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn lock_display_op() -> std::sync::MutexGuard<'static, ()> {
-    DISPLAY_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+const DISPLAY_OP_MUTEX_TIMEOUT_MS: u32 = 30_000;
+
+struct DisplayOpGuard {
+    _local: std::sync::MutexGuard<'static, ()>,
+    os_mutex: HANDLE,
+}
+
+impl Drop for DisplayOpGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.os_mutex);
+            let _ = CloseHandle(self.os_mutex);
+        }
+    }
+}
+
+/// Serializes display mutations both in-process (`DISPLAY_OP_LOCK`) and across tray/CLI
+/// processes (`Local\SimDisplayDisplayOp`).
+/// Lock order is strictly `DISPLAY_SEQ_LOCK` -> `DISPLAY_OP_LOCK` -> OS mutex -> `Shared` mutex.
+fn lock_display_op() -> Result<DisplayOpGuard> {
+    let local = DISPLAY_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\SimDisplayDisplayOp")) }
+        .context("could not create display operation mutex")?;
+    let wait = unsafe { WaitForSingleObject(handle, DISPLAY_OP_MUTEX_TIMEOUT_MS) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        Ok(DisplayOpGuard {
+            _local: local,
+            os_mutex: handle,
+        })
+    } else {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        bail!("timed out waiting for another Sim Display process to finish changing displays");
+    }
 }
 
 fn record_warning(msg: String) {
@@ -31,10 +64,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{LUID, POINTL};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, LUID, POINTL, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 /// How far below the requested refresh rate still counts as "exact enough".
 /// 0.1 Hz accepts EDID timings like 299.953 Hz for a 300 Hz request. Set this to
@@ -161,36 +197,21 @@ fn sdc_virtual_flags(paths: &[DISPLAYCONFIG_PATH_INFO]) -> u32 {
     }
 }
 
-fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> Option<usize> {
-    let raw = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
-    if (p.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE_FLAG) != 0 {
+fn mode_index(flags: u32, raw: u32) -> Option<usize> {
+    if (flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE_FLAG) != 0 {
         let idx = (raw >> 16) & 0xFFFF;
-        if idx == 0xFFFF {
-            None
-        } else {
-            Some(idx as usize)
-        }
-    } else if raw == u32::MAX {
-        None
+        (idx != 0xFFFF).then_some(idx as usize)
     } else {
-        Some(raw as usize)
+        (raw != u32::MAX).then_some(raw as usize)
     }
 }
 
+fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> Option<usize> {
+    mode_index(p.flags, unsafe { p.sourceInfo.Anonymous.modeInfoIdx })
+}
+
 fn target_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> Option<usize> {
-    let raw = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
-    if (p.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE_FLAG) != 0 {
-        let idx = (raw >> 16) & 0xFFFF;
-        if idx == 0xFFFF {
-            None
-        } else {
-            Some(idx as usize)
-        }
-    } else if raw == u32::MAX {
-        None
-    } else {
-        Some(raw as usize)
-    }
+    mode_index(p.flags, unsafe { p.targetInfo.Anonymous.modeInfoIdx })
 }
 
 fn rational_hz(num: u32, den: u32) -> f64 {
@@ -425,7 +446,6 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
 
     let virt = sdc_virtual_flags(&base_paths);
     for tm in candidates {
-        let rate = tm.targetVideoSignalInfo.vSyncFreq;
         for extra in [
             SDC_SAVE_TO_DATABASE,
             SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES,
@@ -435,20 +455,13 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
             );
             let mut paths = base_paths.clone();
             let mut modes = base_modes.clone();
-            let mut touched = false;
-            for p in &mut paths {
-                if !same_target(p, m.target_adapter, m.target_id) {
-                    continue;
-                }
-                p.targetInfo.refreshRate = rate;
-                if let Some(mode) = target_mode_index(p).and_then(|i| modes.get_mut(i)) {
-                    if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
-                        mode.Anonymous.targetMode = tm;
-                        touched = true;
-                    }
-                }
-            }
-            if !touched {
+            if !apply_target_mode_to_paths(
+                &mut paths,
+                &mut modes,
+                m.target_adapter,
+                m.target_id,
+                tm,
+            ) {
                 continue;
             }
             let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
@@ -467,6 +480,30 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
 
 /// Batch exact-refresh retiming for all monitors in `plan` into a single `SetDisplayConfig`
 /// call, falling back per-monitor only for any display that did not settle.
+fn apply_target_mode_to_paths(
+    paths: &mut [DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
+    adapter: LUID,
+    target_id: u32,
+    tm: DISPLAYCONFIG_TARGET_MODE,
+) -> bool {
+    let rate = tm.targetVideoSignalInfo.vSyncFreq;
+    let mut touched = false;
+    for p in paths {
+        if !same_target(p, adapter, target_id) {
+            continue;
+        }
+        p.targetInfo.refreshRate = rate;
+        if let Some(mode) = target_mode_index(p).and_then(|i| modes.get_mut(i)) {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+                mode.Anonymous.targetMode = tm;
+                touched = true;
+            }
+        }
+    }
+    touched
+}
+
 fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
     let Ok((base_paths, base_modes)) = query_paths() else {
         return;
@@ -529,19 +566,13 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
             let mut modes = base_modes.clone();
             let mut touched_any = false;
             for &(m, _, _, _, tm) in &batched_modes {
-                let rate = tm.targetVideoSignalInfo.vSyncFreq;
-                for p in &mut paths {
-                    if !same_target(p, m.target_adapter, m.target_id) {
-                        continue;
-                    }
-                    p.targetInfo.refreshRate = rate;
-                    if let Some(mode) = target_mode_index(p).and_then(|i| modes.get_mut(i)) {
-                        if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
-                            mode.Anonymous.targetMode = tm;
-                            touched_any = true;
-                        }
-                    }
-                }
+                touched_any |= apply_target_mode_to_paths(
+                    &mut paths,
+                    &mut modes,
+                    m.target_adapter,
+                    m.target_id,
+                    tm,
+                );
             }
             if !touched_any {
                 continue;
@@ -673,7 +704,7 @@ fn wait_for_hdr_states(pending: &[(LUID, u32, bool)]) {
 }
 
 pub fn set_hdr_for_all(enable: bool) -> Result<bool> {
-    let _guard = lock_display_op();
+    let _guard = lock_display_op()?;
     let (paths, _) = query_paths()?;
     let mut toggled = Vec::new();
     let mut failures = Vec::new();
@@ -799,17 +830,51 @@ pub(crate) fn wait_for_active_monitor_count(expected: usize, timeout: Duration) 
     }
 }
 
-fn capture_from_active(active: &[Active], include_dpi_and_hdr: bool) -> Result<Vec<MonitorState>> {
+fn devmode_matches_mode(cur: &DEVMODEW, other: &DEVMODEW) -> bool {
+    let cur_orient = unsafe { cur.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+    let other_orient = unsafe { other.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+    cur.dmPelsWidth == other.dmPelsWidth
+        && cur.dmPelsHeight == other.dmPelsHeight
+        && cur.dmDisplayFrequency == other.dmDisplayFrequency
+        && cur_orient == other_orient
+}
+
+fn select_capture_devmode(cur: DEVMODEW, reg: Option<DEVMODEW>) -> (DEVMODEW, bool) {
+    match reg {
+        Some(r) if r.dmPelsWidth > 0 && r.dmPelsHeight > 0 && r.dmDisplayFrequency > 0 => {
+            let matches_current = devmode_matches_mode(&cur, &r);
+            (r, matches_current)
+        }
+        _ => (cur, true),
+    }
+}
+
+fn capture_from_active(
+    active: &[Active],
+    include_dpi_and_hdr: bool,
+    prefer_registry: bool,
+) -> Result<Vec<MonitorState>> {
     let mut v = Vec::with_capacity(active.len());
     for m in active {
-        let mut dm: DEVMODEW = unsafe { zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        let mut cur_dm: DEVMODEW = unsafe { zeroed() };
+        cur_dm.dmSize = size_of::<DEVMODEW>() as u16;
         let ok = with_wide(&m.gdi, |name| unsafe {
-            EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut dm)
+            EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut cur_dm)
         });
         if !ok.as_bool() {
             bail!("EnumDisplaySettings failed for {}", m.gdi);
         }
+        let reg_dm = if prefer_registry {
+            let mut dm: DEVMODEW = unsafe { zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            let ok = with_wide(&m.gdi, |name| unsafe {
+                EnumDisplaySettingsW(name, ENUM_REGISTRY_SETTINGS, &mut dm)
+            });
+            ok.as_bool().then_some(dm)
+        } else {
+            None
+        };
+        let (dm, matches_current) = select_capture_devmode(cur_dm, reg_dm);
         let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
         v.push(MonitorState {
             device_path: m.device_path.clone(),
@@ -824,7 +889,7 @@ fn capture_from_active(active: &[Active], include_dpi_and_hdr: bool) -> Result<V
             } else {
                 0
             },
-            refresh_exact: Some((m.refresh_numerator, m.refresh_denominator)),
+            refresh_exact: matches_current.then_some((m.refresh_numerator, m.refresh_denominator)),
             orientation: unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 },
             hdr: if include_dpi_and_hdr {
                 get_hdr_state(m.target_adapter, m.target_id)
@@ -843,7 +908,14 @@ fn capture_from_active(active: &[Active], include_dpi_and_hdr: bool) -> Result<V
 /// Snapshot of the current layout, sorted left to right.
 pub fn capture() -> Result<Vec<MonitorState>> {
     let active = enumerate()?;
-    capture_from_active(&active, true)
+    capture_from_active(&active, true, false)
+}
+
+/// Snapshot for `revert.json`, preferring persistent registry modes so an exclusive-fullscreen
+/// game's temporary resolution does not overwrite the desktop resolution to restore later.
+pub fn capture_for_revert() -> Result<Vec<MonitorState>> {
+    let active = enumerate()?;
+    capture_from_active(&active, true, true)
 }
 
 fn mode_dimensions_match(mode_w: u32, mode_h: u32, target_w: u32, target_h: u32) -> bool {
@@ -982,6 +1054,65 @@ fn queue_mode(m: &Active, t: &MonitorState, is_primary: bool, hz: u32) -> DISP_C
     })
 }
 
+/// Queue (CDS_NORESET) detaching one monitor from the active desktop.
+fn queue_detach(gdi: &str) -> DISP_CHANGE {
+    let mut dm: DEVMODEW = unsafe { zeroed() };
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    dm.dmPelsWidth = 0;
+    dm.dmPelsHeight = 0;
+    dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+    with_wide(gdi, |name| unsafe {
+        ChangeDisplaySettingsExW(
+            name,
+            Some(&dm as *const DEVMODEW),
+            None,
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        )
+    })
+}
+
+fn commit_mode_plan(
+    cur: &[Active],
+    resolved_indices: &std::collections::HashSet<usize>,
+    plan: &[(&Active, &MonitorState, bool, u32)],
+    strict: bool,
+) -> Result<()> {
+    for (m, t, is_primary, target_hz) in plan {
+        let r = queue_mode(m, t, *is_primary, *target_hz);
+        if strict && r != DISP_CHANGE_SUCCESSFUL {
+            flush_pending_display_changes();
+            bail!(
+                "{}: {}x{}@{} rejected (DISP_CHANGE {})",
+                t.name,
+                t.width,
+                t.height,
+                target_hz,
+                r.0
+            );
+        }
+    }
+    for (idx, extra) in cur.iter().enumerate() {
+        if resolved_indices.contains(&idx) {
+            continue;
+        }
+        let r = queue_detach(&extra.gdi);
+        if strict && r != DISP_CHANGE_SUCCESSFUL {
+            flush_pending_display_changes();
+            bail!("detach {} rejected (DISP_CHANGE {})", extra.friendly, r.0);
+        }
+    }
+    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+    if r != DISP_CHANGE_SUCCESSFUL {
+        flush_pending_display_changes();
+        if strict {
+            bail!("commit failed (DISP_CHANGE {})", r.0);
+        }
+    }
+    Ok(())
+}
+
 fn apply_inner(
     profile: &Profile,
     ignore_missing: bool,
@@ -1081,57 +1212,11 @@ fn apply_inner(
     }
 
     if needs_mode_commit {
-        // 1) queue mode + position + orientation changes (primary first)
-        plan.sort_by_key(|(_, _, is_primary, _)| !*is_primary);
-        for (m, t, is_primary, target_hz) in &plan {
-            let r = queue_mode(m, t, *is_primary, *target_hz);
-            if r != DISP_CHANGE_SUCCESSFUL {
-                flush_pending_display_changes();
-                bail!(
-                    "{}: {}x{}@{} rejected (DISP_CHANGE {})",
-                    t.name,
-                    t.width,
-                    t.height,
-                    target_hz,
-                    r.0
-                );
-            }
-        }
-
-        // Detach any currently active monitors that are not part of a subset profile
         let resolved_indices: std::collections::HashSet<usize> =
             resolved.iter().flatten().copied().collect();
-        for (idx, extra) in cur.iter().enumerate() {
-            if resolved_indices.contains(&idx) {
-                continue;
-            }
-            let mut dm: DEVMODEW = unsafe { zeroed() };
-            dm.dmSize = size_of::<DEVMODEW>() as u16;
-            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            dm.dmPelsWidth = 0;
-            dm.dmPelsHeight = 0;
-            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
-            let r = with_wide(&extra.gdi, |name| unsafe {
-                ChangeDisplaySettingsExW(
-                    name,
-                    Some(&dm as *const DEVMODEW),
-                    None,
-                    CDS_UPDATEREGISTRY | CDS_NORESET,
-                    None,
-                )
-            });
-            if r != DISP_CHANGE_SUCCESSFUL {
-                flush_pending_display_changes();
-                bail!("detach {} rejected (DISP_CHANGE {})", extra.friendly, r.0);
-            }
-        }
-
-        // 2) commit all of them at once
-        let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-        if r != DISP_CHANGE_SUCCESSFUL {
-            flush_pending_display_changes();
-            bail!("commit failed (DISP_CHANGE {})", r.0);
-        }
+        // 1) queue mode + position + orientation changes (primary first), detach extras, 2) commit
+        plan.sort_by_key(|(_, _, is_primary, _)| !*is_primary);
+        commit_mode_plan(&cur, &resolved_indices, &plan, true)?;
         wait_until_displays(Duration::from_millis(4000), |active| {
             active.len() == wanted_monitors.len()
                 && resolve_monitors(active, &wanted_monitors)
@@ -1143,38 +1228,10 @@ fn apply_inner(
         // queries which are applied in step 3); if an exclusive-fullscreen game finished
         // releasing late and reset the mode, re-commit once.
         if let Ok(live_active) = enumerate() {
-            if let Ok(live) = capture_from_active(&live_active, false) {
+            if let Ok(live) = capture_from_active(&live_active, false, false) {
                 if !layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
                     thread::sleep(Duration::from_millis(200));
-                    for (m, t, is_primary, target_hz) in &plan {
-                        let _ = queue_mode(m, t, *is_primary, *target_hz);
-                    }
-                    for (idx, extra) in cur.iter().enumerate() {
-                        if resolved_indices.contains(&idx) {
-                            continue;
-                        }
-                        let mut dm: DEVMODEW = unsafe { zeroed() };
-                        dm.dmSize = size_of::<DEVMODEW>() as u16;
-                        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-                        dm.dmPelsWidth = 0;
-                        dm.dmPelsHeight = 0;
-                        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
-                        let _ = with_wide(&extra.gdi, |name| unsafe {
-                            ChangeDisplaySettingsExW(
-                                name,
-                                Some(&dm as *const DEVMODEW),
-                                None,
-                                CDS_UPDATEREGISTRY | CDS_NORESET,
-                                None,
-                            )
-                        });
-                    }
-                    let retry_rc = unsafe {
-                        ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
-                    };
-                    if retry_rc != DISP_CHANGE_SUCCESSFUL {
-                        flush_pending_display_changes();
-                    }
+                    let _ = commit_mode_plan(&cur, &resolved_indices, &plan, false);
                     wait_until_displays(Duration::from_millis(2000), |active| {
                         active.len() == wanted_monitors.len()
                             && resolve_monitors(active, &wanted_monitors)
@@ -1225,7 +1282,7 @@ fn apply_inner(
 
 fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec<String>)> {
     let before_active = enumerate()?;
-    let before = capture_from_active(&before_active, true)?;
+    let before = capture_from_active(&before_active, true, false)?;
     let (normalized, _) = layout::normalize_primary_origin(&profile.monitors)?;
     if layout::same_layout(&before, &normalized) {
         return Ok((false, Vec::new()));
@@ -1254,7 +1311,7 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec
 /// Apply a profile. Returns Ok(false) if that layout was already active.
 /// If anything fails halfway, the previous layout is restored.
 pub fn apply(profile: &Profile) -> Result<bool> {
-    let _guard = lock_display_op();
+    let _guard = lock_display_op()?;
     apply_with_mode(profile, false).map(|(changed, _)| changed)
 }
 
@@ -1262,7 +1319,7 @@ pub fn apply(profile: &Profile) -> Result<bool> {
 /// Returns an error whenever the full layout could not be applied (including partial restores or
 /// Extend fallbacks) so callers retain recovery state.
 pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
-    let _guard = lock_display_op();
+    let _guard = lock_display_op()?;
     match apply_with_mode(profile, true) {
         Ok((changed, missing)) if missing.is_empty() => Ok(changed),
         Ok((_, missing)) => Err(anyhow!(
@@ -1467,7 +1524,7 @@ pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
 
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
 pub fn isolate(keep: &str) -> Result<()> {
-    let _guard = lock_display_op();
+    let _guard = lock_display_op()?;
     let (mut paths, mut modes) = query_paths()?;
     let mut keep_idx = None;
     for (i, p) in paths.iter().enumerate() {
@@ -1491,13 +1548,14 @@ pub fn isolate(keep: &str) -> Result<()> {
             m.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
         }
     }
-    let flags = SET_DISPLAY_CONFIG_FLAGS(
-        SDC_APPLY.0
-            | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
-            | SDC_ALLOW_CHANGES.0
-            | sdc_virtual_flags(&paths),
-    );
-    let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+    let base = SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | sdc_virtual_flags(&paths);
+    let persist_flags =
+        SET_DISPLAY_CONFIG_FLAGS(base | SDC_SAVE_TO_DATABASE.0 | SDC_ALLOW_CHANGES.0);
+    let mut r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), persist_flags) };
+    if r != 0 {
+        let fallback_flags = SET_DISPLAY_CONFIG_FLAGS(base | SDC_ALLOW_CHANGES.0);
+        r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), fallback_flags) };
+    }
     if r == 0 {
         wait_until_displays(Duration::from_millis(4000), |active| {
             active.len() == 1 && active[0].device_path == keep
@@ -1512,20 +1570,23 @@ fn legacy_detach(keep: &str) -> Result<()> {
     let mut cur = enumerate()?;
     cur.sort_by_key(|m| m.device_path != keep);
     for m in &cur {
-        let mut dm: DEVMODEW = unsafe { zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
-        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-        dm.dmPelsWidth = 0;
-        dm.dmPelsHeight = 0;
-        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
-        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if m.device_path == keep {
+        let r = if m.device_path == keep {
+            let mut dm: DEVMODEW = unsafe { zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
             dm.dmFields = DM_POSITION;
-            flags |= CDS_SET_PRIMARY;
-        }
-        let r = with_wide(&m.gdi, |name| unsafe {
-            ChangeDisplaySettingsExW(name, Some(&dm as *const DEVMODEW), None, flags, None)
-        });
+            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+            with_wide(&m.gdi, |name| unsafe {
+                ChangeDisplaySettingsExW(
+                    name,
+                    Some(&dm as *const DEVMODEW),
+                    None,
+                    CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY,
+                    None,
+                )
+            })
+        } else {
+            queue_detach(&m.gdi)
+        };
         if r != DISP_CHANGE_SUCCESSFUL {
             flush_pending_display_changes();
             bail!("detach {} rejected (DISP_CHANGE {})", m.friendly, r.0);
@@ -1561,7 +1622,7 @@ fn connected_target_count() -> usize {
 
 /// Switch all connected monitors back on (Windows "Extend").
 pub fn enable_all() -> Result<()> {
-    let _guard = lock_display_op();
+    let _guard = lock_display_op()?;
     enable_all_unlocked()
 }
 
@@ -1698,5 +1759,43 @@ mod tests {
         assert_eq!(sig_8k.pixelRate, 4_320_000_000);
         assert_eq!(sig_8k.hSyncFreq.Numerator, 540_000);
         assert_eq!(sig_8k.hSyncFreq.Denominator, 1);
+    }
+
+    fn make_devmode(w: u32, h: u32, hz: u32, orientation: u32) -> DEVMODEW {
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        dm.dmPelsWidth = w;
+        dm.dmPelsHeight = h;
+        dm.dmDisplayFrequency = hz;
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation = DEVMODE_DISPLAY_ORIENTATION(orientation);
+        dm
+    }
+
+    #[test]
+    fn select_capture_devmode_prefers_valid_registry_mode() {
+        let cur = make_devmode(1280, 960, 240, 0);
+        let reg = make_devmode(2560, 1440, 240, 0);
+        let (picked, matches_cur) = select_capture_devmode(cur, Some(reg));
+        assert_eq!((picked.dmPelsWidth, picked.dmPelsHeight), (2560, 1440));
+        assert!(!matches_cur);
+
+        let same_reg = make_devmode(1280, 960, 240, 0);
+        let (picked, matches_cur) = select_capture_devmode(cur, Some(same_reg));
+        assert_eq!((picked.dmPelsWidth, picked.dmPelsHeight), (1280, 960));
+        assert!(matches_cur);
+
+        let (picked, matches_cur) = select_capture_devmode(cur, None);
+        assert_eq!((picked.dmPelsWidth, picked.dmPelsHeight), (1280, 960));
+        assert!(matches_cur);
+
+        let invalid_size = make_devmode(0, 0, 240, 0);
+        let (picked, matches_cur) = select_capture_devmode(cur, Some(invalid_size));
+        assert_eq!((picked.dmPelsWidth, picked.dmPelsHeight), (1280, 960));
+        assert!(matches_cur);
+
+        let invalid_hz = make_devmode(2560, 1440, 0, 0);
+        let (picked, matches_cur) = select_capture_devmode(cur, Some(invalid_hz));
+        assert_eq!((picked.dmPelsWidth, picked.dmPelsHeight), (1280, 960));
+        assert!(matches_cur);
     }
 }

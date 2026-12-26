@@ -133,7 +133,7 @@ pub fn save_revert_for_cli() -> Result<bool> {
     let path = config::revert_path()?;
     let prev = Profile {
         name: "previous".into(),
-        monitors: display::capture()?,
+        monitors: display::capture_for_revert()?,
         confirmed: true,
     };
     let windows = win_placement::capture_all();

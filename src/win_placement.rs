@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE,
-    GWL_STYLE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
+    GWL_STYLE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -33,20 +33,25 @@ fn is_shell_window_class(class_name: &str) -> bool {
 }
 
 pub fn capture_all() -> Vec<SavedWindow> {
+    capture_all_excluding(None)
+}
+
+pub fn capture_all_excluding(exclude_pid: Option<u32>) -> Vec<SavedWindow> {
     let mut list = Vec::new();
     let self_pid = unsafe { GetCurrentProcessId() };
-    let mut ctx = (self_pid, &mut list);
+    let mut ctx = (self_pid, exclude_pid, &mut list);
     unsafe {
         let _ = EnumWindows(
             Some(enum_cb),
-            LPARAM(&mut ctx as *mut (u32, &mut Vec<SavedWindow>) as isize),
+            LPARAM(&mut ctx as *mut (u32, Option<u32>, &mut Vec<SavedWindow>) as isize),
         );
     }
     list
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let (self_pid, list) = &mut *(lparam.0 as *mut (u32, &mut Vec<SavedWindow>));
+    let (self_pid, exclude_pid, list) =
+        &mut *(lparam.0 as *mut (u32, Option<u32>, &mut Vec<SavedWindow>));
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
     }
@@ -64,7 +69,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == *self_pid {
+    if pid == 0 || pid == *self_pid || *exclude_pid == Some(pid) {
         return BOOL(1);
     }
     let mut wp = WINDOWPLACEMENT {
@@ -86,6 +91,40 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
     }
     BOOL(1)
+}
+
+fn normalize_show_cmd(cmd: u32) -> u32 {
+    if cmd == SW_SHOWMINNOACTIVE.0 as u32 {
+        SW_SHOWMINIMIZED.0 as u32
+    } else if cmd == SW_SHOWNOACTIVATE.0 as u32 {
+        SW_SHOWNORMAL.0 as u32
+    } else {
+        cmd
+    }
+}
+
+fn target_show_cmd(saved_show: u32) -> u32 {
+    if saved_show == SW_SHOWMAXIMIZED.0 as u32 {
+        SW_SHOWMAXIMIZED.0 as u32
+    } else if saved_show == SW_SHOWMINIMIZED.0 as u32 || saved_show == SW_SHOWMINNOACTIVE.0 as u32 {
+        SW_SHOWMINNOACTIVE.0 as u32
+    } else {
+        SW_SHOWNOACTIVATE.0 as u32
+    }
+}
+
+fn placement_matches_saved(
+    cur_show: u32,
+    cur_normal: [i32; 4],
+    cur_min: [i32; 2],
+    cur_max: [i32; 2],
+    item: &SavedWindow,
+    target_show: u32,
+) -> bool {
+    normalize_show_cmd(cur_show) == normalize_show_cmd(target_show)
+        && cur_normal == item.normal_rect
+        && cur_min == item.min_pos
+        && cur_max == item.max_pos
 }
 
 pub fn restore_all(saved: &[SavedWindow]) -> usize {
@@ -116,6 +155,19 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             if GetWindowPlacement(hwnd, &mut wp).is_err() {
                 continue;
             }
+            let cur_normal = [
+                wp.rcNormalPosition.left,
+                wp.rcNormalPosition.top,
+                wp.rcNormalPosition.right,
+                wp.rcNormalPosition.bottom,
+            ];
+            let cur_min = [wp.ptMinPosition.x, wp.ptMinPosition.y];
+            let cur_max = [wp.ptMaxPosition.x, wp.ptMaxPosition.y];
+            let target_show = target_show_cmd(item.show_cmd);
+            if placement_matches_saved(wp.showCmd, cur_normal, cur_min, cur_max, item, target_show)
+            {
+                continue;
+            }
             wp.flags = WINDOWPLACEMENT_FLAGS(0);
             wp.rcNormalPosition = RECT {
                 left: item.normal_rect[0],
@@ -127,18 +179,11 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             wp.ptMinPosition.y = item.min_pos[1];
             wp.ptMaxPosition.x = item.max_pos[0];
             wp.ptMaxPosition.y = item.max_pos[1];
-            let target_show = if item.show_cmd == SW_SHOWMAXIMIZED.0 as u32 {
-                SW_SHOWMAXIMIZED.0 as u32
-            } else if item.show_cmd == SW_SHOWMINIMIZED.0 as u32 {
-                SW_SHOWMINIMIZED.0 as u32
-            } else {
-                SW_SHOWNORMAL.0 as u32
-            };
             // Win32 ignores cross-monitor moves when SetWindowPlacement is called with
             // SW_SHOWMAXIMIZED on a window that is already maximized on a different monitor.
-            // Un-maximize to the saved normal rect first, then re-maximize on the target monitor.
+            // Un-maximize without activating first, then re-maximize on the target monitor.
             if target_show == SW_SHOWMAXIMIZED.0 as u32 {
-                wp.showCmd = SW_SHOWNORMAL.0 as u32;
+                wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
                 let _ = SetWindowPlacement(hwnd, &wp);
             }
             wp.showCmd = target_show;
@@ -285,7 +330,13 @@ pub fn primary_taskbar_edge_mismatch() -> Option<TaskbarEdgeMismatch> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_taskbar_edge, is_shell_window_class};
+    use super::{
+        detect_taskbar_edge, is_shell_window_class, placement_matches_saved, target_show_cmd,
+    };
+    use crate::config::SavedWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    };
 
     #[test]
     fn shell_windows_are_not_repositioned_as_application_windows() {
@@ -310,5 +361,59 @@ mod tests {
         assert_eq!(detect_taskbar_edge([2512, 0, 2560, 1440], mon), Some(2));
         assert_eq!(detect_taskbar_edge([0, 0, 800, 48], mon), None);
         assert_eq!(detect_taskbar_edge([100, 100, 500, 500], mon), None);
+    }
+
+    #[test]
+    fn target_show_cmd_uses_non_activating_states() {
+        assert_eq!(
+            target_show_cmd(SW_SHOWNORMAL.0 as u32),
+            SW_SHOWNOACTIVATE.0 as u32
+        );
+        assert_eq!(
+            target_show_cmd(SW_SHOWMINIMIZED.0 as u32),
+            SW_SHOWMINNOACTIVE.0 as u32
+        );
+        assert_eq!(
+            target_show_cmd(SW_SHOWMAXIMIZED.0 as u32),
+            SW_SHOWMAXIMIZED.0 as u32
+        );
+    }
+
+    #[test]
+    fn placement_matches_saved_skips_unchanged_windows() {
+        let item = SavedWindow {
+            hwnd: 1,
+            pid: 42,
+            class_name: "Chrome_WidgetWin_1".into(),
+            show_cmd: SW_SHOWNORMAL.0 as u32,
+            normal_rect: [10, 20, 1010, 720],
+            min_pos: [-1, -1],
+            max_pos: [-1, -1],
+        };
+        let target = target_show_cmd(item.show_cmd);
+        assert!(placement_matches_saved(
+            SW_SHOWNORMAL.0 as u32,
+            item.normal_rect,
+            item.min_pos,
+            item.max_pos,
+            &item,
+            target,
+        ));
+        assert!(!placement_matches_saved(
+            SW_SHOWMINIMIZED.0 as u32,
+            item.normal_rect,
+            item.min_pos,
+            item.max_pos,
+            &item,
+            target,
+        ));
+        assert!(!placement_matches_saved(
+            SW_SHOWNORMAL.0 as u32,
+            [0, 0, 800, 600],
+            item.min_pos,
+            item.max_pos,
+            &item,
+            target,
+        ));
     }
 }

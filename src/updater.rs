@@ -327,17 +327,6 @@ mod win {
         Ok(())
     }
 
-    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    }
-
     fn random_hex_suffix() -> Result<String> {
         let mut bytes = [0u8; 8];
         unsafe {
@@ -469,7 +458,7 @@ mod win {
         for b in digest {
             let _ = write!(actual_hex, "{b:02x}");
         }
-        if !constant_time_eq(
+        if !crate::config::constant_time_eq(
             actual_hex.as_bytes(),
             expected_sha.to_ascii_lowercase().as_bytes(),
         ) {

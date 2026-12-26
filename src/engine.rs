@@ -9,14 +9,19 @@ use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use windows::core::HRESULT;
+use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
     HWND, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
@@ -34,6 +39,11 @@ const CFG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 const REVERT_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const RESTORE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -44,6 +54,7 @@ static NAME_WATCH_PID: AtomicU32 = AtomicU32::new(0);
 static NAME_HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CONFIG_FILE_DIRTY: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RESTORE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +78,28 @@ fn log_display_warnings(sh: &SharedRef) {
 
 fn bump_restore_generation() -> u64 {
     RESTORE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn restore_succeeded(res: RestoreResult) -> bool {
+    matches!(
+        res,
+        RestoreResult::Restored
+            | RestoreResult::NoSavedLayout {
+                scaling_complete: true
+            }
+    )
+}
+
+fn next_restore_retry(failures: &mut u8, now: Instant) -> Option<Instant> {
+    let delay = *RESTORE_RETRY_DELAYS.get(usize::from(*failures))?;
+    *failures = failures.saturating_add(1);
+    Some(now + delay)
+}
+
+enum LeaveAutoMode {
+    AltTab,
+    Ended,
+    Handoff,
 }
 
 pub fn set_on_idle_hook(f: impl Fn() + Send + Sync + 'static) {
@@ -365,10 +398,17 @@ pub fn notify_changed(s: &SharedRef) {
     notify_changed_locked(&mut lock(s));
 }
 
+static POWER_RESUME_PENDING: AtomicBool = AtomicBool::new(false);
+
 pub fn notify_display_changed(s: &SharedRef) {
     let mut shared = lock(s);
     shared.display_revision = shared.display_revision.wrapping_add(1);
     notify_changed_locked(&mut shared);
+}
+
+pub fn notify_power_resumed(s: &SharedRef) {
+    POWER_RESUME_PENDING.store(true, Ordering::Release);
+    notify_display_changed(s);
 }
 
 fn notify_changed_locked(shared: &mut Shared) {
@@ -579,6 +619,101 @@ impl Drop for ProcessExitWatcher {
     }
 }
 
+struct ConfigDirWatcher {
+    cancel_event: HANDLE,
+}
+
+impl ConfigDirWatcher {
+    fn spawn(sh: SharedRef) -> Option<Self> {
+        let dir = config::config_path().ok()?.parent()?.to_path_buf();
+        let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let filter =
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+        let notify = unsafe {
+            FindFirstChangeNotificationW(PCWSTR::from_raw(wide_dir.as_ptr()), false, filter)
+        }
+        .ok()?;
+        if notify.is_invalid() {
+            return None;
+        }
+        let cancel_event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) => ev,
+            Err(_) => {
+                unsafe {
+                    let _ = FindCloseChangeNotification(notify);
+                }
+                return None;
+            }
+        };
+        let cur_proc = unsafe { GetCurrentProcess() };
+        let mut dup_cancel = HANDLE::default();
+        if unsafe {
+            DuplicateHandle(
+                cur_proc,
+                cancel_event,
+                cur_proc,
+                &mut dup_cancel,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .is_err()
+        {
+            unsafe {
+                let _ = FindCloseChangeNotification(notify);
+                let _ = CloseHandle(cancel_event);
+            }
+            return None;
+        }
+        let raw_notify = notify.0 as usize;
+        let raw_cancel = dup_cancel.0 as usize;
+        let spawned = thread::Builder::new()
+            .name("sim-display-cfg-watch".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let h_notify = HANDLE(raw_notify as *mut std::ffi::c_void);
+                let h_cancel = HANDLE(raw_cancel as *mut std::ffi::c_void);
+                let handles = [h_notify, h_cancel];
+                loop {
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if wait != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    CONFIG_FILE_DIRTY.store(true, Ordering::Release);
+                    notify_changed(&sh);
+                    if unsafe { FindNextChangeNotification(h_notify) }.is_err() {
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = FindCloseChangeNotification(h_notify);
+                    let _ = CloseHandle(h_cancel);
+                }
+            });
+        if spawned.is_err() {
+            unsafe {
+                let _ = FindCloseChangeNotification(notify);
+                let _ = CloseHandle(dup_cancel);
+                let _ = CloseHandle(cancel_event);
+            }
+            return None;
+        }
+        Some(Self { cancel_event })
+    }
+}
+
+impl Drop for ConfigDirWatcher {
+    fn drop(&mut self) {
+        if !self.cancel_event.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.cancel_event);
+                let _ = CloseHandle(self.cancel_event);
+            }
+        }
+    }
+}
+
 struct Active {
     exe: String,
     exe_utf16_lower: Vec<u16>,
@@ -598,6 +733,8 @@ struct Active {
     focus_state: bool,
     focus_since: Instant,
     launch_grace_until: Option<Instant>,
+    restore_failures: u8,
+    restore_retry_at: Option<Instant>,
 }
 
 impl Active {
@@ -668,6 +805,15 @@ fn active_focus_action(
         return None;
     }
     if active.entered && !focused {
+        if let Some(retry_at) = active.restore_retry_at {
+            return (now >= retry_at).then_some(ActiveFocusAction::Restore);
+        }
+        if RESTORE_RETRY_DELAYS
+            .get(usize::from(active.restore_failures))
+            .is_none()
+        {
+            return None;
+        }
         if active.seen_focus {
             if delay_elapsed {
                 return Some(ActiveFocusAction::Restore);
@@ -689,6 +835,8 @@ struct AutoIso {
     exit_watcher: Option<ProcessExitWatcher>,
     away_since: Option<Instant>,
     manually_reverted: bool,
+    restore_failures: u8,
+    restore_retry_at: Option<Instant>,
 }
 
 struct Cand {
@@ -741,6 +889,52 @@ fn wide_eq_lower_utf16(wide_buf: &[u16], target_lower: &[u16]) -> bool {
     folded.eq(target_lower.iter().copied())
 }
 
+struct ProcessSnapshot {
+    snap: HANDLE,
+    entry: PROCESSENTRY32W,
+    started: bool,
+}
+
+impl Drop for ProcessSnapshot {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.snap) };
+    }
+}
+
+impl ProcessSnapshot {
+    fn open() -> Result<Self> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+            .context("CreateToolhelp32Snapshot")?;
+        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        Ok(Self {
+            snap,
+            entry,
+            started: false,
+        })
+    }
+
+    fn next_entry(&mut self) -> Result<Option<&PROCESSENTRY32W>> {
+        let (res, ctx) = if !self.started {
+            self.started = true;
+            (
+                unsafe { Process32FirstW(self.snap, &mut self.entry) },
+                "Process32FirstW",
+            )
+        } else {
+            (
+                unsafe { Process32NextW(self.snap, &mut self.entry) },
+                "Process32NextW",
+            )
+        };
+        match res {
+            Ok(()) => Ok(Some(&self.entry)),
+            Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => Ok(None),
+            Err(e) => Err(e).context(ctx),
+        }
+    }
+}
+
 /// Zero-allocation process snapshot scan matching enabled rules in UTF-16.
 fn find_matching_rule_in_snapshot(
     rules: &[Rule],
@@ -749,53 +943,31 @@ fn find_matching_rule_in_snapshot(
     if rule_exes_utf16.is_empty() {
         return Ok(None);
     }
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-        .context("CreateToolhelp32Snapshot")?;
+    let mut snap = ProcessSnapshot::open()?;
     let mut best: Option<(usize, u32)> = None;
-    let result = (|| -> Result<()> {
-        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
-        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        match unsafe { Process32FirstW(snap, &mut e) } {
-            Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                return Ok(());
+    while let Some(e) = snap.next_entry()? {
+        for (rule_idx, target_utf16) in rule_exes_utf16 {
+            if best.is_some_and(|(bi, _)| *rule_idx >= bi) {
+                break;
             }
-            Err(e) => return Err(e).context("Process32FirstW"),
-        }
-        loop {
-            for (rule_idx, target_utf16) in rule_exes_utf16 {
-                if best.is_some_and(|(bi, _)| *rule_idx >= bi) {
+            if wide_eq_lower_utf16(&e.szExeFile, target_utf16) {
+                let rule = &rules[*rule_idx];
+                if sys::process_matches_rule(
+                    e.th32ProcessID,
+                    rule.exe.trim(),
+                    &rule.exe,
+                    rule.exe_path.as_deref(),
+                    rule.window_title.as_deref(),
+                ) {
+                    best = Some((*rule_idx, e.th32ProcessID));
+                    if *rule_idx == rule_exes_utf16[0].0 {
+                        return Ok(best);
+                    }
                     break;
                 }
-                if wide_eq_lower_utf16(&e.szExeFile, target_utf16) {
-                    let rule = &rules[*rule_idx];
-                    if sys::process_matches_rule(
-                        e.th32ProcessID,
-                        rule.exe.trim(),
-                        &rule.exe,
-                        rule.exe_path.as_deref(),
-                        rule.window_title.as_deref(),
-                    ) {
-                        best = Some((*rule_idx, e.th32ProcessID));
-                        if *rule_idx == rule_exes_utf16[0].0 {
-                            return Ok(());
-                        }
-                        break;
-                    }
-                }
-            }
-            match unsafe { Process32NextW(snap, &mut e) } {
-                Ok(()) => {}
-                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                    break
-                }
-                Err(e) => return Err(e).context("Process32NextW"),
             }
         }
-        Ok(())
-    })();
-    let _ = unsafe { CloseHandle(snap) };
-    result?;
+    }
     Ok(best)
 }
 
@@ -804,132 +976,76 @@ fn find_process_for_rule(rule: &Rule) -> Result<Option<u32>> {
     if target_utf16.is_empty() {
         return Ok(None);
     }
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-        .context("CreateToolhelp32Snapshot")?;
-    let mut matched_pid = None;
-    let result = (|| -> Result<()> {
-        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
-        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        match unsafe { Process32FirstW(snap, &mut e) } {
-            Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                return Ok(());
-            }
-            Err(e) => return Err(e).context("Process32FirstW"),
+    let mut snap = ProcessSnapshot::open()?;
+    while let Some(e) = snap.next_entry()? {
+        if wide_eq_lower_utf16(&e.szExeFile, &target_utf16)
+            && sys::process_matches_rule(
+                e.th32ProcessID,
+                rule.exe.trim(),
+                &rule.exe,
+                rule.exe_path.as_deref(),
+                rule.window_title.as_deref(),
+            )
+        {
+            return Ok(Some(e.th32ProcessID));
         }
-        loop {
-            if wide_eq_lower_utf16(&e.szExeFile, &target_utf16)
-                && sys::process_matches_rule(
-                    e.th32ProcessID,
-                    rule.exe.trim(),
-                    &rule.exe,
-                    rule.exe_path.as_deref(),
-                    rule.window_title.as_deref(),
-                )
-            {
-                matched_pid = Some(e.th32ProcessID);
-                break;
-            }
-            match unsafe { Process32NextW(snap, &mut e) } {
-                Ok(()) => {}
-                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                    break
-                }
-                Err(e) => return Err(e).context("Process32NextW"),
-            }
-        }
-        Ok(())
-    })();
-    let _ = unsafe { CloseHandle(snap) };
-    result?;
-    Ok(matched_pid)
+    }
+    Ok(None)
 }
 
 /// Zero-allocation process snapshot query returning PIDs whose exe matches `target_lower`.
 fn find_pids_for_exe_utf16(target_lower: &[u16], exclude_pid: u32) -> Result<Vec<u32>> {
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-        .context("CreateToolhelp32Snapshot")?;
+    let mut snap = ProcessSnapshot::open()?;
     let mut pids = Vec::new();
-    let result = (|| -> Result<()> {
-        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
-        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        match unsafe { Process32FirstW(snap, &mut e) } {
-            Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                return Ok(());
-            }
-            Err(e) => return Err(e).context("Process32FirstW"),
+    while let Some(e) = snap.next_entry()? {
+        if e.th32ProcessID != exclude_pid && wide_eq_lower_utf16(&e.szExeFile, target_lower) {
+            pids.push(e.th32ProcessID);
         }
-        loop {
-            if e.th32ProcessID != exclude_pid && wide_eq_lower_utf16(&e.szExeFile, target_lower) {
-                pids.push(e.th32ProcessID);
-            }
-            match unsafe { Process32NextW(snap, &mut e) } {
-                Ok(()) => {}
-                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                    break
-                }
-                Err(e) => return Err(e).context("Process32NextW"),
-            }
-        }
-        Ok(())
-    })();
-    let _ = unsafe { CloseHandle(snap) };
-    result?;
+    }
     Ok(pids)
 }
 
 fn process_exists_in_snapshot(pid: u32, expected_exe_utf16_lower: Option<&[u16]>) -> bool {
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+    let Ok(mut snap) = ProcessSnapshot::open() else {
         return false;
     };
-    let mut found = false;
-    let mut e: PROCESSENTRY32W = unsafe { zeroed() };
-    e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    if unsafe { Process32FirstW(snap, &mut e) }.is_ok() {
-        loop {
-            if e.th32ProcessID == pid {
-                found = expected_exe_utf16_lower
-                    .is_none_or(|target| wide_eq_lower_utf16(&e.szExeFile, target));
-                break;
-            }
-            if unsafe { Process32NextW(snap, &mut e) }.is_err() {
-                break;
-            }
+    while let Ok(Some(e)) = snap.next_entry() {
+        if e.th32ProcessID == pid {
+            return expected_exe_utf16_lower
+                .is_none_or(|target| wide_eq_lower_utf16(&e.szExeFile, target));
         }
     }
-    let _ = unsafe { CloseHandle(snap) };
-    found
+    false
 }
 
 fn processes_into(out: &mut Vec<(u32, String)>) -> Result<()> {
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-        .context("CreateToolhelp32Snapshot")?;
+    let mut snap = ProcessSnapshot::open()?;
     out.clear();
-    let result = (|| {
-        let mut e: PROCESSENTRY32W = unsafe { zeroed() };
-        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        match unsafe { Process32FirstW(snap, &mut e) } {
-            Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                return Ok(());
-            }
-            Err(e) => return Err(e).context("Process32FirstW"),
+    while let Some(e) = snap.next_entry()? {
+        out.push((e.th32ProcessID, from_wide(&e.szExeFile)));
+    }
+    Ok(())
+}
+
+fn rule_exe_already_running(sh: &SharedRef, rule: &Rule) -> bool {
+    match processes() {
+        Ok(list)
+            if list.iter().any(|(pid, n)| {
+                sys::process_matches_rule(*pid, n, &rule.exe, rule.exe_path.as_deref(), None)
+            }) =>
+        {
+            log(sh, format!("{} is already running", rule.exe));
+            true
         }
-        loop {
-            out.push((e.th32ProcessID, from_wide(&e.szExeFile)));
-            match unsafe { Process32NextW(snap, &mut e) } {
-                Ok(()) => {}
-                Err(e) if e.code() == HRESULT::from_components(1, 7, ERROR_NO_MORE_FILES.0) => {
-                    break
-                }
-                Err(e) => return Err(e).context("Process32NextW"),
-            }
+        Ok(_) => false,
+        Err(e) => {
+            log(
+                sh,
+                format!("could not check whether {} is running: {e:#}", rule.exe),
+            );
+            true
         }
-        Ok(())
-    })();
-    let _ = unsafe { CloseHandle(snap) };
-    result
+    }
 }
 
 fn processes() -> Result<Vec<(u32, String)>> {
@@ -1075,7 +1191,11 @@ enum SaveRevertResult {
     Failed,
 }
 
-fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
+fn save_revert_detailed(
+    sh: &SharedRef,
+    replace_stale: bool,
+    exclude_pid: Option<u32>,
+) -> SaveRevertResult {
     let p = match config::revert_path() {
         Ok(p) => p,
         Err(e) => {
@@ -1083,8 +1203,12 @@ fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
             return SaveRevertResult::Failed;
         }
     };
-    match revert_state(sh, false) {
-        RevertRead::Valid(_) => return SaveRevertResult::AlreadyPresent,
+    match revert_state(sh, true) {
+        RevertRead::Valid(_) => {
+            if !replace_stale || !set_aside_revert(sh, "stale") {
+                return SaveRevertResult::AlreadyPresent;
+            }
+        }
         RevertRead::OwnedByOther(pid) => {
             log(
                 sh,
@@ -1101,16 +1225,19 @@ fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
             );
             return SaveRevertResult::Failed;
         }
-        RevertRead::Expired | RevertRead::Missing => {}
+        RevertRead::Expired => {
+            set_aside_revert(sh, "expired");
+        }
+        RevertRead::Missing => {}
     }
-    match display::capture() {
+    match display::capture_for_revert() {
         Ok(m) => {
             let prev = Profile {
                 name: "previous".into(),
                 monitors: m,
                 confirmed: true,
             };
-            let windows = win_placement::capture_all();
+            let windows = win_placement::capture_all_excluding(exclude_pid);
             match config::write_revert(&p, std::process::id(), "engine", prev, windows) {
                 Ok(()) => SaveRevertResult::Created,
                 Err(e) => {
@@ -1124,10 +1251,6 @@ fn save_revert_detailed(sh: &SharedRef) -> SaveRevertResult {
             SaveRevertResult::Failed
         }
     }
-}
-
-fn save_revert(sh: &SharedRef) -> bool {
-    !matches!(save_revert_detailed(sh), SaveRevertResult::Failed)
 }
 
 fn remove_revert_file() {
@@ -1182,6 +1305,8 @@ struct Engine {
     last_cfg_sig: Option<(SystemTime, u64)>,
     pending_cfg_sig: Option<(SystemTime, u64, Instant)>,
     observed_saved_rev: u64,
+    stale_revert: bool,
+    _config_watcher: Option<ConfigDirWatcher>,
 }
 
 fn build_enabled_rule_exes(cfg: &Config) -> Vec<(usize, Vec<u16>)> {
@@ -1336,6 +1461,7 @@ impl Engine {
             (Arc::clone(&g.cfg), g.config_saved_revision, g.wake_revision)
         };
         let enabled_rule_exes = build_enabled_rule_exes(&cfg);
+        let config_watcher = ConfigDirWatcher::spawn(Arc::clone(&sh));
         let now = Instant::now();
         Engine {
             sh,
@@ -1359,6 +1485,8 @@ impl Engine {
             last_cfg_sig: config_file_sig(),
             pending_cfg_sig: None,
             observed_saved_rev: saved_rev,
+            stale_revert: false,
+            _config_watcher: config_watcher,
         }
     }
 
@@ -1394,6 +1522,12 @@ impl Engine {
         None
     }
 
+    fn active_owns_revert(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.entered && a.rule.wants_revert())
+    }
+
     fn next_focus_countdown_deadline(&self, cfg: &Config) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         let mut consider = |t: Instant| {
@@ -1408,7 +1542,14 @@ impl Engine {
             consider(c.since + Duration::from_secs(cfg.fullscreen.delay_s as u64));
         }
         if let Some(au) = &self.auto {
-            if !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab {
+            if let Some(retry_at) = au.restore_retry_at {
+                consider(retry_at);
+            } else if !au.manually_reverted
+                && cfg.fullscreen.restore_on_alt_tab
+                && RESTORE_RETRY_DELAYS
+                    .get(usize::from(au.restore_failures))
+                    .is_some()
+            {
                 if let Some(away) = au.away_since {
                     consider(away + alt_tab_delay);
                 }
@@ -1417,10 +1558,17 @@ impl Engine {
         if let Some(a) = &self.active {
             if a.rule.restore_on_alt_tab && !a.rule.surround_enabled() && !a.manually_reverted {
                 if a.entered && !a.focus_state {
-                    if a.seen_focus {
-                        consider(a.focus_since + alt_tab_delay);
-                    } else if let Some(until) = a.launch_grace_until {
-                        consider(until);
+                    if let Some(retry_at) = a.restore_retry_at {
+                        consider(retry_at);
+                    } else if RESTORE_RETRY_DELAYS
+                        .get(usize::from(a.restore_failures))
+                        .is_some()
+                    {
+                        if a.seen_focus {
+                            consider(a.focus_since + alt_tab_delay);
+                        } else if let Some(until) = a.launch_grace_until {
+                            consider(until);
+                        }
                     }
                 } else if !a.entered && a.focus_state {
                     consider(a.focus_since + alt_tab_delay);
@@ -1478,14 +1626,14 @@ impl Engine {
                 }
                 if display_changed && a.entered {
                     if old_wants_revert {
-                        revert(&self.sh);
+                        self.stale_revert = !restore_succeeded(revert(&self.sh));
                     }
                     if !a.manually_reverted
                         && (!a.rule.restore_on_alt_tab
                             || a.rule.surround_enabled()
                             || a.focus_state)
                     {
-                        a.entered = self.enter(&a.rule, &cfg.profiles);
+                        a.entered = self.enter(&a.rule, &cfg.profiles, false, Some(a.pid));
                         a.since = Instant::now();
                         a.applies = 0;
                         a.last_window_attempt = None;
@@ -1509,7 +1657,7 @@ impl Engine {
                         );
                     }
                 } else if alt_tab_toggled_off && !a.entered && !a.manually_reverted {
-                    a.entered = self.enter(&a.rule, &cfg.profiles);
+                    a.entered = self.enter(&a.rule, &cfg.profiles, false, Some(a.pid));
                     a.since = Instant::now();
                     a.applies = 0;
                     a.last_window_attempt = None;
@@ -1532,25 +1680,31 @@ impl Engine {
                     ),
                 );
                 if a.entered && a.rule.wants_revert() {
-                    revert(&self.sh);
+                    self.stale_revert = !restore_succeeded(revert(&self.sh));
                 }
                 set_status(&self.sh, "idle");
             }
         }
-        if let Some(p) = &self.pending {
-            let still_exists = self.cfg.rules.iter().any(|r| same_rule(r, &p.rule));
-            if !still_exists {
-                if let Some(removed) = self.pending.take() {
-                    log(
-                        &self.sh,
-                        format!("pending rule for {} was removed", removed.rule.exe),
-                    );
-                    if removed.rule.wants_revert() && self.active.is_none() {
-                        revert(&self.sh);
-                    }
-                    if self.active.is_none() {
-                        set_status(&self.sh, "idle");
-                    }
+        if let Some(mut p) = self.pending.take() {
+            if let Some(updated) = self
+                .cfg
+                .rules
+                .iter()
+                .find(|r| r.enabled && same_rule(r, &p.rule))
+                .cloned()
+            {
+                p.rule = updated;
+                self.pending = Some(p);
+            } else {
+                log(
+                    &self.sh,
+                    format!("pending rule for {} was disabled or removed", p.rule.exe),
+                );
+                if p.rule.wants_revert() && !p.manually_reverted && !self.active_owns_revert() {
+                    self.stale_revert = !restore_succeeded(revert(&self.sh));
+                }
+                if self.active.is_none() {
+                    set_status(&self.sh, "idle");
                 }
             }
         }
@@ -1574,6 +1728,7 @@ impl Engine {
         };
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
+            CONFIG_FILE_DIRTY.store(false, Ordering::Release);
             self.last_cfg_sig = config_file_sig();
             self.pending_cfg_sig = None;
             if cfg_updated {
@@ -1585,11 +1740,12 @@ impl Engine {
             return;
         }
         let sync_requested = CONFIG_SYNC_REQUESTED.swap(false, Ordering::AcqRel);
+        let file_dirty = CONFIG_FILE_DIRTY.swap(false, Ordering::AcqRel);
         if sync_requested {
             self.last_cfg_sig = None;
             self.pending_cfg_sig = None;
         }
-        if !sync_requested && self.pending_cfg_sig.is_none() {
+        if !sync_requested && !file_dirty && self.pending_cfg_sig.is_none() {
             return;
         }
         let Some(current_sig) = config_file_sig() else {
@@ -1671,15 +1827,24 @@ impl Engine {
     }
 
     /// Switch to the game layout: save the current one, apply the profile, HDR, and monitor isolation.
-    fn enter(&mut self, rule: &Rule, profiles: &BTreeMap<String, Profile>) -> bool {
+    fn enter(
+        &mut self,
+        rule: &Rule,
+        profiles: &BTreeMap<String, Profile>,
+        allow_replace_stale: bool,
+        exclude_pid: Option<u32>,
+    ) -> bool {
         let _seq = lock_display_seq();
         if ENGINE_STOP.load(Ordering::Acquire) {
             return false;
         }
         let sh = self.sh.clone();
         let created_revert = if rule.wants_revert() {
-            match save_revert_detailed(&sh) {
-                SaveRevertResult::Created => true,
+            match save_revert_detailed(&sh, allow_replace_stale && self.stale_revert, exclude_pid) {
+                SaveRevertResult::Created => {
+                    self.stale_revert = false;
+                    true
+                }
                 SaveRevertResult::AlreadyPresent => false,
                 SaveRevertResult::Failed => return false,
             }
@@ -1777,13 +1942,60 @@ impl Engine {
         true
     }
 
-    fn leave_auto(&mut self) {
-        if self.auto.as_ref().is_some_and(|au| !au.manually_reverted) {
-            revert(&self.sh);
+    fn leave_auto(&mut self, mode: LeaveAutoMode) -> bool {
+        let Some(mut au) = self.auto.take() else {
+            self.cand = None;
+            return true;
+        };
+        if au.manually_reverted || restore_succeeded(revert(&self.sh)) {
+            if !au.manually_reverted {
+                self.stale_revert = false;
+            }
+            self.cand = None;
+            set_status(&self.sh, "idle");
+            return true;
         }
-        self.auto = None;
-        self.cand = None;
-        set_status(&self.sh, "idle");
+        match mode {
+            LeaveAutoMode::Handoff => {
+                self.cand = None;
+                false
+            }
+            LeaveAutoMode::AltTab => {
+                au.restore_retry_at = next_restore_retry(&mut au.restore_failures, Instant::now());
+                if au.restore_retry_at.is_none() {
+                    log(
+                        &self.sh,
+                        format!(
+                            "alt-tab restore for {} failed after retries; will retry on exit",
+                            au.exe
+                        ),
+                    );
+                }
+                set_status(&self.sh, format!("{} (restore pending)", au.exe));
+                self.auto = Some(au);
+                false
+            }
+            LeaveAutoMode::Ended => {
+                if let Some(retry_at) = next_restore_retry(&mut au.restore_failures, Instant::now())
+                {
+                    au.restore_retry_at = Some(retry_at);
+                    set_status(&self.sh, format!("{} (restore pending)", au.exe));
+                    self.auto = Some(au);
+                } else {
+                    log(
+                        &self.sh,
+                        format!(
+                            "restore for {} failed after retries; keeping revert.json",
+                            au.exe
+                        ),
+                    );
+                    self.stale_revert = true;
+                    self.cand = None;
+                    set_status(&self.sh, "restore failed");
+                }
+                false
+            }
+        }
     }
 
     fn clear_tracked_on_watcher_disabled(&mut self) {
@@ -1802,7 +2014,7 @@ impl Engine {
         self.fg_recheck_until = None;
         self.last_fg_recheck = None;
         if should_revert {
-            revert(&self.sh);
+            self.stale_revert = !restore_succeeded(revert(&self.sh));
         }
         set_status(&self.sh, "idle");
     }
@@ -1825,7 +2037,7 @@ impl Engine {
                                 &self.sh,
                                 "found a saved layout from a previous session, restoring",
                             );
-                            revert(&self.sh);
+                            self.stale_revert = !restore_succeeded(revert(&self.sh));
                         }
                     }
                     Err(e) => log(
@@ -1943,14 +2155,14 @@ impl Engine {
             return log(&sh, format!("rule {} has no launch target", rule.exe));
         };
         if self.auto.is_some() {
-            self.leave_auto();
+            self.leave_auto(LeaveAutoMode::Handoff);
         }
         self.cand = None;
         log(
             &sh,
             format!("launching {}: switching displays first", rule.exe),
         );
-        if !self.enter(&rule, &cfg.profiles) {
+        if !self.enter(&rule, &cfg.profiles, true, None) {
             return log(
                 &sh,
                 format!("launch aborted for {}: display switch failed", rule.exe),
@@ -2006,7 +2218,7 @@ impl Engine {
                     || crate::nvapi::is_surround_active()
                     || crate::nvapi::has_scaling_config_snapshot()
                 {
-                    revert(&sh);
+                    self.stale_revert = !restore_succeeded(revert(&sh));
                 } else {
                     log(&sh, "no saved layout - switching all monitors on");
                     match display::enable_all() {
@@ -2028,6 +2240,8 @@ impl Engine {
                             exit_watcher,
                             away_since: None,
                             manually_reverted: true,
+                            restore_failures: 0,
+                            restore_retry_at: None,
                         });
                     }
                 }
@@ -2035,6 +2249,8 @@ impl Engine {
                 if let Some(au) = &mut self.auto {
                     au.manually_reverted = true;
                     au.away_since = None;
+                    au.restore_failures = 0;
+                    au.restore_retry_at = None;
                     log(
                         &sh,
                         format!(
@@ -2063,6 +2279,8 @@ impl Engine {
                     a.entered = false;
                     a.manually_reverted = true;
                     a.launch_grace_until = None;
+                    a.restore_failures = 0;
+                    a.restore_retry_at = None;
                     log(
                         &sh,
                         format!(
@@ -2085,7 +2303,14 @@ impl Engine {
                     log(&sh, "only one monitor is active");
                     return;
                 }
-                let created = save_revert_detailed(&sh);
+                let replace_stale = self.active.is_none()
+                    && self.auto.is_none()
+                    && self.pending.is_none()
+                    && self.stale_revert;
+                let created = save_revert_detailed(&sh, replace_stale, None);
+                if matches!(created, SaveRevertResult::Created) {
+                    self.stale_revert = false;
+                }
                 if matches!(created, SaveRevertResult::Failed) {
                     return;
                 }
@@ -2120,27 +2345,8 @@ impl Engine {
                     );
                 }
                 let token = Self::rule_launch_token(&rule);
-                match processes() {
-                    Ok(processes)
-                        if processes.iter().any(|(pid, n)| {
-                            sys::process_matches_rule(
-                                *pid,
-                                n,
-                                &rule.exe,
-                                rule.exe_path.as_deref(),
-                                None,
-                            )
-                        }) =>
-                    {
-                        return log(&sh, format!("{} is already running", rule.exe));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        return log(
-                            &sh,
-                            format!("could not check whether {} is running: {e:#}", rule.exe),
-                        );
-                    }
+                if rule_exe_already_running(&sh, &rule) {
+                    return;
                 }
                 if let Some(pre) = rule
                     .pre_launch
@@ -2184,27 +2390,8 @@ impl Engine {
                         ),
                     );
                 }
-                match processes() {
-                    Ok(processes)
-                        if processes.iter().any(|(pid, n)| {
-                            sys::process_matches_rule(
-                                *pid,
-                                n,
-                                &rule.exe,
-                                rule.exe_path.as_deref(),
-                                None,
-                            )
-                        }) =>
-                    {
-                        return log(&sh, format!("{} is already running", rule.exe));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        return log(
-                            &sh,
-                            format!("could not check whether {} is running: {e:#}", rule.exe),
-                        );
-                    }
+                if rule_exe_already_running(&sh, &rule) {
+                    return;
                 }
                 self.finish_launch(rule, &cfg);
             }
@@ -2261,7 +2448,14 @@ impl Engine {
             }
             Cmd::EnableSurround(sr) => {
                 let _seq = lock_display_seq();
-                let created = save_revert_detailed(&sh);
+                let replace_stale = self.active.is_none()
+                    && self.auto.is_none()
+                    && self.pending.is_none()
+                    && self.stale_revert;
+                let created = save_revert_detailed(&sh, replace_stale, None);
+                if matches!(created, SaveRevertResult::Created) {
+                    self.stale_revert = false;
+                }
                 if matches!(created, SaveRevertResult::Failed) {
                     return;
                 }
@@ -2297,7 +2491,7 @@ impl Engine {
                 }
             }
             Cmd::DisableSurround => {
-                revert(&sh);
+                self.stale_revert = !restore_succeeded(revert(&sh));
                 self.auto = None;
                 self.cand = None;
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
@@ -2308,6 +2502,8 @@ impl Engine {
                     a.entered = false;
                     a.manually_reverted = true;
                     a.launch_grace_until = None;
+                    a.restore_failures = 0;
+                    a.restore_retry_at = None;
                     set_status(&sh, format!("{} paused", a.exe));
                 } else if let Some(pending) = &self.pending {
                     set_status(&sh, format!("{} paused", pending.rule.exe));
@@ -2322,7 +2518,7 @@ impl Engine {
         let sh = self.sh.clone();
         log(&sh, format!("detected {} (pid {pid})", r.exe));
         if self.auto.is_some() {
-            self.leave_auto();
+            self.leave_auto(LeaveAutoMode::Handoff);
         }
         self.cand = None;
         self.fg_recheck_pid = None;
@@ -2340,8 +2536,22 @@ impl Engine {
         }
         let manually_reverted = pending_manual_revert.unwrap_or(false);
         let mut entered = launched_by_us && !manually_reverted;
+        if !entered
+            && !manually_reverted
+            && r.wants_revert()
+            && r.restore_on_alt_tab
+            && !r.surround_enabled()
+            && !self.stale_revert
+            && has_unexpired_revert()
+        {
+            entered = true;
+            log(
+                &sh,
+                format!("adopted existing recovery layout for {}", r.exe),
+            );
+        }
         if !entered && !manually_reverted && (!r.restore_on_alt_tab || r.surround_enabled()) {
-            entered = self.enter(r, &cfg.profiles);
+            entered = self.enter(r, &cfg.profiles, true, Some(pid));
         }
         let launch_grace_until =
             if launched_by_us && entered && r.restore_on_alt_tab && !r.surround_enabled() {
@@ -2385,6 +2595,8 @@ impl Engine {
             focus_state: false,
             focus_since: Instant::now(),
             launch_grace_until,
+            restore_failures: 0,
+            restore_retry_at: None,
         });
     }
 
@@ -2501,11 +2713,11 @@ impl Engine {
 
         if let Some(p) = &self.pending {
             if p.since.elapsed() > Duration::from_secs(cfg.launch_timeout_s) {
-                let wants = p.rule.wants_revert();
+                let wants = p.rule.wants_revert() && !p.manually_reverted;
                 log(&sh, format!("{} did not start in time", p.rule.exe));
                 self.pending = None;
-                if wants && self.active.is_none() {
-                    revert(&sh);
+                if wants && !self.active_owns_revert() {
+                    self.stale_revert = !restore_succeeded(revert(&sh));
                 }
                 if self.active.is_none() {
                     set_status(&sh, "idle");
@@ -2554,7 +2766,8 @@ impl Engine {
                 }
                 log(&sh, format!("{} exited", a.exe));
                 if a.entered && a.rule.wants_revert() {
-                    revert_with_hook(&sh, a.rule.post_exit.as_deref());
+                    self.stale_revert =
+                        !restore_succeeded(revert_with_hook(&sh, a.rule.post_exit.as_deref()));
                 } else {
                     run_hook_command(&sh, "post-exit", a.rule.post_exit.as_deref());
                 }
@@ -2643,7 +2856,13 @@ impl Engine {
         }
 
         if let Some(mut au) = self.auto.take() {
-            if au.manually_reverted && !cfg.fullscreen.enabled {
+            if !au.manually_reverted && !cfg.fullscreen.enabled {
+                let retry_due = au.restore_retry_at.is_none_or(|t| Instant::now() >= t);
+                self.auto = Some(au);
+                if retry_due {
+                    self.leave_auto(LeaveAutoMode::Ended);
+                }
+            } else if au.manually_reverted && !cfg.fullscreen.enabled {
                 self.cand = None;
                 set_status(&sh, "idle");
             } else {
@@ -2672,9 +2891,14 @@ impl Engine {
                             .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         self.auto = Some(au);
                     } else {
-                        log(&sh, "fullscreen game closed");
+                        let retry_due = au.restore_retry_at.is_none_or(|t| Instant::now() >= t);
+                        if retry_due && au.restore_failures == 0 {
+                            log(&sh, "fullscreen game closed");
+                        }
                         self.auto = Some(au);
-                        self.leave_auto();
+                        if retry_due {
+                            self.leave_auto(LeaveAutoMode::Ended);
+                        }
                     }
                 } else {
                     self.auto = Some(au);
@@ -2759,6 +2983,8 @@ impl Engine {
                         a.pid = fpid;
                         a.seen_focus = true;
                         a.launch_grace_until = None;
+                        a.restore_failures = 0;
+                        a.restore_retry_at = None;
                     }
                     if same_exe != a.focus_state {
                         a.focus_state = same_exe;
@@ -2766,30 +2992,31 @@ impl Engine {
                     }
                     match active_focus_action(&a, same_exe, a.focus_since.elapsed() >= delay, now) {
                         Some(ActiveFocusAction::Restore) => {
-                            let reason = if a.seen_focus {
-                                format!("{} lost focus - restoring layout", a.exe)
-                            } else {
-                                format!(
-                                    "{} did not take foreground focus - restoring layout",
-                                    a.exe
-                                )
-                            };
-                            log(&sh, reason);
+                            if a.restore_failures == 0 {
+                                let reason = if a.seen_focus {
+                                    format!("{} lost focus - restoring layout", a.exe)
+                                } else {
+                                    format!(
+                                        "{} did not take foreground focus - restoring layout",
+                                        a.exe
+                                    )
+                                };
+                                log(&sh, reason);
+                            }
                             revert_needed = true;
-                            a.entered = false;
-                            a.launch_grace_until = None;
-                            set_status(&sh, format!("{} in background", a.exe));
                         }
                         Some(ActiveFocusAction::Reapply) => {
                             log(
                                 &sh,
                                 format!("{} has focus again - switching display", a.exe),
                             );
-                            if self.enter(&a.rule, &cfg.profiles) {
+                            if self.enter(&a.rule, &cfg.profiles, false, Some(a.pid)) {
                                 a.entered = true;
                                 a.since = Instant::now();
                                 a.applies = 0;
                                 a.last_window_attempt = None;
+                                a.restore_failures = 0;
+                                a.restore_retry_at = None;
                                 set_status(&sh, format!("game running: {}", a.exe));
                             } else {
                                 a.focus_since = Instant::now() + Duration::from_secs(5);
@@ -2806,21 +3033,42 @@ impl Engine {
                     if active_focus_action(&a, false, a.focus_since.elapsed() >= delay, now)
                         == Some(ActiveFocusAction::Restore)
                     {
-                        let reason = if a.seen_focus {
-                            format!("{} lost focus - restoring layout", a.exe)
-                        } else {
-                            format!("{} did not take foreground focus - restoring layout", a.exe)
-                        };
-                        log(&sh, reason);
+                        if a.restore_failures == 0 {
+                            let reason = if a.seen_focus {
+                                format!("{} lost focus - restoring layout", a.exe)
+                            } else {
+                                format!(
+                                    "{} did not take foreground focus - restoring layout",
+                                    a.exe
+                                )
+                            };
+                            log(&sh, reason);
+                        }
                         revert_needed = true;
-                        a.entered = false;
-                        a.launch_grace_until = None;
-                        set_status(&sh, format!("{} in background", a.exe));
                     }
                 }
             }
             if revert_needed {
-                revert(&sh);
+                if restore_succeeded(revert(&sh)) {
+                    self.stale_revert = false;
+                    a.entered = false;
+                    a.launch_grace_until = None;
+                    a.restore_failures = 0;
+                    a.restore_retry_at = None;
+                    set_status(&sh, format!("{} in background", a.exe));
+                } else {
+                    a.restore_retry_at = next_restore_retry(&mut a.restore_failures, now);
+                    if a.restore_retry_at.is_none() {
+                        log(
+                            &sh,
+                            format!(
+                                "alt-tab restore for {} failed after retries; will retry on exit",
+                                a.exe
+                            ),
+                        );
+                    }
+                    set_status(&sh, format!("{} (restore pending)", a.exe));
+                }
             }
             self.active = Some(a);
             return fg;
@@ -2830,8 +3078,12 @@ impl Engine {
         }
 
         if !cfg.fullscreen.enabled {
-            if self.auto.is_some() {
-                self.leave_auto();
+            if self
+                .auto
+                .as_ref()
+                .is_some_and(|au| au.restore_retry_at.is_none_or(|t| now >= t))
+            {
+                self.leave_auto(LeaveAutoMode::Ended);
             }
             self.cand = None;
             return fg;
@@ -2839,47 +3091,50 @@ impl Engine {
 
         if let Some(mut au) = self.auto.take() {
             if !au.manually_reverted && cfg.fullscreen.restore_on_alt_tab {
-                match fg {
-                    Some((hwnd, fpid)) => {
-                        let same_exe = if fpid == au.pid {
-                            true
-                        } else {
-                            self.exe_for_pid(fpid)
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe))
-                        };
-                        if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
-                            au.away_since = None;
-                            self.auto = Some(au);
-                            return fg;
-                        }
-                        if same_exe {
-                            if fpid != au.pid {
-                                au.proc_handle = OwnedProcess::open(fpid);
-                                au.exit_watcher = au
-                                    .proc_handle
-                                    .as_ref()
-                                    .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
-                            }
-                            au.pid = fpid;
-                            au.away_since = None;
-                        } else {
-                            let since = *au.away_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= delay {
-                                log(&sh, "left the fullscreen game - monitors back on");
-                                self.auto = Some(au);
-                                self.leave_auto();
-                                return fg;
-                            }
-                        }
+                let mut stayed = false;
+                if let Some((hwnd, fpid)) = fg {
+                    let same_exe = if fpid == au.pid {
+                        true
+                    } else {
+                        self.exe_for_pid(fpid)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&au.exe))
+                    };
+                    if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
+                        au.away_since = None;
+                        self.auto = Some(au);
+                        return fg;
                     }
-                    None => {
-                        let since = *au.away_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= delay {
-                            log(&sh, "left the fullscreen game - monitors back on");
-                            self.auto = Some(au);
-                            self.leave_auto();
-                            return fg;
+                    if same_exe {
+                        if fpid != au.pid {
+                            au.proc_handle = OwnedProcess::open(fpid);
+                            au.exit_watcher = au
+                                .proc_handle
+                                .as_ref()
+                                .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         }
+                        au.pid = fpid;
+                        au.away_since = None;
+                        au.restore_failures = 0;
+                        au.restore_retry_at = None;
+                        stayed = true;
+                    }
+                }
+                if !stayed {
+                    let should_leave = if let Some(retry_at) = au.restore_retry_at {
+                        now >= retry_at
+                    } else {
+                        RESTORE_RETRY_DELAYS
+                            .get(usize::from(au.restore_failures))
+                            .is_some()
+                            && au.away_since.get_or_insert(now).elapsed() >= delay
+                    };
+                    if should_leave {
+                        if au.restore_failures == 0 {
+                            log(&sh, "left the fullscreen game - monitors back on");
+                        }
+                        self.auto = Some(au);
+                        self.leave_auto(LeaveAutoMode::AltTab);
+                        return fg;
                     }
                 }
             }
@@ -2976,7 +3231,11 @@ impl Engine {
                 c.exe
             ),
         );
-        if !save_revert(&sh) {
+        let created = save_revert_detailed(&sh, self.stale_revert, Some(c.pid));
+        if matches!(created, SaveRevertResult::Created) {
+            self.stale_revert = false;
+        }
+        if matches!(created, SaveRevertResult::Failed) {
             self.retry_after = Some(Instant::now() + Duration::from_secs(60));
             return;
         }
@@ -2996,6 +3255,8 @@ impl Engine {
                     exit_watcher,
                     away_since: None,
                     manually_reverted: false,
+                    restore_failures: 0,
+                    restore_retry_at: None,
                 });
             }
             Err(e) => {
@@ -3029,6 +3290,17 @@ impl Engine {
             if should_scan_processes(&cfg, tracked_work) {
                 let proc_exited = PROCESS_EXIT_PENDING.swap(false, Ordering::AcqRel);
                 let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
+                if POWER_RESUME_PENDING.swap(false, Ordering::AcqRel) {
+                    self.last_scan = None;
+                    self.cand = None;
+                    self.retry_after = None;
+                    if let Some(au) = self.auto.as_mut() {
+                        au.away_since = None;
+                    }
+                    if let Some(a) = self.active.as_mut().filter(|a| a.entered && !a.focus_state) {
+                        a.focus_since = Instant::now();
+                    }
+                }
 
                 // Instant 0ms foreground rule match on WinEvent without full process scan.
                 if fg_woken
@@ -3083,9 +3355,15 @@ impl Engine {
                     .as_ref()
                     .and_then(Active::next_window_scan_deadline)
                     .is_some_and(|d| Instant::now() >= d);
+                let auto_retry_due = self
+                    .auto
+                    .as_ref()
+                    .and_then(|au| au.restore_retry_at)
+                    .is_some_and(|t| Instant::now() >= t);
                 let due = self.last_scan.is_none()
                     || proc_exited
                     || window_scan_due
+                    || auto_retry_due
                     || scan_interval.is_some_and(|interval| scan_elapsed >= interval);
                 if due {
                     let was_tracking = self.active.is_some() || self.auto.is_some();

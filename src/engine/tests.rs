@@ -60,6 +60,8 @@ fn active_focus_action_transitions_correctly() {
         focus_state: false,
         focus_since: now,
         launch_grace_until: None,
+        restore_failures: 0,
+        restore_retry_at: None,
     };
     assert_eq!(
         active_focus_action(&a, false, true, now),
@@ -247,4 +249,65 @@ fn classify_fullscreen_target_filters_correctly() {
         classify_fullscreen_target(&fs, 1, "player.exe"),
         FullscreenTarget::Allowed
     );
+}
+
+#[test]
+fn restore_retry_backoff_and_exhaustion() {
+    let now = Instant::now();
+    let mut failures = 0u8;
+    assert_eq!(
+        next_restore_retry(&mut failures, now),
+        Some(now + Duration::from_secs(5))
+    );
+    assert_eq!(
+        next_restore_retry(&mut failures, now),
+        Some(now + Duration::from_secs(15))
+    );
+    assert_eq!(
+        next_restore_retry(&mut failures, now),
+        Some(now + Duration::from_secs(60))
+    );
+    assert_eq!(next_restore_retry(&mut failures, now), None);
+
+    assert!(restore_succeeded(RestoreResult::Restored));
+    assert!(restore_succeeded(RestoreResult::NoSavedLayout {
+        scaling_complete: true
+    }));
+    assert!(!restore_succeeded(RestoreResult::NoSavedLayout {
+        scaling_complete: false
+    }));
+    assert!(!restore_succeeded(RestoreResult::Incomplete));
+    assert!(!restore_succeeded(RestoreResult::Failed));
+
+    let mut a = Active {
+        exe: "cs2.exe".into(),
+        exe_utf16_lower: encode_lower_utf16("cs2.exe"),
+        pid: 100,
+        proc_handle: None,
+        exit_watcher: None,
+        rule: Rule {
+            restore_on_alt_tab: true,
+            ..Default::default()
+        },
+        since: now,
+        applies: 0,
+        last_window_attempt: None,
+        entered: true,
+        manually_reverted: false,
+        window_rule_failed: false,
+        seen_focus: true,
+        focus_state: false,
+        focus_since: now,
+        launch_grace_until: None,
+        restore_failures: 1,
+        restore_retry_at: Some(now + Duration::from_secs(5)),
+    };
+    assert_eq!(active_focus_action(&a, false, true, now), None);
+    assert_eq!(
+        active_focus_action(&a, false, false, now + Duration::from_secs(5)),
+        Some(ActiveFocusAction::Restore)
+    );
+    a.restore_failures = 3;
+    a.restore_retry_at = None;
+    assert_eq!(active_focus_action(&a, false, true, now), None);
 }

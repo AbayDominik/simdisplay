@@ -610,9 +610,19 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
                 sr.bezel_px = clamped_bezel;
                 changed = true;
             }
-            if sr.enabled && rule.restore_on_alt_tab {
-                rule.restore_on_alt_tab = false;
-                changed = true;
+            if sr.enabled {
+                if rule.restore_on_alt_tab {
+                    rule.restore_on_alt_tab = false;
+                    changed = true;
+                }
+                if rule.isolate {
+                    rule.isolate = false;
+                    changed = true;
+                }
+                if rule.keep_monitor.is_some() {
+                    rule.keep_monitor = None;
+                    changed = true;
+                }
             }
         }
 
@@ -730,6 +740,18 @@ pub fn config_path() -> Result<PathBuf> {
 
 pub fn revert_path() -> Result<PathBuf> {
     Ok(dir()?.join("revert.json"))
+}
+
+/// Constant-time byte-slice comparison for tokens and checksums.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn log_path() -> Result<PathBuf> {
@@ -1127,6 +1149,8 @@ mod tests {
         cfg.rules.push(Rule {
             exe: "Le Mans Ultimate.exe".into(),
             revert_on_exit: false,
+            isolate: true,
+            keep_monitor: Some("display-1".into()),
             restore_on_alt_tab: true,
             surround: Some(SurroundRule {
                 enabled: true,
@@ -1140,6 +1164,8 @@ mod tests {
         });
         assert!(cfg.normalize());
         assert!(!cfg.rules[0].restore_on_alt_tab);
+        assert!(!cfg.rules[0].isolate);
+        assert!(cfg.rules[0].keep_monitor.is_none());
         assert!(cfg.rules[0].revert_on_exit);
         assert!(cfg.rules[0].surround_enabled());
     }
