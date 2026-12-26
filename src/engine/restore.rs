@@ -311,9 +311,10 @@ fn restore_nvapi_scaling(sh: &SharedRef) -> ScalingRestoreOutcome {
 }
 
 /// Restore the layout saved before the last switch (turns monitors back on first if needed).
-pub(super) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) {
-    revert(sh);
+pub(super) fn revert_with_hook(sh: &SharedRef, post_exit: Option<&str>) -> RestoreResult {
+    let res = revert(sh);
     run_hook_command(sh, "post-exit", post_exit);
+    res
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
