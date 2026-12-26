@@ -457,24 +457,26 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool
                 }
             }
             if apply_res.is_ok() {
-                if should_restore_scaling {
-                    // Run window re-verification and taskbar edge recovery in the background
-                    // so normal restores add zero delay.
-                    let settle_ms = if scaling_outcome.restarted_adapter {
-                        600
+                notify_display_changed(sh);
+                if should_restore_scaling || !rf.windows.is_empty() {
+                    // Run window restoration and taskbar recovery off the critical path so
+                    // display restores finish immediately while still catching late moves.
+                    let delays: &[u64] = if should_restore_scaling {
+                        if scaling_outcome.restarted_adapter {
+                            &[600, 1600]
+                        } else {
+                            &[400, 1000]
+                        }
                     } else {
-                        400
-                    };
-                    let followup_ms = if scaling_outcome.restarted_adapter {
-                        1600
-                    } else {
-                        1000
+                        &[0, 250, 850]
                     };
                     let saved_windows = rf.windows;
                     let sh_bg = Arc::clone(sh);
                     let place = move || {
-                        for wait_ms in [settle_ms, followup_ms] {
-                            thread::sleep(Duration::from_millis(wait_ms));
+                        for &wait_ms in delays {
+                            if wait_ms > 0 {
+                                thread::sleep(Duration::from_millis(wait_ms));
+                            }
                             if RESTORE_GENERATION.load(Ordering::Acquire) != gen {
                                 return;
                             }
@@ -482,7 +484,8 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool
                                 let _ = win_placement::restore_all(&saved_windows);
                             }
                         }
-                        if wait || SHUTTING_DOWN.load(Ordering::Acquire) {
+                        if !should_restore_scaling || wait || SHUTTING_DOWN.load(Ordering::Acquire)
+                        {
                             return;
                         }
                         // Give Explorer extra time in the background before checking taskbar edge so
@@ -530,8 +533,6 @@ fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool
                     } else {
                         thread::spawn(place);
                     }
-                } else if !rf.windows.is_empty() {
-                    let _ = win_placement::restore_all(&rf.windows);
                 }
                 if scaling_outcome.complete {
                     log(sh, "previous layout restored");

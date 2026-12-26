@@ -114,6 +114,8 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub cfg: Option<Config>,
     pub config_saved_revision: u64,
+    #[serde(default)]
+    pub display_revision: u64,
     pub status: String,
     pub elevated: bool,
     pub tray_ok: bool,
@@ -144,7 +146,16 @@ fn build_snapshot(
     since_log_count: u64,
     since_cfg_rev: Option<u64>,
 ) -> UiSnapshot {
-    let (cfg, config_saved_revision, status, elevated, logs, logs_incremental, log_count) = {
+    let (
+        cfg,
+        config_saved_revision,
+        display_revision,
+        status,
+        elevated,
+        logs,
+        logs_incremental,
+        log_count,
+    ) = {
         let g = engine::lock(shared);
         let cfg = if since_cfg_rev == Some(g.config_saved_revision) {
             None
@@ -171,6 +182,7 @@ fn build_snapshot(
         (
             cfg,
             g.config_saved_revision,
+            g.display_revision,
             g.status.clone(),
             g.elevated,
             logs,
@@ -190,6 +202,7 @@ fn build_snapshot(
     UiSnapshot {
         cfg,
         config_saved_revision,
+        display_revision,
         status,
         elevated,
         tray_ok: tray_ok.load(Ordering::Acquire),

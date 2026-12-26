@@ -954,14 +954,13 @@ where
     loop {
         if let Ok(active) = enumerate() {
             if predicate(&active) {
-                thread::sleep(Duration::from_millis(120));
                 return;
             }
         }
         if Instant::now() >= deadline {
             return;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -1225,21 +1224,32 @@ fn apply_inner(
         });
 
         // Verify live resolution/position/orientation after commit (skipping DPI & HDR
-        // queries which are applied in step 3); if an exclusive-fullscreen game finished
-        // releasing late and reset the mode, re-commit once.
-        if let Ok(live_active) = enumerate() {
-            if let Ok(live) = capture_from_active(&live_active, false, false) {
-                if !layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
-                    thread::sleep(Duration::from_millis(200));
-                    let _ = commit_mode_plan(&cur, &resolved_indices, &plan, false);
-                    wait_until_displays(Duration::from_millis(2000), |active| {
-                        active.len() == wanted_monitors.len()
-                            && resolve_monitors(active, &wanted_monitors)
-                                .iter()
-                                .all(Option::is_some)
-                    });
+        // queries which are applied in step 3); poll briefly before re-committing so a
+        // slow-reporting driver never triggers an unnecessary second full mode switch.
+        let mut layout_settled = false;
+        let settle_deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            if let Ok(live_active) = enumerate() {
+                if let Ok(live) = capture_from_active(&live_active, false, false) {
+                    if layout::same_layout_mode(&live, &wanted_monitors, false, false, false) {
+                        layout_settled = true;
+                        break;
+                    }
                 }
             }
+            if Instant::now() >= settle_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !layout_settled {
+            let _ = commit_mode_plan(&cur, &resolved_indices, &plan, false);
+            wait_until_displays(Duration::from_millis(2000), |active| {
+                active.len() == wanted_monitors.len()
+                    && resolve_monitors(active, &wanted_monitors)
+                        .iter()
+                        .all(Option::is_some)
+            });
         }
     }
 
@@ -1548,14 +1558,13 @@ pub fn isolate(keep: &str) -> Result<()> {
             m.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
         }
     }
-    let base = SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | sdc_virtual_flags(&paths);
-    let persist_flags =
-        SET_DISPLAY_CONFIG_FLAGS(base | SDC_SAVE_TO_DATABASE.0 | SDC_ALLOW_CHANGES.0);
-    let mut r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), persist_flags) };
-    if r != 0 {
-        let fallback_flags = SET_DISPLAY_CONFIG_FLAGS(base | SDC_ALLOW_CHANGES.0);
-        r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), fallback_flags) };
-    }
+    let flags = SET_DISPLAY_CONFIG_FLAGS(
+        SDC_APPLY.0
+            | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+            | SDC_ALLOW_CHANGES.0
+            | sdc_virtual_flags(&paths),
+    );
+    let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
     if r == 0 {
         wait_until_displays(Duration::from_millis(4000), |active| {
             active.len() == 1 && active[0].device_path == keep

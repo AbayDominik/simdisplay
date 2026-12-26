@@ -107,6 +107,7 @@ struct App {
     tray_ok: bool,
     cached_cfg: Config,
     cached_cfg_rev: u64,
+    cached_display_rev: u64,
     cached_status: String,
     elevated: bool,
     scaling_restore_task_ready: bool,
@@ -279,6 +280,7 @@ impl App {
             tray_ok: initial.tray_ok,
             cached_cfg: initial_cfg,
             cached_cfg_rev: initial.config_saved_revision,
+            cached_display_rev: initial.display_revision,
             cached_status: initial.status,
             elevated: initial.elevated,
             scaling_restore_task_ready: sys::scaling_restore_task_installed(),
@@ -376,8 +378,17 @@ impl App {
                     .unwrap_or_else(|e| e.into_inner()) = (cfg, snap.config_saved_revision);
             }
         }
-        if self.cached_status != snap.status {
+        let status_changed = self.cached_status != snap.status;
+        if status_changed {
             self.cached_status = snap.status;
+        }
+        let display_changed = snap.display_revision != self.cached_display_rev;
+        if display_changed {
+            self.cached_display_rev = snap.display_revision;
+        }
+        if display_changed || status_changed {
+            self.refresh_monitors();
+            self.last_monitor_refresh = Instant::now();
         }
         if let Some(logs) = snap.logs {
             if snap.logs_incremental {

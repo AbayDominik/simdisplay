@@ -1,3 +1,16 @@
+## [1.3.4] - 2026-12-26
+
+### Fixes
+- **Preserve desktop resolution on Alt-Tab:** Removed `SDC_SAVE_TO_DATABASE` from `display::isolate()` so games running in fullscreen at a lower resolution (such as CS2 at 1280x960) no longer overwrite Windows' saved 1-monitor desktop resolution.
+- **Instant Overview & Layouts monitor refresh:** Exposed `display_revision` in the IPC `UiSnapshot` and notified the GUI immediately after restore finishes, refreshing the live monitor map the moment displays or status change instead of waiting up to 60 seconds.
+- **Restore windows back to secondary monitors:** Runs non-blocking background `win_placement::restore_all()` settle passes (0 ms, 250 ms, 850 ms) for non-Surround restores too, catching windows that Explorer finishes moving onto the primary monitor after side monitors wake up.
+
+### Performance
+- **Faster display switches & restores:** Cut `wait_until_displays()` polling from 100 ms + a blind 120 ms delay to 25 ms with zero post-ready sleep, reduced `display::isolate()` to a single `SetDisplayConfig` call, polled briefly (25 ms steps up to 200 ms) before triggering a second full mode commit in `apply_inner()`, and moved post-restore window placement off the blocking path.
+
+### Notes
+- No new dependencies, no extra logging, and no extra disk writes.
+
 ## [1.3.3] - 2026-12-26
 
 ### Fixes
