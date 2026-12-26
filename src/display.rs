@@ -1586,7 +1586,7 @@ pub fn restore_isolated_desktop_mode(target: &DesktopMode) -> Result<bool> {
     {
         return Ok(false);
     }
-    let (mut paths, mut modes) = query_paths()?;
+    let (paths, mut modes) = query_paths()?;
     let mut updated = false;
     if let Some(p) = paths
         .iter()
@@ -1641,7 +1641,7 @@ pub fn restore_isolated_desktop_mode(target: &DesktopMode) -> Result<bool> {
 /// Switch every monitor except `keep` (device path) off. The kept monitor ends up primary at 0,0.
 pub fn isolate(keep: &str) -> Result<()> {
     let _guard = lock_display_op()?;
-    let (mut paths, mut modes) = query_paths()?;
+    let (paths, mut modes) = query_paths()?;
     let mut keep_idx = None;
     for (i, p) in paths.iter().enumerate() {
         let (_, device_path, _) =
