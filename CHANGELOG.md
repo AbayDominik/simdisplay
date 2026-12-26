@@ -8,9 +8,6 @@
 ### Performance
 - **Faster display switches & restores:** Cut `wait_until_displays()` polling from 100 ms + a blind 120 ms delay to 25 ms with zero post-ready sleep, reduced `display::isolate()` to a single `SetDisplayConfig` call, polled briefly (25 ms steps up to 200 ms) before triggering a second full mode commit in `apply_inner()`, and moved post-restore window placement off the blocking path.
 
-### Notes
-- No new dependencies, no extra logging, and no extra disk writes.
-
 ## [1.3.3] - 2026-12-26
 
 ### Fixes
