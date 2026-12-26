@@ -808,12 +808,7 @@ fn active_focus_action(
         if let Some(retry_at) = active.restore_retry_at {
             return (now >= retry_at).then_some(ActiveFocusAction::Restore);
         }
-        if RESTORE_RETRY_DELAYS
-            .get(usize::from(active.restore_failures))
-            .is_none()
-        {
-            return None;
-        }
+        RESTORE_RETRY_DELAYS.get(usize::from(active.restore_failures))?;
         if active.seen_focus {
             if delay_elapsed {
                 return Some(ActiveFocusAction::Restore);
