@@ -6,21 +6,26 @@ mod update_worker;
 
 use eframe::egui;
 use ipc::{
-    ipc_call, log_msg, modify, new_ipc_client, send_cmd, start_ipc_server, IpcClient, IpcCmd,
-    IpcRequest, IpcResponse, UiSnapshot,
+    ipc_call, log_msg, modify, new_ipc_client, queue_state_action, queue_sync, quit_timeout,
+    send_cmd, start_ipc_server, take_pending_diagnostics, take_pending_state,
+    take_pending_window_rect, IpcClient, IpcCmd, IpcRequest, IpcResponse, UiSnapshot,
 };
 use monitor_map::monitor_map;
-use sim_display::config::{self, Config, FullscreenRule, Language, Rule, SurroundRule, WindowRule};
+use sim_display::config::{
+    self, Config, FullscreenRule, InstantReplayExitAction, InstantReplayMode, Language, Rule,
+    SurroundRule, WindowRule,
+};
 use sim_display::display::{self, MonitorState, Profile};
 use sim_display::edid;
 use sim_display::engine;
+use sim_display::instant_replay;
 use sim_display::layout;
 use sim_display::nvapi;
 use sim_display::updater;
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use update_worker::{new_update_handle, spawn_update_worker};
 
@@ -98,6 +103,7 @@ enum Page {
     Games,
     WindowSizing,
     Automation,
+    InstantReplay,
     Settings,
     Activity,
 }
@@ -130,6 +136,8 @@ struct App {
     draft_poll_ms: Option<u64>,
     draft_alt_tab_delay_s: Option<u32>,
     draft_launch_timeout_s: Option<u64>,
+    draft_fs_delay_s: Option<u32>,
+    draft_profile_hz: Option<(String, usize, u32)>,
     // forms
     cap_name: String,
     sim_name: String,
@@ -176,6 +184,14 @@ struct App {
     surround_hz: u32,
     surround_bezel: i32,
     edid_report: Option<edid::SurroundEdidReport>,
+    edid_busy: bool,
+    edid_result: Arc<Mutex<Option<(EdidOpKind, Result<usize, String>)>>>,
+    diagnostics_pending: bool,
+    capture_rect_exe: Option<String>,
+    ir_busy: bool,
+    ir_auto_checked: bool,
+    ir_live_state: Option<Result<bool, String>>,
+    ir_result: Arc<Mutex<Option<Result<bool, String>>>>,
     surround_feedback: Option<(bool, String)>,
     win_mode: usize, // 0 none, 1 span all, 2 custom rect
     borderless: bool,
@@ -256,6 +272,40 @@ fn build_diagnostics_summary(
     out
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EdidOpKind {
+    Apply,
+    Clear,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IrOp {
+    Check,
+    Set(bool),
+}
+
+pub(crate) fn handle_drag_draft<T: Copy + PartialEq>(
+    resp: &egui::Response,
+    value: T,
+    current: T,
+    draft: &mut Option<T>,
+    commit: impl FnOnce(T),
+) {
+    let should_commit = resp.drag_stopped()
+        || resp.lost_focus()
+        || (!resp.dragged() && !resp.has_focus() && resp.changed());
+    if should_commit {
+        if value != current {
+            commit(value);
+        }
+        *draft = None;
+    } else if resp.dragged() || resp.has_focus() || resp.changed() {
+        *draft = Some(value);
+    } else {
+        *draft = None;
+    }
+}
+
 impl App {
     fn new(ipc: IpcClient, initial: UiSnapshot, just_updated_version: Option<String>) -> Self {
         let monitors = match display::capture() {
@@ -303,6 +353,8 @@ impl App {
             draft_poll_ms: None,
             draft_alt_tab_delay_s: None,
             draft_launch_timeout_s: None,
+            draft_fs_delay_s: None,
+            draft_profile_hz: None,
             cap_name: "desktop".into(),
             sim_name: "sim".into(),
             sim_hz: 300,
@@ -348,6 +400,14 @@ impl App {
             surround_hz: 240,
             surround_bezel: 0,
             edid_report: None,
+            edid_busy: false,
+            edid_result: Arc::new(Mutex::new(None)),
+            diagnostics_pending: false,
+            capture_rect_exe: None,
+            ir_busy: false,
+            ir_auto_checked: false,
+            ir_live_state: None,
+            ir_result: Arc::new(Mutex::new(None)),
             surround_feedback: None,
             win_mode: 1,
             borderless: true,
@@ -408,31 +468,37 @@ impl App {
         self.update_status = snap.update_status;
     }
 
-    fn sync_from_daemon(&mut self) {
+    fn sync_from_daemon(&mut self) -> bool {
         let include_logs = self.page == Page::Activity;
         let since_log_count = if include_logs && !self.cached_logs.is_empty() {
             self.cached_log_count
         } else {
             0
         };
-        match ipc_call(
+        let queued = queue_sync(
             &self.ipc,
-            &IpcRequest::GetState {
-                include_logs,
-                since_log_count,
-                since_cfg_rev: Some(self.cached_cfg_rev),
-            },
-        ) {
-            Some(IpcResponse::State(snap)) => {
-                self.ipc_failures = 0;
-                self.apply_snapshot(*snap);
-            }
-            None => {
-                self.ipc_failures = self.ipc_failures.saturating_add(1);
-            }
-            _ => {}
+            include_logs,
+            since_log_count,
+            Some(self.cached_cfg_rev),
+        );
+        if queued {
+            self.last_sync = Instant::now();
         }
-        self.last_sync = Instant::now();
+        queued
+    }
+
+    fn spawn_ir_op(&mut self, op: IrOp) {
+        let slot = Arc::clone(&self.ir_result);
+        self.ir_busy = true;
+        std::thread::spawn(move || {
+            let res = match op {
+                IrOp::Check => instant_replay::get_status().map_err(|e| format!("{e:#}")),
+                IrOp::Set(enable) => instant_replay::set_enabled(enable)
+                    .map(|_| enable)
+                    .map_err(|e| format!("{e:#}")),
+            };
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        });
     }
 
     fn refresh_monitors(&mut self) {
@@ -498,11 +564,14 @@ impl App {
             self.borderless = window.borderless;
             self.delay_ms = window.delay_ms;
             self.enforce_for_s = window.enforce_for_s;
-            if let Some(rect) = window.rect {
-                self.rect = rect;
-            }
+            self.rect = window
+                .rect
+                .unwrap_or_else(|| default_window_rect(&self.monitors));
         } else {
+            self.borderless = true;
+            self.delay_ms = 0;
             self.enforce_for_s = 0;
+            self.rect = default_window_rect(&self.monitors);
         }
         self.rule_error = None;
     }
@@ -562,7 +631,24 @@ impl App {
             .draft_launch_timeout_s
             .take()
             .filter(|&v| v != self.cached_cfg.launch_timeout_s);
-        if poll.is_some() || alt.is_some() || launch.is_some() {
+        let fs_delay = self
+            .draft_fs_delay_s
+            .take()
+            .filter(|&v| v != self.cached_cfg.fullscreen.delay_s);
+        let prof_hz = self.draft_profile_hz.take().and_then(|(pn, idx, hz)| {
+            let mon = self.cached_cfg.profiles.get(&pn)?.monitors.get(idx)?;
+            if mon.refresh == hz {
+                return None;
+            }
+            let exact = display::exact_refresh_for_monitor(mon, hz);
+            Some((pn, idx, hz, exact))
+        });
+        if poll.is_some()
+            || alt.is_some()
+            || launch.is_some()
+            || fs_delay.is_some()
+            || prof_hz.is_some()
+        {
             modify(&self.ipc, move |c| {
                 if let Some(v) = poll {
                     c.poll_ms = v;
@@ -572,6 +658,19 @@ impl App {
                 }
                 if let Some(v) = launch {
                     c.launch_timeout_s = v;
+                }
+                if let Some(v) = fs_delay {
+                    c.fullscreen.delay_s = v;
+                }
+                if let Some((pn, idx, hz, exact)) = prof_hz {
+                    if let Some(mon) = c
+                        .profiles
+                        .get_mut(&pn)
+                        .and_then(|p| p.monitors.get_mut(idx))
+                    {
+                        mon.refresh = hz;
+                        mon.refresh_exact = exact;
+                    }
                 }
             });
         }
@@ -583,7 +682,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.flush_settings_drafts();
             if !self.tray_ok {
-                let _ = ipc_call(&self.ipc, &IpcRequest::Quit);
+                quit_timeout(&self.ipc, IpcRequest::Quit, Duration::from_secs(2));
             }
             return;
         }
@@ -647,7 +746,141 @@ impl eframe::App for App {
         }
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        let repaint_after = if self.scaling_restore_task_setup_pending {
+        if let Some(maybe_snap) = take_pending_state(&self.ipc) {
+            match maybe_snap {
+                Some(snap) => {
+                    self.ipc_failures = 0;
+                    self.apply_snapshot(snap);
+                }
+                None => self.ipc_failures = self.ipc_failures.saturating_add(1),
+            }
+        }
+        if let Some(resp) = take_pending_window_rect(&self.ipc) {
+            let exe = self.capture_rect_exe.take().unwrap_or_default();
+            let language = self.cached_cfg.language;
+            match resp {
+                Some(IpcResponse::WindowRect(Ok(Some(captured)))) => {
+                    self.rect = captured;
+                    self.rule_error = None;
+                }
+                Some(IpcResponse::WindowRect(Ok(None))) => {
+                    self.rule_error = Some(if language == Language::Hungarian {
+                        format!("Nem található látható ablak ehhez: {exe}.")
+                    } else {
+                        format!("No visible window found for {exe}.")
+                    });
+                }
+                Some(IpcResponse::WindowRect(Err(e))) => self.rule_error = Some(e),
+                _ => {
+                    self.rule_error = Some(
+                        i18n::text(language, "Could not reach background engine.").to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(maybe_snap) = take_pending_diagnostics(&self.ipc) {
+            self.diagnostics_pending = false;
+            if let Some(snap) = maybe_snap {
+                if let Some(logs) = snap.logs {
+                    self.cached_logs = logs;
+                    self.cached_log_count = snap.log_count;
+                }
+            }
+            let summary = build_diagnostics_summary(
+                &self.cached_cfg,
+                &self.monitors,
+                &self.cached_status,
+                self.elevated,
+                self.tray_ok,
+                &self.cached_logs,
+            );
+            ctx.copy_text(summary);
+            let language = self.cached_cfg.language;
+            self.settings_feedback = Some((
+                true,
+                i18n::text(language, "Diagnostics copied to clipboard.").to_string(),
+            ));
+        }
+        let edid_done = self
+            .edid_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((kind, res)) = edid_done {
+            self.edid_busy = false;
+            let language = self.cached_cfg.language;
+            match (kind, res) {
+                (EdidOpKind::Apply, Ok(n)) if n > 0 => {
+                    self.refresh_monitors();
+                    let edids = edid::read_connected_edids(&self.monitors);
+                    self.edid_report = Some(edid::check_surround_timing_compatibility(
+                        &edids,
+                        self.surround_w,
+                        self.surround_h,
+                        self.surround_hz,
+                    ));
+                    self.surround_feedback = Some((
+                        true,
+                        i18n::text(
+                            language,
+                            "EDID timings matched and display adapter restarted.",
+                        )
+                        .to_string(),
+                    ));
+                }
+                (EdidOpKind::Apply, Ok(_)) => {
+                    self.surround_feedback = Some((
+                        true,
+                        i18n::text(language, "All monitors already had matching EDID timings.")
+                            .to_string(),
+                    ));
+                }
+                (EdidOpKind::Clear, Ok(n)) if n > 0 => {
+                    self.refresh_monitors();
+                    let edids = edid::read_connected_edids(&self.monitors);
+                    self.edid_report = Some(edid::check_surround_timing_compatibility(
+                        &edids,
+                        self.surround_w,
+                        self.surround_h,
+                        self.surround_hz,
+                    ));
+                    self.surround_feedback = Some((
+                        true,
+                        i18n::text(
+                            language,
+                            "EDID overrides removed and display adapter restarted.",
+                        )
+                        .to_string(),
+                    ));
+                }
+                (EdidOpKind::Clear, Ok(_)) => {
+                    self.surround_feedback = Some((
+                        true,
+                        i18n::text(language, "No EDID overrides were present.").to_string(),
+                    ));
+                }
+                (_, Err(e)) => self.surround_feedback = Some((false, e)),
+            }
+        }
+
+        let ir_done = self
+            .ir_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(res) = ir_done {
+            self.ir_busy = false;
+            self.ir_live_state = Some(res);
+        }
+
+        let repaint_after = if self.edid_busy
+            || self.ir_busy
+            || self.diagnostics_pending
+            || self.capture_rect_exe.is_some()
+            || self.ipc.sync_in_flight.load(Ordering::Acquire)
+        {
+            Duration::from_millis(120)
+        } else if self.scaling_restore_task_setup_pending {
             Duration::from_millis(1500)
         } else if self.ipc_failures > 0 {
             Duration::from_secs(1)
@@ -666,11 +899,21 @@ impl eframe::App for App {
 
         let page_changed = self.page != self.last_page;
         if page_changed {
+            if self.page != Page::InstantReplay {
+                self.ir_auto_checked = false;
+            }
             self.last_page = self.page;
         }
-        let dirty = self.ipc.dirty.swap(false, Ordering::AcqRel);
+        let dirty = self.ipc.dirty.load(Ordering::Acquire);
         if dirty || page_changed || self.last_sync.elapsed() >= SYNC_MIN_INTERVAL {
-            self.sync_from_daemon();
+            if dirty {
+                self.ipc.dirty.store(false, Ordering::Release);
+                if !self.sync_from_daemon() {
+                    self.ipc.dirty.store(true, Ordering::Release);
+                }
+            } else {
+                self.sync_from_daemon();
+            }
         }
     }
 
@@ -692,10 +935,6 @@ impl eframe::App for App {
                     (Page::Layouts, i18n::text(language, "Display layouts")),
                     (Page::Games, i18n::text(language, "Game rules")),
                     (Page::WindowSizing, i18n::text(language, "Window sizing")),
-                    (
-                        Page::Automation,
-                        i18n::text(language, "Fullscreen automation"),
-                    ),
                 ] {
                     if ui
                         .selectable_label(self.page == page, label)
@@ -708,9 +947,30 @@ impl eframe::App for App {
                                 Page::WindowSizing => {
                                     "Set up automatic and one-click window sizing profiles for games."
                                 }
+                                _ => "",
+                            },
+                        ))
+                        .clicked()
+                    {
+                        self.page = page;
+                    }
+                }
+                ui.add_space(12.0);
+                ui.small(i18n::text(language, "EXTRAS"));
+                for (page, label) in [
+                    (Page::Automation, i18n::text(language, "Fullscreen automation")),
+                    (Page::InstantReplay, i18n::text(language, "Instant Replay")),
+                ] {
+                    if ui
+                        .selectable_label(self.page == page, label)
+                        .on_hover_text(i18n::text(
+                            language,
+                            match page {
                                 Page::Automation => "Control automatic monitor isolation",
-                                Page::Settings => "Tune startup and detection behavior",
-                                Page::Activity => "Recent actions and recovery messages",
+                                Page::InstantReplay => {
+                                    "Automatically turn NVIDIA Instant Replay on or off for selected games"
+                                }
+                                _ => "",
                             },
                         ))
                         .clicked()
@@ -764,6 +1024,10 @@ impl eframe::App for App {
                     "Fullscreen automation",
                     "Control automatic monitor isolation",
                 ),
+                Page::InstantReplay => (
+                    "Instant Replay",
+                    "Automatically turn NVIDIA Instant Replay on or off for selected games",
+                ),
                 Page::Settings => ("Settings", "Tune startup and detection behavior"),
                 Page::Activity => ("Activity log", "Recent actions and recovery messages"),
             };
@@ -774,7 +1038,7 @@ impl eframe::App for App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(i18n::text(language, "Quit")).clicked() {
-                        let _ = ipc_call(&ipc, &IpcRequest::Quit);
+                        quit_timeout(&ipc, IpcRequest::Quit, Duration::from_secs(2));
                         std::process::exit(0);
                     }
                     if ui
@@ -889,18 +1153,21 @@ impl eframe::App for App {
                             ui.label(i18n::text(language, "Downloading and verifying update..."));
                         } else {
                             if ui.button(i18n::text(language, "Update now")).clicked() {
-                                if let Some(IpcResponse::State(snap)) =
-                                    ipc_call(&ipc, &IpcRequest::InstallUpdate)
-                                {
-                                    self.apply_snapshot(*snap);
-                                }
+                                queue_state_action(&ipc, IpcRequest::InstallUpdate);
                             }
                             if ui.button(i18n::text(language, "Dismiss")).clicked() {
-                                if let Some(IpcResponse::State(snap)) =
-                                    ipc_call(&ipc, &IpcRequest::DismissUpdate)
-                                {
-                                    self.apply_snapshot(*snap);
-                                }
+                                queue_state_action(&ipc, IpcRequest::DismissUpdate);
+                            }
+                            if self.update_status.as_deref()
+                                == Some("Exit the active game before installing updates.")
+                            {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 180, 90),
+                                    i18n::text(
+                                        language,
+                                        "Exit the active game before installing updates.",
+                                    ),
+                                );
                             }
                         }
                     });
@@ -922,6 +1189,10 @@ impl eframe::App for App {
                     // ------------------------------------------------ auto fullscreen
                     if self.page == Page::Automation {
                         self.automation_page(ui);
+                    }
+
+                    if self.page == Page::InstantReplay {
+                        self.instant_replay_page(ui);
                     }
 
                     // ------------------------------------------------ monitors
@@ -1073,16 +1344,15 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
     });
     sim_display::updater::cleanup_stale_stage_dirs();
     engine::spawn(shared.clone());
-    tray::spawn(shared.clone(), tray_ok.clone(), ui_pipe.clone());
-    tray::wait_ready(Duration::from_secs(2));
-    spawn_update_worker(shared.clone(), tray_ok, updates);
-    sim_display::cpu_diag::start_if_enabled(shared);
+    spawn_update_worker(shared.clone(), tray_ok.clone(), updates);
+    sim_display::cpu_diag::start_if_enabled(shared.clone());
 
-    if !start_hidden {
-        sys::open_ui_window(&ui_pipe, just_updated_version.as_deref());
-    }
-
-    sys::idle_message_loop();
+    let ui_pipe_on_ready = ui_pipe.clone();
+    tray::run_on_current_thread(shared, tray_ok, ui_pipe, move || {
+        if !start_hidden {
+            sys::open_ui_window(&ui_pipe_on_ready, just_updated_version.as_deref());
+        }
+    });
     Ok(())
 }
 

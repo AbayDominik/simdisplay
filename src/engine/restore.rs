@@ -14,17 +14,15 @@ pub(super) fn read_revert_state(enforce_max_age: bool) -> RevertRead {
     let Ok(p) = config::revert_path() else {
         return RevertRead::Missing;
     };
-    match std::fs::symlink_metadata(&p) {
-        Ok(_) => {}
+    let meta = match std::fs::symlink_metadata(&p) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RevertRead::Missing,
         Err(_) => return RevertRead::Unreadable,
-    }
-    if enforce_max_age {
-        if let Ok(meta) = std::fs::metadata(&p) {
-            if let Ok(modified) = meta.modified() {
-                if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
-                    return RevertRead::Expired;
-                }
+    };
+    if enforce_max_age && !meta.file_type().is_symlink() {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().is_ok_and(|age| age > REVERT_MAX_AGE) {
+                return RevertRead::Expired;
             }
         }
     }
@@ -344,13 +342,19 @@ pub(super) fn revert_locked(sh: &SharedRef) -> RestoreResult {
 /// Restore used by the engine, tray and GUI.
 pub fn revert(sh: &SharedRef) -> RestoreResult {
     let _seq = lock_display_seq();
-    restore(sh, false, false, false)
+    restore(sh, false, false, false, false)
+}
+
+/// Explicit user action to exit Surround even if Sim Display did not enable it.
+pub fn revert_and_exit_surround(sh: &SharedRef) -> RestoreResult {
+    let _seq = lock_display_seq();
+    restore(sh, false, false, false, true)
 }
 
 /// Like `revert`, but finishes window placement before returning (for quit).
 pub fn revert_and_wait(sh: &SharedRef) -> RestoreResult {
     let _seq = lock_display_seq();
-    restore(sh, false, true, false)
+    restore(sh, false, true, false, false)
 }
 
 /// Restore used during Windows shutdown: skips expired recovery files and defers
@@ -358,43 +362,52 @@ pub fn revert_and_wait(sh: &SharedRef) -> RestoreResult {
 pub fn revert_on_shutdown(sh: &SharedRef) -> RestoreResult {
     mark_shutting_down();
     let _seq = lock_display_seq();
-    restore(sh, false, true, true)
+    restore(sh, false, true, true, false)
 }
 
 /// Restore requested directly by the user from the command line: it overrides
 /// another process's ownership and finishes window placement before returning.
 pub fn restore_now(sh: &SharedRef) -> RestoreResult {
     let _seq = lock_display_seq();
-    restore(sh, true, true, false)
+    restore(sh, true, true, false, false)
 }
 
-fn restore(sh: &SharedRef, take_ownership: bool, wait: bool, shutting_down: bool) -> RestoreResult {
+fn restore(
+    sh: &SharedRef,
+    take_ownership: bool,
+    wait: bool,
+    shutting_down: bool,
+    force_disable_surround: bool,
+) -> RestoreResult {
     let shutting_down = shutting_down || SHUTTING_DOWN.load(Ordering::Acquire);
     let gen = bump_restore_generation();
     let mut exited_surround = false;
-    match crate::nvapi::disable_surround() {
-        Ok(true) => {
-            log(sh, "exiting NVIDIA Surround...");
-            if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(10)) {
-                log(
-                    sh,
-                    format!(
-                        "could not confirm NVIDIA Surround is inactive; keeping recovery state: {e:#}"
-                    ),
-                );
-                return RestoreResult::Failed;
+    if force_disable_surround || crate::nvapi::owns_active_surround() {
+        match crate::nvapi::disable_surround() {
+            Ok(true) => {
+                log(sh, "exiting NVIDIA Surround...");
+                if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(10))
+                {
+                    log(
+                        sh,
+                        format!(
+                            "could not confirm NVIDIA Surround is inactive; keeping recovery state: {e:#}"
+                        ),
+                    );
+                    return RestoreResult::Failed;
+                }
+                exited_surround = true;
+                log(sh, "NVIDIA Surround disabled");
             }
-            exited_surround = true;
-            log(sh, "NVIDIA Surround disabled");
-        }
-        Ok(false) => {}
-        Err(e) => {
-            if crate::nvapi::is_surround_active() {
-                log(
-                    sh,
-                    format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
-                );
-                return RestoreResult::Failed;
+            Ok(false) => {}
+            Err(e) => {
+                if crate::nvapi::is_surround_active() {
+                    log(
+                        sh,
+                        format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
+                    );
+                    return RestoreResult::Failed;
+                }
             }
         }
     }

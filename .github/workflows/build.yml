@@ -74,7 +74,7 @@ jobs:
       - run: cargo deny check
       - run: cargo test --all-features
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo build --release --all-features
+      - run: cargo build --release
       - name: Package Windows downloads
         shell: pwsh
         run: |

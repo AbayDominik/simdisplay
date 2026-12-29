@@ -63,9 +63,14 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
             let (do_install, do_check, silent) = {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(req) = st.install_req.take() {
-                    st.installing = true;
-                    st.status = Some("Downloading and verifying update...".into());
-                    (Some(req), false, false)
+                    if engine::lock(&shared).status == "idle" {
+                        st.installing = true;
+                        st.status = Some("Downloading and verifying update...".into());
+                        (Some(req), false, false)
+                    } else {
+                        st.status = Some("Exit the active game before installing updates.".into());
+                        (None, false, false)
+                    }
                 } else if st.check_now {
                     st.check_now = false;
                     st.checking = true;

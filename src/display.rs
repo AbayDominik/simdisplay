@@ -1556,8 +1556,7 @@ fn read_devmode(gdi: &str, mode: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW>
 
 /// Capture `keep`'s saved desktop mode only when the live resolution differs from the persistent
 /// registry mode (e.g. a game already switched to 1280x960 before isolating).
-pub fn capture_desktop_mode_if_temp(keep: &str) -> Option<DesktopMode> {
-    let active = enumerate().ok()?;
+pub fn capture_desktop_mode_if_temp_in(active: &[Active], keep: &str) -> Option<DesktopMode> {
     let m = active.iter().find(|m| m.device_path == keep)?;
     let cur = read_devmode(&m.gdi, ENUM_CURRENT_SETTINGS)?;
     let reg = read_devmode(&m.gdi, ENUM_REGISTRY_SETTINGS)?;
@@ -1572,6 +1571,10 @@ pub fn capture_desktop_mode_if_temp(keep: &str) -> Option<DesktopMode> {
     })
 }
 
+pub fn capture_desktop_mode_if_temp(keep: &str) -> Option<DesktopMode> {
+    let active = enumerate().ok()?;
+    capture_desktop_mode_if_temp_in(&active, keep)
+}
 /// When only the isolated monitor is active, restore its saved desktop resolution (keeping side
 /// monitors off) and save that single-monitor desktop mode to the Windows display database.
 pub fn restore_isolated_desktop_mode(target: &DesktopMode) -> Result<bool> {

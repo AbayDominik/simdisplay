@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -44,7 +44,6 @@ pub enum IpcCmd {
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
-static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -240,7 +239,7 @@ fn handle_ipc_request(
             cfg: mut new_cfg,
             base_rev,
         } => {
-            let _save_guard = CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _save_guard = config::lock_save();
             let stale = {
                 let g = engine::lock(shared);
                 base_rev.is_some_and(|rev| rev != g.config_saved_revision)
@@ -698,27 +697,156 @@ pub fn start_ipc_server(
     Ok((pipe_name, token))
 }
 
+enum IpcJob {
+    Modify {
+        cfg: Config,
+        base_rev: u64,
+    },
+    Request(IpcRequest),
+    Sync {
+        include_logs: bool,
+        since_log_count: u64,
+        since_cfg_rev: Option<u64>,
+    },
+    StateAction(IpcRequest),
+    CaptureWindowRect(String),
+    Diagnostics {
+        since_cfg_rev: Option<u64>,
+    },
+    Quit {
+        req: IpcRequest,
+        done: mpsc::Sender<()>,
+    },
+}
+
 pub struct IpcClientInner {
     wide_pipe: Vec<u16>,
     token: String,
     conn: Mutex<Option<BufReader<File>>>,
+    tx: Mutex<Option<mpsc::Sender<IpcJob>>>,
     pub latest_cfg: Mutex<(Config, u64)>,
     pub last_config_error: Mutex<Option<String>>,
     pub dirty: AtomicBool,
+    pub sync_in_flight: AtomicBool,
+    pending_modifies: AtomicUsize,
+    pending_state: Mutex<Option<Option<UiSnapshot>>>,
+    pending_window_rect: Mutex<Option<Option<IpcResponse>>>,
+    pending_diagnostics: Mutex<Option<Option<UiSnapshot>>>,
 }
 
 pub type IpcClient = Arc<IpcClientInner>;
 
 pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
     let wide_pipe = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    Arc::new(IpcClientInner {
+    let (tx, rx) = mpsc::channel::<IpcJob>();
+    let client = Arc::new(IpcClientInner {
         wide_pipe,
         token,
         conn: Mutex::new(None),
+        tx: Mutex::new(Some(tx)),
         latest_cfg: Mutex::new((Config::default(), 0)),
         last_config_error: Mutex::new(None),
         dirty: AtomicBool::new(false),
-    })
+        sync_in_flight: AtomicBool::new(false),
+        pending_modifies: AtomicUsize::new(0),
+        pending_state: Mutex::new(None),
+        pending_window_rect: Mutex::new(None),
+        pending_diagnostics: Mutex::new(None),
+    });
+    let wc = Arc::clone(&client);
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            match job {
+                IpcJob::Modify { cfg, base_rev } => {
+                    let resp = ipc_call(
+                        &wc,
+                        &IpcRequest::ModifyConfig {
+                            cfg,
+                            base_rev: Some(base_rev),
+                        },
+                    );
+                    let remaining = wc
+                        .pending_modifies
+                        .fetch_sub(1, Ordering::AcqRel)
+                        .saturating_sub(1);
+                    if let Some(IpcResponse::State(snap)) = resp {
+                        if remaining == 0 {
+                            if let Some(saved_cfg) = snap.cfg {
+                                *wc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (saved_cfg, snap.config_saved_revision);
+                            }
+                        }
+                        *wc.last_config_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = snap.config_error;
+                    }
+                    wc.dirty.store(true, Ordering::Release);
+                }
+                IpcJob::Request(req) => {
+                    let _ = ipc_call(&wc, &req);
+                    wc.dirty.store(true, Ordering::Release);
+                }
+                IpcJob::Sync {
+                    include_logs,
+                    since_log_count,
+                    since_cfg_rev,
+                } => {
+                    let snap = match ipc_call(
+                        &wc,
+                        &IpcRequest::GetState {
+                            include_logs,
+                            since_log_count,
+                            since_cfg_rev,
+                        },
+                    ) {
+                        Some(IpcResponse::State(s)) => Some(*s),
+                        _ => None,
+                    };
+                    *wc.pending_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    wc.sync_in_flight.store(false, Ordering::Release);
+                }
+                IpcJob::StateAction(req) => {
+                    if let Some(IpcResponse::State(s)) = ipc_call(&wc, &req) {
+                        *wc.pending_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Some(*s));
+                    }
+                }
+                IpcJob::CaptureWindowRect(exe) => {
+                    let resp = ipc_call(&wc, &IpcRequest::CaptureWindowRect(exe));
+                    *wc.pending_window_rect
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(resp);
+                }
+                IpcJob::Diagnostics { since_cfg_rev } => {
+                    let snap = match ipc_call(
+                        &wc,
+                        &IpcRequest::GetState {
+                            include_logs: true,
+                            since_log_count: 0,
+                            since_cfg_rev,
+                        },
+                    ) {
+                        Some(IpcResponse::State(s)) => Some(*s),
+                        _ => None,
+                    };
+                    *wc.pending_diagnostics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                }
+                IpcJob::Quit { req, done } => {
+                    let _ = ipc_call(&wc, &req);
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    client
+}
+
+fn enqueue_job(ipc: &IpcClient, job: IpcJob) {
+    if let Some(tx) = ipc.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(job);
+    }
 }
 
 fn connect_pipe_client(wide_pipe: &[u16]) -> Option<BufReader<File>> {
@@ -788,36 +916,88 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
 }
 
 pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
-    let (mut next_cfg, base_rev) = ipc
-        .latest_cfg
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    f(&mut next_cfg);
-    if let Some(IpcResponse::State(snap)) = ipc_call(
+    let (next_cfg, base_rev) = {
+        let mut latest = ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut latest.0);
+        (latest.0.clone(), latest.1)
+    };
+    ipc.pending_modifies.fetch_add(1, Ordering::AcqRel);
+    enqueue_job(
         ipc,
-        &IpcRequest::ModifyConfig {
+        IpcJob::Modify {
             cfg: next_cfg,
-            base_rev: Some(base_rev),
+            base_rev,
         },
-    ) {
-        if let Some(cfg) = snap.cfg {
-            *ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
-                (cfg, snap.config_saved_revision);
-        }
-        *ipc.last_config_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = snap.config_error;
-    }
-    ipc.dirty.store(true, Ordering::Release);
+    );
 }
 
 pub fn send_cmd(ipc: &IpcClient, cmd: IpcCmd) {
-    let _ = ipc_call(ipc, &IpcRequest::SendCmd(cmd));
-    ipc.dirty.store(true, Ordering::Release);
+    enqueue_job(ipc, IpcJob::Request(IpcRequest::SendCmd(cmd)));
 }
 
 pub fn log_msg(ipc: &IpcClient, msg: String) {
-    let _ = ipc_call(ipc, &IpcRequest::Log(msg));
-    ipc.dirty.store(true, Ordering::Release);
+    enqueue_job(ipc, IpcJob::Request(IpcRequest::Log(msg)));
+}
+
+pub fn queue_sync(
+    ipc: &IpcClient,
+    include_logs: bool,
+    since_log_count: u64,
+    since_cfg_rev: Option<u64>,
+) -> bool {
+    if ipc
+        .sync_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    enqueue_job(
+        ipc,
+        IpcJob::Sync {
+            include_logs,
+            since_log_count,
+            since_cfg_rev,
+        },
+    );
+    true
+}
+
+pub fn queue_state_action(ipc: &IpcClient, req: IpcRequest) {
+    enqueue_job(ipc, IpcJob::StateAction(req));
+}
+
+pub fn queue_capture_window_rect(ipc: &IpcClient, exe: String) {
+    enqueue_job(ipc, IpcJob::CaptureWindowRect(exe));
+}
+
+pub fn queue_diagnostics(ipc: &IpcClient, since_cfg_rev: Option<u64>) {
+    enqueue_job(ipc, IpcJob::Diagnostics { since_cfg_rev });
+}
+
+pub fn quit_timeout(ipc: &IpcClient, req: IpcRequest, timeout: Duration) {
+    let (done_tx, done_rx) = mpsc::channel();
+    enqueue_job(ipc, IpcJob::Quit { req, done: done_tx });
+    let _ = done_rx.recv_timeout(timeout);
+}
+
+pub fn take_pending_state(ipc: &IpcClient) -> Option<Option<UiSnapshot>> {
+    ipc.pending_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub fn take_pending_window_rect(ipc: &IpcClient) -> Option<Option<IpcResponse>> {
+    ipc.pending_window_rect
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub fn take_pending_diagnostics(ipc: &IpcClient) -> Option<Option<UiSnapshot>> {
+    ipc.pending_diagnostics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }

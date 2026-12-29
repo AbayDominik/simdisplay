@@ -163,39 +163,38 @@ impl App {
                                             "   {:<20} {}x{}",
                                             m.name, m.width, m.height
                                         ));
-                                        let mut hz = m.refresh;
+                                        let current_hz = m.refresh;
+                                        let draft_matches = self
+                                            .draft_profile_hz
+                                            .as_ref()
+                                            .is_some_and(|(pn, idx, _)| pn == name && *idx == mon_idx);
+                                        let mut hz_slot = if draft_matches {
+                                            self.draft_profile_hz.as_ref().map(|(_, _, v)| *v)
+                                        } else {
+                                            None
+                                        };
+                                        let mut hz = hz_slot.unwrap_or(current_hz);
                                         let hz_resp = ui.add(
-                                            egui::DragValue::new(&mut hz)
-                                                .suffix(" Hz")
-                                                .range(30..=500),
+                                            egui::DragValue::new(&mut hz).suffix(" Hz").range(30..=500),
                                         );
-                                        if hz_resp.changed() {
-                                            let exact = if !hz_resp.dragged() {
-                                                display::exact_refresh_for_monitor(m, hz)
-                                            } else {
-                                                None
-                                            };
+                                        let mut committed = false;
+                                        handle_drag_draft(&hz_resp, hz, current_hz, &mut hz_slot, |next| {
+                                            committed = true;
+                                            let exact = display::exact_refresh_for_monitor(m, next);
                                             let prof_name = name.clone();
                                             modify(&ipc, move |c| {
                                                 if let Some(prof) = c.profiles.get_mut(&prof_name) {
-                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx)
-                                                    {
-                                                        mon.refresh = hz;
+                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx) {
+                                                        mon.refresh = next;
                                                         mon.refresh_exact = exact;
                                                     }
                                                 }
                                             });
-                                        } else if hz_resp.drag_stopped() {
-                                            let exact = display::exact_refresh_for_monitor(m, hz);
-                                            let prof_name = name.clone();
-                                            modify(&ipc, move |c| {
-                                                if let Some(prof) = c.profiles.get_mut(&prof_name) {
-                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx)
-                                                    {
-                                                        mon.refresh_exact = exact;
-                                                    }
-                                                }
-                                            });
+                                        });
+                                        if let Some(v) = hz_slot {
+                                            self.draft_profile_hz = Some((name.clone(), mon_idx, v));
+                                        } else if draft_matches || committed {
+                                            self.draft_profile_hz = None;
                                         }
                                         if ui
                                             .small_button(i18n::text(language, "Max"))
@@ -491,11 +490,8 @@ impl App {
                                     self.edid_report.as_ref().is_some_and(|r| r.needs_patch());
                                 if ui
                                     .add_enabled(
-                                        elevated && needs_patch,
-                                        egui::Button::new(i18n::text(
-                                            language,
-                                            "Match EDID timings",
-                                        )),
+                                        elevated && needs_patch && !self.edid_busy,
+                                        egui::Button::new(i18n::text(language, "Match EDID timings")),
                                     )
                                     .on_hover_text(i18n::text(
                                         language,
@@ -503,55 +499,22 @@ impl App {
                                     ))
                                     .clicked()
                                 {
-                                    match edid::apply_surround_edid_match(
-                                        &self.monitors,
-                                        self.surround_w,
-                                        self.surround_h,
-                                        self.surround_hz,
-                                    ) {
-                                        Ok(n) if n > 0 => {
-                                            self.refresh_monitors();
-                                            let edids = edid::read_connected_edids(&self.monitors);
-                                            self.edid_report = Some(
-                                                edid::check_surround_timing_compatibility(
-                                                    &edids,
-                                                    self.surround_w,
-                                                    self.surround_h,
-                                                    self.surround_hz,
-                                                ),
-                                            );
-                                            self.surround_feedback = Some((
-                                                true,
-                                                i18n::text(
-                                                    language,
-                                                    "EDID timings matched and display adapter restarted.",
-                                                )
-                                                .to_string(),
-                                            ));
-                                        }
-                                        Ok(_) => {
-                                            self.surround_feedback = Some((
-                                                true,
-                                                i18n::text(
-                                                    language,
-                                                    "All monitors already had matching EDID timings.",
-                                                )
-                                                .to_string(),
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            self.surround_feedback =
-                                                Some((false, format!("{e:#}")));
-                                        }
-                                    }
+                                    let monitors = self.monitors.clone();
+                                    let (w, h, hz) = (self.surround_w, self.surround_h, self.surround_hz);
+                                    let slot = Arc::clone(&self.edid_result);
+                                    self.edid_busy = true;
+                                    self.surround_feedback = None;
+                                    std::thread::spawn(move || {
+                                        let res = edid::apply_surround_edid_match(&monitors, w, h, hz)
+                                            .map_err(|e| format!("{e:#}"));
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((EdidOpKind::Apply, res));
+                                    });
                                 }
                                 if ui
                                     .add_enabled(
-                                        elevated,
-                                        egui::Button::new(i18n::text(
-                                            language,
-                                            "Reset EDID overrides",
-                                        )),
+                                        elevated && !self.edid_busy,
+                                        egui::Button::new(i18n::text(language, "Reset EDID overrides")),
                                     )
                                     .on_hover_text(i18n::text(
                                         language,
@@ -559,42 +522,16 @@ impl App {
                                     ))
                                     .clicked()
                                 {
-                                    match edid::clear_edid_overrides(&self.monitors) {
-                                        Ok(n) if n > 0 => {
-                                            self.refresh_monitors();
-                                            let edids = edid::read_connected_edids(&self.monitors);
-                                            self.edid_report = Some(
-                                                edid::check_surround_timing_compatibility(
-                                                    &edids,
-                                                    self.surround_w,
-                                                    self.surround_h,
-                                                    self.surround_hz,
-                                                ),
-                                            );
-                                            self.surround_feedback = Some((
-                                                true,
-                                                i18n::text(
-                                                    language,
-                                                    "EDID overrides removed and display adapter restarted.",
-                                                )
-                                                .to_string(),
-                                            ));
-                                        }
-                                        Ok(_) => {
-                                            self.surround_feedback = Some((
-                                                true,
-                                                i18n::text(
-                                                    language,
-                                                    "No EDID overrides were present.",
-                                                )
-                                                .to_string(),
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            self.surround_feedback =
-                                                Some((false, format!("{e:#}")));
-                                        }
-                                    }
+                                    let monitors = self.monitors.clone();
+                                    let slot = Arc::clone(&self.edid_result);
+                                    self.edid_busy = true;
+                                    self.surround_feedback = None;
+                                    std::thread::spawn(move || {
+                                        let res = edid::clear_edid_overrides(&monitors)
+                                            .map_err(|e| format!("{e:#}"));
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((EdidOpKind::Clear, res));
+                                    });
                                 }
                                 if ui
                                     .add_enabled(

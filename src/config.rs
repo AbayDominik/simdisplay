@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        OnceLock,
+        Mutex, MutexGuard, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -230,6 +230,32 @@ impl Default for FullscreenCfg {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstantReplayMode {
+    #[default]
+    EnableForListed,
+    DisableForListed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstantReplayExitAction {
+    TurnOn,
+    TurnOff,
+    #[default]
+    DoNothing,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct InstantReplayCfg {
+    pub enabled: bool,
+    pub mode: InstantReplayMode,
+    pub on_exit: InstantReplayExitAction,
+    pub apps: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -253,6 +279,8 @@ pub struct Config {
     #[serde(default = "default_overlay_exclude")]
     pub overlay_exclude: Vec<String>,
     pub fullscreen: FullscreenCfg,
+    #[serde(default)]
+    pub instant_replay: InstantReplayCfg,
 }
 
 impl Config {
@@ -304,6 +332,7 @@ impl Default for Config {
             auto_update: false,
             overlay_exclude: default_overlay_exclude(),
             fullscreen: FullscreenCfg::default(),
+            instant_replay: InstantReplayCfg::default(),
         }
     }
 }
@@ -727,13 +756,23 @@ fn known_roaming_appdata() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
+static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn lock_save() -> MutexGuard<'static, ()> {
+    CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn dir() -> Result<PathBuf> {
+    if let Some(d) = CONFIG_DIR.get() {
+        return Ok(d.clone());
+    }
     let base = known_roaming_appdata().context("could not resolve roaming AppData directory")?;
     let d = base.join("sim-display");
     fs::create_dir_all(&d)?;
+    let _ = CONFIG_DIR.set(d.clone());
     Ok(d)
 }
-
 pub fn config_path() -> Result<PathBuf> {
     Ok(dir()?.join("config.json"))
 }
@@ -874,13 +913,15 @@ pub fn parse_and_normalize(bytes: &[u8]) -> Result<Config> {
 }
 
 fn future_schema_version(bytes: &[u8]) -> Option<u64> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
+    #[derive(Deserialize)]
+    struct SchemaVersionOnly {
+        schema_version: Option<u64>,
+    }
+    serde_json::from_slice::<SchemaVersionOnly>(bytes)
         .ok()?
-        .get("schema_version")?
-        .as_u64()
+        .schema_version
         .filter(|&version| version > u64::from(CURRENT_SCHEMA_VERSION))
 }
-
 pub fn load() -> Result<Config> {
     let p = config_path()?;
     let _lock = acquire_config_lock()?;
@@ -943,29 +984,38 @@ pub fn save(c: &Config) -> Result<()> {
 }
 
 pub fn timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
+    #[cfg(windows)]
+    {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = rem / 3600;
+        let min = (rem % 3600) / 60;
+        let sec = rem % 60;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
+    }
 }
-
 static APP_VERSION: OnceLock<String> = OnceLock::new();
 
 pub fn app_version() -> &'static str {

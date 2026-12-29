@@ -272,6 +272,111 @@ fn find_matching_mode(
             && (loc.timing.refresh_hz() - f64::from(target_hz)).abs() <= 1.25
     })
 }
+fn decode_displayid_timings(blocks: &[[u8; 128]]) -> Vec<DetailedTiming> {
+    let mut out = Vec::new();
+    for blk in blocks.iter().skip(1) {
+        if blk[0] != 0x70 {
+            continue;
+        }
+        let end = (5 + usize::from(blk[2])).min(127);
+        let mut pos = 5usize;
+        while pos + 3 <= end {
+            let tag = blk[pos];
+            let dlen = usize::from(blk[pos + 2]);
+            if tag == 0x00 && dlen == 0 {
+                break;
+            }
+            let ps = pos + 3;
+            let pe = ps.saturating_add(dlen);
+            if pe > end {
+                break;
+            }
+            if tag == 0x03 || tag == 0x22 {
+                let mut off = ps;
+                while off + 20 <= pe {
+                    let d = &blk[off..off + 20];
+                    let pclk_units =
+                        u64::from(d[0]) | (u64::from(d[1]) << 8) | (u64::from(d[2]) << 16);
+                    let pixel_clock_hz = if tag == 0x03 {
+                        (pclk_units + 1) * 10_000
+                    } else {
+                        (pclk_units + 1) * 1_000
+                    };
+                    let width = (u32::from(d[4]) | (u32::from(d[5]) << 8)) + 1;
+                    let h_blank = (u32::from(d[6]) | (u32::from(d[7]) << 8)) + 1;
+                    let h_front_porch = (u32::from(d[8]) | (u32::from(d[9] & 0x7F) << 8)) + 1;
+                    let h_sync_positive = (d[9] & 0x80) != 0;
+                    let h_sync_width = (u32::from(d[10]) | (u32::from(d[11]) << 8)) + 1;
+                    let height = (u32::from(d[12]) | (u32::from(d[13]) << 8)) + 1;
+                    let v_blank = (u32::from(d[14]) | (u32::from(d[15]) << 8)) + 1;
+                    let v_front_porch = (u32::from(d[16]) | (u32::from(d[17] & 0x7F) << 8)) + 1;
+                    let v_sync_positive = (d[17] & 0x80) != 0;
+                    let v_sync_width = (u32::from(d[18]) | (u32::from(d[19]) << 8)) + 1;
+                    if width > 0 && height > 0 && h_blank > 0 && v_blank > 0 {
+                        out.push(DetailedTiming {
+                            width,
+                            height,
+                            pixel_clock_hz,
+                            h_total: width + h_blank,
+                            v_total: height + v_blank,
+                            h_front_porch,
+                            h_sync_width,
+                            v_front_porch,
+                            v_sync_width,
+                            h_sync_positive,
+                            v_sync_positive,
+                            raw: [0u8; 18],
+                        });
+                    }
+                    off += 20;
+                }
+            }
+            pos = pe;
+        }
+    }
+    out
+}
+
+fn find_matching_mode_any(
+    blocks: &[[u8; 128]],
+    target_w: u32,
+    target_h: u32,
+    target_hz: u32,
+) -> Option<(bool, DetailedTiming)> {
+    if let Some(loc) = find_matching_mode(blocks, target_w, target_h, target_hz) {
+        return Some((true, loc.timing));
+    }
+    decode_displayid_timings(blocks)
+        .into_iter()
+        .find(|t| {
+            t.width == target_w
+                && t.height == target_h
+                && (t.refresh_hz() - f64::from(target_hz)).abs() <= 1.25
+        })
+        .map(|t| (false, t))
+}
+
+fn merge_edid_override(
+    base: Option<Vec<[u8; 128]>>,
+    entries: &[(u32, [u8; 128])],
+) -> Option<Vec<[u8; 128]>> {
+    if entries.is_empty() {
+        return base;
+    }
+    if let Some(mut blocks) = base {
+        for &(idx, blk) in entries {
+            let idx = idx as usize;
+            if idx < blocks.len() {
+                blocks[idx] = blk;
+            } else if idx == blocks.len() {
+                blocks.push(blk);
+            }
+        }
+        return (!blocks.is_empty()).then_some(blocks);
+    }
+    let blocks: Vec<[u8; 128]> = entries.iter().map(|&(_, blk)| blk).collect();
+    (!blocks.is_empty()).then_some(blocks)
+}
 
 fn validate_against_range(blocks: &[[u8; 128]], ref_timing: &DetailedTiming) -> Result<()> {
     if let Some(limits) = parse_range_limits(blocks) {
@@ -309,13 +414,13 @@ pub fn check_surround_timing_compatibility(
     let ref_candidate = monitors
         .iter()
         .filter_map(|m| {
-            let loc = find_matching_mode(&m.blocks, target_w, target_h, target_hz)?;
+            let (is_dtd, timing) =
+                find_matching_mode_any(&m.blocks, target_w, target_h, target_hz)?;
             let is_native = native_resolution(&m.blocks) == Some((target_w, target_h));
-            Some((is_native, m, loc.timing))
+            Some((is_dtd, is_native, m, timing))
         })
-        .max_by_key(|(is_native, _, _)| u8::from(*is_native));
-
-    let Some((_, ref_mon, ref_timing)) = ref_candidate else {
+        .max_by_key(|(is_dtd, is_native, _, _)| (u8::from(*is_dtd), u8::from(*is_native)));
+    let Some((_, _, ref_mon, ref_timing)) = ref_candidate else {
         let checks = monitors
             .iter()
             .map(|m| MonitorEdidCheck {
@@ -337,13 +442,13 @@ pub fn check_surround_timing_compatibility(
 
     let mut checks = Vec::with_capacity(monitors.len());
     for m in monitors {
-        let status = match find_matching_mode(&m.blocks, target_w, target_h, target_hz) {
-            Some(loc) if loc.timing.timing_matches(&ref_timing) => MonitorMatchStatus::Matched,
-            Some(loc) => match validate_against_range(&m.blocks, &ref_timing) {
+        let status = match find_matching_mode_any(&m.blocks, target_w, target_h, target_hz) {
+            Some((_, timing)) if timing.timing_matches(&ref_timing) => MonitorMatchStatus::Matched,
+            Some((_, timing)) => match validate_against_range(&m.blocks, &ref_timing) {
                 Ok(()) => MonitorMatchStatus::PolarityOrTimingMismatch {
-                    current_polarity: loc.timing.polarity_label(),
+                    current_polarity: timing.polarity_label(),
                     reference_polarity: ref_timing.polarity_label(),
-                    current_pclk_khz: (loc.timing.pixel_clock_hz / 1000) as u32,
+                    current_pclk_khz: (timing.pixel_clock_hz / 1000) as u32,
                     reference_pclk_khz: (ref_timing.pixel_clock_hz / 1000) as u32,
                 },
                 Err(e) => MonitorMatchStatus::OutOfRange(format!("{e:#}")),
@@ -380,6 +485,14 @@ pub fn patch_edid_for_timing(
 ) -> Result<Vec<[u8; 128]>> {
     if target_blocks.is_empty() {
         bail!("target EDID has no blocks");
+    }
+    if ref_timing.raw == [0u8; 18] {
+        bail!(
+            "cannot patch a DisplayID-only timing ({}x{} @ {:.1} Hz) into a legacy 18-byte EDID DTD",
+            ref_timing.width,
+            ref_timing.height,
+            ref_timing.refresh_hz()
+        );
     }
     validate_against_range(target_blocks, ref_timing)?;
 
@@ -548,7 +661,7 @@ mod win {
         }
     }
 
-    fn read_override_blocks(dev_params: HKEY) -> Option<Vec<[u8; 128]>> {
+    fn read_override_entries(dev_params: HKEY) -> Option<Vec<(u32, [u8; 128])>> {
         let sub = wide("EDID_OVERRIDE");
         let mut ov_key = HKEY::default();
         unsafe {
@@ -564,25 +677,25 @@ mod win {
                 return None;
             }
         }
-        let mut blocks = Vec::new();
+        let mut entries = Vec::new();
         for idx in 0..8u32 {
             let Some(data) = read_reg_binary(ov_key, &idx.to_string()) else {
-                break;
+                continue;
             };
             if data.len() != 128 {
-                break;
+                continue;
             }
             let mut blk = [0u8; 128];
             blk.copy_from_slice(&data);
-            blocks.push(blk);
+            entries.push((idx, blk));
         }
         unsafe {
             let _ = RegCloseKey(ov_key);
         }
-        (!blocks.is_empty()).then_some(blocks)
+        (!entries.is_empty()).then_some(entries)
     }
 
-    /// Read live EDID blocks (preferring active `EDID_OVERRIDE` if present) for all connected monitors.
+    /// Read live EDID blocks (merging active `EDID_OVERRIDE` blocks if present) for all connected monitors.
     pub fn read_connected_edids(monitors: &[MonitorState]) -> Vec<MonitorEdid> {
         let mut out = Vec::new();
         for m in monitors {
@@ -604,13 +717,11 @@ mod win {
             {
                 continue;
             }
-            let ov = read_override_blocks(hkey);
-            let blocks = if let Some(ov_blocks) = ov {
-                Some((ov_blocks, true))
-            } else {
-                read_reg_binary(hkey, "EDID")
-                    .and_then(|raw| parse_edid_blocks(&raw).ok())
-                    .map(|b| (b, false))
+            let ov = read_override_entries(hkey);
+            let base = read_reg_binary(hkey, "EDID").and_then(|raw| parse_edid_blocks(&raw).ok());
+            let blocks = match ov {
+                Some(entries) => merge_edid_override(base, &entries).map(|b| (b, true)),
+                None => base.map(|b| (b, false)),
             };
             unsafe {
                 let _ = RegCloseKey(hkey);
@@ -627,12 +738,11 @@ mod win {
         out
     }
 
-    fn write_override_blocks(device_path: &str, blocks: &[[u8; 128]]) -> Result<()> {
+    fn write_override_entries(device_path: &str, entries: &[(u32, [u8; 128])]) -> Result<()> {
         let subkey = device_path_to_reg_subkey(device_path)
             .ok_or_else(|| anyhow!("cannot map monitor path '{device_path}' to registry"))?;
         let ov_path = format!(r"{subkey}\EDID_OVERRIDE");
         let wov = wide(&ov_path);
-        // Clear any existing override tree first so stale higher-index blocks cannot linger.
         let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
         let mut ov_key = HKEY::default();
         unsafe {
@@ -651,7 +761,7 @@ mod win {
             .context("failed to create EDID_OVERRIDE key (run Sim Display as Administrator)")?;
         }
         let res = (|| -> Result<()> {
-            for (idx, blk) in blocks.iter().enumerate() {
+            for (idx, blk) in entries {
                 let wname = wide(&idx.to_string());
                 unsafe {
                     RegSetValueExW(
@@ -674,6 +784,15 @@ mod win {
             let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wov.as_ptr())) };
         }
         res
+    }
+
+    fn write_override_blocks(device_path: &str, blocks: &[[u8; 128]]) -> Result<()> {
+        let entries: Vec<(u32, [u8; 128])> = blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, &blk)| (idx as u32, blk))
+            .collect();
+        write_override_entries(device_path, &entries)
     }
 
     /// Write `EDID_OVERRIDE` entries for any connected monitor whose `(target_w, target_h, target_hz)`
@@ -716,14 +835,15 @@ mod win {
                 }
             }
         }
-        let mut applied_backups: Vec<(String, Option<Vec<[u8; 128]>>)> = Vec::new();
+        let mut applied_backups: Vec<(String, Option<Vec<(u32, [u8; 128])>>)> = Vec::new();
         for (device_path, new_blocks) in &pending_writes {
-            let previous = read_existing_override_blocks(device_path);
+            let previous = read_existing_override_entries(device_path);
             if let Err(err) = write_override_blocks(device_path, new_blocks) {
-                for (prev_path, prev_blocks) in applied_backups.into_iter().rev() {
-                    match prev_blocks {
-                        Some(blocks) => {
-                            let _ = write_override_blocks(&prev_path, &blocks);
+                applied_backups.push((device_path.clone(), previous));
+                for (prev_path, prev_entries) in applied_backups.into_iter().rev() {
+                    match prev_entries {
+                        Some(entries) => {
+                            let _ = write_override_entries(&prev_path, &entries);
                         }
                         None => delete_override_tree(&prev_path),
                     }
@@ -739,7 +859,7 @@ mod win {
         Ok(patched_count)
     }
 
-    fn read_existing_override_blocks(device_path: &str) -> Option<Vec<[u8; 128]>> {
+    fn read_existing_override_entries(device_path: &str) -> Option<Vec<(u32, [u8; 128])>> {
         let subkey = device_path_to_reg_subkey(device_path)?;
         let wsub = wide(&subkey);
         let mut hkey = HKEY::default();
@@ -754,7 +874,7 @@ mod win {
             .ok()
             .ok()?;
         }
-        let existing = read_override_blocks(hkey);
+        let existing = read_override_entries(hkey);
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -1112,5 +1232,29 @@ Instance ID: PCI\\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\\4&1234&0&0008
             nvidia_pnputil_display_instance_ids(devices),
             vec![r"PCI\VEN_10DE&DEV_2704&SUBSYS_1234&REV_A1\4&1234&0&0008"]
         );
+    }
+
+    #[test]
+    fn displayid_type1_timings_are_decoded_from_asus_fixture() {
+        let asus = parse_edid_blocks(&decode_b64_fixture(ASUS_VG27AQML5A_B64)).unwrap();
+        let did = decode_displayid_timings(&asus);
+        assert!(did
+            .iter()
+            .any(|t| t.width == 2560 && t.height == 1440 && (t.refresh_hz() - 300.0).abs() <= 0.5));
+        assert!(did
+            .iter()
+            .any(|t| t.width == 2560 && t.height == 1440 && (t.refresh_hz() - 240.0).abs() <= 0.5));
+        assert!(find_matching_mode_any(&asus, 2560, 1440, 300).is_some());
+    }
+
+    #[test]
+    fn merge_edid_override_applies_partial_block_one() {
+        let base = parse_edid_blocks(&decode_b64_fixture(AOC_27G4ZR_B64)).unwrap();
+        assert!(base.len() >= 2);
+        let mut custom_blk1 = base[1];
+        custom_blk1[127] ^= 0x01;
+        let merged = merge_edid_override(Some(base.clone()), &[(1, custom_blk1)]).unwrap();
+        assert_eq!(merged[0], base[0]);
+        assert_eq!(merged[1], custom_blk1);
     }
 }

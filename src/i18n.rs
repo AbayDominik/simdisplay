@@ -43,6 +43,10 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Up to date" => "Naprakész",
         "Update available" => "Frissítés érhető el",
         "Update now" => "Frissítés most",
+        "Exit the active game before installing updates." => {
+            "Lépj ki az aktív játékból a frissítések telepítése előtt."
+        }
+        "Restoring display layout..." => "Kijelző-elrendezés visszaállítása...",
         "Updated to v{}" => "Frissítve erre a verzióra: v{}",
         "Invalid hotkey format. Use modifiers like Ctrl+Alt+Shift+R." => {
             "Érvénytelen gyorsbillentyű-formátum. Használj módosítókat, például: Ctrl+Alt+Shift+R."
@@ -52,6 +56,35 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Game rules" => "Játékszabályok",
         "Window sizing" => "Ablakméretezés",
         "Fullscreen automation" => "Teljes képernyős automatizálás",
+        "Instant Replay" => "Azonnali visszajátszás",
+        "Automatically turn NVIDIA Instant Replay on or off for selected games" => {
+            "Az NVIDIA Azonnali visszajátszás automatikus be- vagy kikapcsolása a kiválasztott játékoknál"
+        }
+        "Enable NVIDIA Instant Replay automation" => {
+            "NVIDIA Azonnali visszajátszás automatizálásának engedélyezése"
+        }
+        "Requires NVIDIA App v11.0.9.565+ with \"Allow AI agents to control the NVIDIA App\" enabled." => {
+            "NVIDIA App v11.0.9.565+ szükséges bekapcsolt \"Allow AI agents to control the NVIDIA App\" opcióval."
+        }
+        "When a listed game launches" => "Listázott játék indításakor",
+        "Turn ON for listed games" => "BEKAPCSOLÁS a listázott játékoknál",
+        "Turn OFF for listed games" => "KIKAPCSOLÁS a listázott játékoknál",
+        "When the game exits" => "Játékból való kilépéskor",
+        "Turn ON" => "Bekapcsolás",
+        "Turn OFF" => "Kikapcsolás",
+        "Do nothing" => "Ne tegyen semmit",
+        "Listed games" => "Listázott játékok",
+        "No games added yet. Choose an executable to match." => {
+            "Még nincs játék hozzáadva. Válassz ki egy futtatható fájlt."
+        }
+        "NVIDIA App status" => "NVIDIA App állapota",
+        "Check status" => "Állapot ellenőrzése",
+        "Turn ON now" => "Bekapcsolás most",
+        "Turn OFF now" => "Kikapcsolás most",
+        "Instant Replay: ON" => "Azonnali visszajátszás: BE",
+        "Instant Replay: OFF" => "Azonnali visszajátszás: KI",
+        "Instant Replay not checked yet." => "Az állapot még nincs ellenőrizve.",
+        "Checking NVIDIA App..." => "NVIDIA App ellenőrzése...",
         "Settings" => "Beállítások",
         "Activity log" => "Eseménynapló",
         "Your display setup at a glance" => "A kijelzők beállításainak áttekintése",
@@ -151,6 +184,7 @@ pub fn text(language: Language, english: &'static str) -> &'static str {
         "Recent actions and recovery messages" => "Legutóbbi műveletek és helyreállítási üzenetek",
         "MONITOR CONTROL" => "KIJELZŐVEZÉRLÉS",
         "WORKSPACE" => "MUNKATERÜLET",
+        "EXTRAS" => "EXTRÁK",
         "PREFERENCES" => "BEÁLLÍTÁSOK",
         "Quit" => "Kilépés",
         "Open Sim Display" => "Sim Display megnyitása",
@@ -573,6 +607,12 @@ pub fn status(language: Language, value: &str) -> Cow<'_, str> {
     }
     if let Some(name) = value.strip_suffix(" (profile timed out)") {
         return Cow::Owned(format!("{name} (a profil megerősítése lejárt)"));
+    }
+    if let Some(name) = value.strip_suffix(" (restore pending)") {
+        return Cow::Owned(format!("{name} (visszaállítás függőben)"));
+    }
+    if value == "restore failed" {
+        return Cow::Borrowed("A visszaállítás nem sikerült");
     }
     Cow::Borrowed(value)
 }

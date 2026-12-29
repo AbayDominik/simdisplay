@@ -183,7 +183,11 @@ impl App {
                 {
                     match sys::restart_as_admin() {
                         Ok(()) => {
-                            let _ = ipc_call(&ipc, &IpcRequest::QuitWithoutRevert);
+                            quit_timeout(
+                                &ipc,
+                                IpcRequest::QuitWithoutRevert,
+                                Duration::from_secs(2),
+                            );
                             std::process::exit(0);
                         }
                         Err(e) => log_msg(&ipc, format!("{e:#}")),

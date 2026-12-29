@@ -1,3 +1,20 @@
+## [1.4.0] - 2026-12-29
+
+### Added
+- **NVIDIA Instant Replay automation (Extras):** Added a new **EXTRAS** sidebar section (moving **Fullscreen automation** out of **WORKSPACE**) with an **Instant Replay** page controlled via the local NVIDIA App MCP server (`127.0.0.1:13508/mcp`) — no hotkeys, no polling, and works with Desktop Capture off. Supports enabling or disabling Instant Replay for listed games, three exit actions (turn on, turn off, or do nothing), live status and toggle buttons, zero idle threads, and Hungarian translations.
+- **Shutdown restore handling:** Handles `WM_QUERYENDSESSION` and `ShutdownBlockReasonCreate` so display restoration can finish cleanly during Windows shutdown or sign-out.
+- **Foreground hook fallback warning:** Logs a one-time startup warning if `EVENT_SYSTEM_FOREGROUND` fails to install and falls back to `poll_ms` scanning.
+
+### Fixes
+- **Fullscreen countdown & exclude list sync:** Clears pending focus countdown state when fullscreen automation or watching is disabled (preventing a 1 ms busy loop), and releases active auto-isolation when exclude list edits disqualify the running app.
+- **Manual Surround exit restore:** Routes **Exit Surround / Restore** through `revert_and_exit_surround()` so permanent Surround exits cleanly.
+- **Config save race & stale revert:** Serializes tray **Watch for games** saves with `config::lock_save()` without holding the engine lock, and removes a newly created `revert.json` if CLI `isolate` fails early on `primary_device_path()`.
+- **GUI responsiveness & polish:** Moves GUI IPC off the UI thread, defers drag-control saves until release (`delay_s`, `hz`), surfaces the active-game update-blocked warning in the top banner, resets stale window bounds when editing a rule with `rect: None`, aligns app log timestamps with local time, and adds missing Hungarian status strings (`(restore pending)`, `restore failed`).
+
+### Performance
+- **Lower overhead & binary size:** Replaced watcher threads with direct `WaitForMultipleObjects` handles, moved the tray loop onto the main thread, loaded the tray icon from the executable resource instead of embedding it twice, cached `config::dir()`, simplified `OwnedProcess::is_alive()` and `read_revert_state()`, avoided double `serde_json::Value` parsing with a minimal `schema_version` struct, reused display queries in `engage_auto`, and switched the activity log to `ScrollArea::show_rows`.
+- **Removed `config.json` directory watching:** Dropped `ConfigDirNotify` and its 400 ms debounce so config updates come strictly from the GUI and CLI sync requests.
+
 ## [1.3.5] - 2026-12-26
 
 ### Fixes

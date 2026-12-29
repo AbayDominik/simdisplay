@@ -126,8 +126,9 @@ fn main() -> Result<()> {
             }
         }
         ["isolate"] => {
+            let primary = display::primary_device_path()?;
             let created_revert = save_revert_if_missing()?;
-            if let Err(e) = display::isolate(&display::primary_device_path()?) {
+            if let Err(e) = display::isolate(&primary) {
                 remove_revert_if_created(created_revert);
                 return Err(e);
             }
@@ -196,7 +197,7 @@ fn main() -> Result<()> {
                 eprintln!("engine thread ended unexpectedly");
             }
             if engine::has_valid_revert()
-                || sim_display::nvapi::is_surround_active()
+                || sim_display::nvapi::owns_active_surround()
                 || sim_display::nvapi::has_scaling_config_snapshot()
             {
                 engine::revert_and_wait(&sh);

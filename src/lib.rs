@@ -11,6 +11,7 @@ pub mod engine;
 #[cfg(windows)]
 pub mod focus;
 pub mod i18n;
+pub mod instant_replay;
 pub mod layout;
 #[cfg(windows)]
 pub mod nvapi;

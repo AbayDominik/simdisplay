@@ -4,10 +4,10 @@ use crate::{config, i18n, sys};
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use std::{ptr, thread};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -25,17 +26,17 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer,
-    PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, OBJID_WINDOW,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, KillTimer, LoadImageW, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -63,7 +64,6 @@ static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static REVERT_ON_QUIT: AtomicBool = AtomicBool::new(true);
 static ENGINE_SHARED: OnceLock<SharedRef> = OnceLock::new();
 static SHUTDOWN_DONE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
-static TRAY_READY: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 static TRAY_EVENTS: OnceLock<Mutex<VecDeque<TrayEvent>>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug)]
@@ -144,28 +144,6 @@ pub fn request_quit() {
 pub fn request_quit_without_revert() {
     REVERT_ON_QUIT.store(false, Ordering::Release);
     post_to_tray(TRAY_QUIT_MESSAGE);
-}
-
-pub fn wait_ready(timeout: Duration) {
-    let (lock, cvar) = TRAY_READY.get_or_init(|| (Mutex::new(false), Condvar::new()));
-    let deadline = Instant::now() + timeout;
-    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while !*ready {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let (next, _) = cvar
-            .wait_timeout(ready, rem)
-            .unwrap_or_else(|e| e.into_inner());
-        ready = next;
-    }
-}
-
-fn mark_ready() {
-    let (lock, cvar) = TRAY_READY.get_or_init(|| (Mutex::new(false), Condvar::new()));
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    cvar.notify_all();
 }
 
 pub fn wait_for_shutdown(timeout: Duration) {
@@ -534,14 +512,34 @@ unsafe extern "system" fn tray_window_proc(
             }
             return Some(LRESULT(1));
         }
-        if message == WM_ENDSESSION && wparam.0 != 0 {
-            engine::request_stop();
-            engine::mark_shutting_down();
+        if message == WM_QUERYENDSESSION {
             if let Some(sh) = ENGINE_SHARED.get() {
-                engine::notify_changed(sh);
-                if engine::has_unexpired_revert() {
-                    engine::revert_on_shutdown(sh);
+                if engine::has_unexpired_revert() || crate::nvapi::owns_active_surround() {
+                    let language = engine::lock(sh).cfg.language;
+                    let reason: Vec<u16> = i18n::text(language, "Restoring display layout...")
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect();
+                    unsafe {
+                        let _ = ShutdownBlockReasonCreate(hwnd, PCWSTR(reason.as_ptr()));
+                    }
                 }
+            }
+            return Some(LRESULT(1));
+        }
+        if message == WM_ENDSESSION {
+            if wparam.0 != 0 {
+                engine::request_stop();
+                engine::mark_shutting_down();
+                if let Some(sh) = ENGINE_SHARED.get() {
+                    engine::notify_changed(sh);
+                    if engine::has_unexpired_revert() || crate::nvapi::owns_active_surround() {
+                        engine::revert_on_shutdown(sh);
+                    }
+                }
+            }
+            unsafe {
+                let _ = ShutdownBlockReasonDestroy(hwnd);
             }
             return Some(LRESULT(0));
         }
@@ -603,6 +601,7 @@ fn lock_hotkey(sh: &SharedRef) -> String {
 }
 
 /// Parse an `.ico` file's ICONDIR header and return the image slice closest to `desired_px`.
+#[cfg(test)]
 fn select_ico_image(ico: &[u8], desired_px: u32) -> Option<&[u8]> {
     if ico.len() < 6 {
         return None;
@@ -654,18 +653,19 @@ fn select_ico_image(ico: &[u8], desired_px: u32) -> Option<&[u8]> {
 }
 
 fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    const ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
-    if let Some(slice) = select_ico_image(ICO_BYTES, ICON_SIZE as u32) {
-        if let Ok(icon) = unsafe {
-            CreateIconFromResourceEx(
-                slice,
-                true,
-                0x0003_0000,
+    if let Ok(module) = unsafe { GetModuleHandleW(PCWSTR::null()) } {
+        let instance = HINSTANCE(module.0);
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(instance),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
                 ICON_SIZE,
                 ICON_SIZE,
                 LR_DEFAULTCOLOR,
             )
         } {
+            let icon = windows::Win32::UI::WindowsAndMessaging::HICON(handle.0);
             if !icon.is_invalid() {
                 return Ok(icon);
             }
@@ -945,13 +945,16 @@ fn show_menu(hwnd: HWND, sh: &SharedRef) -> Result<Option<u32>> {
 fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     match command {
         WATCH_ITEM => {
-            let result = {
+            let result = (|| -> Result<()> {
+                let _save_guard = config::lock_save();
+                let mut next_cfg = { engine::lock(sh).cfg.clone() };
+                Arc::make_mut(&mut next_cfg).watcher_enabled = !next_cfg.watcher_enabled;
+                config::save(&next_cfg)?;
                 let mut shared = engine::lock(sh);
-                let cfg = Arc::make_mut(&mut shared.cfg);
-                cfg.watcher_enabled = !cfg.watcher_enabled;
+                shared.cfg = next_cfg;
                 shared.config_saved_revision = shared.config_saved_revision.wrapping_add(1);
-                config::save(&shared.cfg)
-            };
+                Ok(())
+            })();
             engine::notify_changed(sh);
             if let Err(error) = result {
                 engine::log(sh, format!("could not save watcher setting: {error:#}"));
@@ -964,110 +967,96 @@ fn handle_menu_command(command: u32, sh: &SharedRef) -> bool {
     false
 }
 
-pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
+pub fn run_on_current_thread(
+    sh: SharedRef,
+    ok: Arc<AtomicBool>,
+    ui_pipe: String,
+    on_ready: impl FnOnce(),
+) {
     let _ = ENGINE_SHARED.set(sh.clone());
-    thread::spawn(move || {
-        crate::cpu_diag::register_current_thread("tray");
-        let mut initial_message: MSG = unsafe { zeroed() };
-        unsafe {
-            let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
-        }
-        TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::Relaxed);
-        let hwnd = match create_window() {
-            Ok(hwnd) => hwnd,
-            Err(error) => {
-                engine::log(&sh, format!("tray: {error:#}"));
-                mark_ready();
-                return;
-            }
-        };
-        TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-        unsafe {
-            let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_OPEN_GUI_MESSAGE, MSGFLT_ALLOW, None);
-            let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_SYNC_CONFIG_MESSAGE, MSGFLT_ALLOW, None);
-        }
-        let icon = match make_icon() {
-            Ok(icon) => icon,
-            Err(error) => {
-                engine::log(&sh, format!("tray: {error:#}"));
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                mark_ready();
-                return;
-            }
-        };
-        let (language, status) = {
-            let shared = engine::lock(&sh);
-            (shared.cfg.language, shared.status.clone())
-        };
-        let mut data = notification_data(hwnd, icon);
-        let initial_tip = format!("Sim Display - {}", i18n::status(language, &status));
-        set_tip(&mut data, &initial_tip);
-        if let Err(error) = add_icon(&mut data) {
+    crate::cpu_diag::register_current_thread("tray");
+    let mut initial_message: MSG = unsafe { zeroed() };
+    unsafe {
+        let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_REMOVE);
+    }
+    TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::Relaxed);
+    let hwnd = match create_window() {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
             engine::log(&sh, format!("tray: {error:#}"));
-            unsafe {
-                let _ = DestroyIcon(icon);
-                let _ = DestroyWindow(hwnd);
-            }
-            mark_ready();
+            on_ready();
             return;
         }
-        ok.store(true, Ordering::Release);
-        mark_ready();
+    };
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_OPEN_GUI_MESSAGE, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_SYNC_CONFIG_MESSAGE, MSGFLT_ALLOW, None);
+    }
+    let icon = match make_icon() {
+        Ok(icon) => icon,
+        Err(error) => {
+            engine::log(&sh, format!("tray: {error:#}"));
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            on_ready();
+            return;
+        }
+    };
+    let (language, status) = {
+        let shared = engine::lock(&sh);
+        (shared.cfg.language, shared.status.clone())
+    };
+    let mut data = notification_data(hwnd, icon);
+    let initial_tip = format!("Sim Display - {}", i18n::status(language, &status));
+    set_tip(&mut data, &initial_tip);
+    if let Err(error) = add_icon(&mut data) {
+        engine::log(&sh, format!("tray: {error:#}"));
+        unsafe {
+            let _ = DestroyIcon(icon);
+            let _ = DestroyWindow(hwnd);
+        }
+        on_ready();
+        return;
+    }
+    ok.store(true, Ordering::Release);
+    on_ready();
 
-        let mut hotkey_registered = false;
-        apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+    let mut hotkey_registered = false;
+    apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
 
-        let fg_hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(foreground_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
-        engine::set_fg_hook_active(!fg_hook.is_invalid());
-        update_location_hook();
-        update_name_hook();
-        let _ = sys::trim_working_set();
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    engine::set_fg_hook_active(!fg_hook.is_invalid());
+    if fg_hook.is_invalid() {
+        engine::log(&sh, "foreground event hook failed; using poll_ms fallback");
+    }
+    update_location_hook();
+    update_name_hook();
+    let _ = sys::trim_working_set();
 
-        let mut last_status = status;
-        let mut last_language = language;
-        let mut tooltip_update_failed = false;
-        let mut running = true;
+    let mut last_status = status;
+    let mut last_language = language;
+    let mut tooltip_update_failed = false;
+    let mut running = true;
 
-        while running {
-            while let Some(event) = pop_tray_event() {
-                match event {
-                    TrayEvent::Callback(code) => match code {
-                        WM_MOUSEMOVE => {
-                            refresh_tooltip(
-                                &mut data,
-                                &sh,
-                                &mut last_status,
-                                &mut last_language,
-                                &mut tooltip_update_failed,
-                            );
-                        }
-                        WM_LBUTTONDBLCLK => sys::open_ui_window(&ui_pipe, None),
-                        WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
-                            Ok(Some(OPEN_ITEM)) => sys::open_ui_window(&ui_pipe, None),
-                            Ok(Some(command)) => running = !handle_menu_command(command, &sh),
-                            Ok(None) => {}
-                            Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
-                        },
-                        _ => {}
-                    },
-                    TrayEvent::OpenGui => sys::open_ui_window(&ui_pipe, None),
-                    TrayEvent::SyncConfig => {
-                        engine::request_config_sync(&sh);
-                        apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+    while running {
+        while let Some(event) = pop_tray_event() {
+            match event {
+                TrayEvent::Callback(code) => match code {
+                    WM_MOUSEMOVE => {
                         refresh_tooltip(
                             &mut data,
                             &sh,
@@ -1076,117 +1065,137 @@ pub fn spawn(sh: SharedRef, ok: Arc<AtomicBool>, ui_pipe: String) {
                             &mut tooltip_update_failed,
                         );
                     }
-                    TrayEvent::ReloadHotkey => {
-                        apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
-                    }
-                    TrayEvent::Quit => {
-                        running = false;
-                    }
-                    TrayEvent::RestoreIcon => {
-                        if let Err(error) = add_icon(&mut data) {
-                            engine::log(
-                                &sh,
-                                format!(
-                                    "tray: could not restore icon after Explorer restart: {error:#}"
-                                ),
-                            );
-                        }
-                    }
+                    WM_LBUTTONDBLCLK => sys::open_ui_window(&ui_pipe, None),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => match show_menu(hwnd, &sh) {
+                        Ok(Some(OPEN_ITEM)) => sys::open_ui_window(&ui_pipe, None),
+                        Ok(Some(command)) => running = !handle_menu_command(command, &sh),
+                        Ok(None) => {}
+                        Err(error) => engine::log(&sh, format!("tray menu: {error:#}")),
+                    },
+                    _ => {}
+                },
+                TrayEvent::OpenGui => sys::open_ui_window(&ui_pipe, None),
+                TrayEvent::SyncConfig => {
+                    engine::request_config_sync(&sh);
+                    apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+                    refresh_tooltip(
+                        &mut data,
+                        &sh,
+                        &mut last_status,
+                        &mut last_language,
+                        &mut tooltip_update_failed,
+                    );
                 }
-                if !running {
-                    break;
+                TrayEvent::ReloadHotkey => {
+                    apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
+                }
+                TrayEvent::Quit => {
+                    running = false;
+                }
+                TrayEvent::RestoreIcon => {
+                    if let Err(error) = add_icon(&mut data) {
+                        engine::log(
+                            &sh,
+                            format!(
+                                "tray: could not restore icon after Explorer restart: {error:#}"
+                            ),
+                        );
+                    }
                 }
             }
             if !running {
                 break;
             }
-
-            let mut msg: MSG = unsafe { zeroed() };
-            let message_result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if message_result.0 <= 0 {
-                if message_result.0 < 0 {
-                    engine::log(
-                        &sh,
-                        format!(
-                            "tray: message wait failed: {}",
-                            std::io::Error::last_os_error()
-                        ),
-                    );
-                }
-                break;
-            }
-
-            if msg.message == TRAY_OPEN_GUI_MESSAGE {
-                push_tray_event(TrayEvent::OpenGui);
-            } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
-                push_tray_event(TrayEvent::SyncConfig);
-            } else if msg.message == TRAY_RELOAD_HOTKEY_MESSAGE {
-                push_tray_event(TrayEvent::ReloadHotkey);
-            } else if msg.message == TRAY_QUIT_MESSAGE {
-                push_tray_event(TrayEvent::Quit);
-            } else if msg.message == TRAY_LOCATION_WATCH_MESSAGE {
-                update_location_hook();
-            } else if msg.message == TRAY_NAME_WATCH_MESSAGE {
-                update_name_hook();
-            } else {
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
+        }
+        if !running {
+            break;
         }
 
-        cancel_location_timer();
-        cancel_name_timer();
-        TRAY_HWND.store(0, Ordering::Relaxed);
-        sys::close_ui_window();
-        engine::request_stop();
-        engine::notify_changed(&sh);
-        if REVERT_ON_QUIT.load(Ordering::Acquire)
-            && (engine::has_valid_revert()
-                || crate::nvapi::is_surround_active()
-                || crate::nvapi::has_scaling_config_snapshot())
-        {
-            engine::revert_and_wait(&sh);
+        let mut msg: MSG = unsafe { zeroed() };
+        let message_result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if message_result.0 <= 0 {
+            if message_result.0 < 0 {
+                engine::log(
+                    &sh,
+                    format!(
+                        "tray: message wait failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                );
+            }
+            break;
         }
-        if let Some((hook, _)) = LOCATION_HOOK.take() {
+
+        if msg.message == TRAY_OPEN_GUI_MESSAGE {
+            push_tray_event(TrayEvent::OpenGui);
+        } else if msg.message == TRAY_SYNC_CONFIG_MESSAGE {
+            push_tray_event(TrayEvent::SyncConfig);
+        } else if msg.message == TRAY_RELOAD_HOTKEY_MESSAGE {
+            push_tray_event(TrayEvent::ReloadHotkey);
+        } else if msg.message == TRAY_QUIT_MESSAGE {
+            push_tray_event(TrayEvent::Quit);
+        } else if msg.message == TRAY_LOCATION_WATCH_MESSAGE {
+            update_location_hook();
+        } else if msg.message == TRAY_NAME_WATCH_MESSAGE {
+            update_name_hook();
+        } else {
             unsafe {
-                let _ = UnhookWinEvent(hook);
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
-        engine::set_location_hook_failed(false);
-        if let Some((hook, _)) = NAME_HOOK.take() {
-            unsafe {
-                let _ = UnhookWinEvent(hook);
-            }
-        }
-        engine::set_name_hook_failed(false);
-        if !fg_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(fg_hook);
-            }
-            engine::set_fg_hook_active(false);
-        }
-        if hotkey_registered {
-            unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID);
-            }
-        }
-        data.uFlags = NIF_ICON;
+    }
+
+    cancel_location_timer();
+    cancel_name_timer();
+    TRAY_HWND.store(0, Ordering::Relaxed);
+    sys::close_ui_window();
+    engine::request_stop();
+    engine::notify_changed(&sh);
+    if REVERT_ON_QUIT.load(Ordering::Acquire)
+        && (engine::has_valid_revert()
+            || crate::nvapi::owns_active_surround()
+            || crate::nvapi::has_scaling_config_snapshot())
+    {
+        engine::revert_and_wait(&sh);
+    }
+    if let Some((hook, _)) = LOCATION_HOOK.take() {
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            let _ = DestroyIcon(icon);
-            let _ = DestroyWindow(hwnd);
+            let _ = UnhookWinEvent(hook);
         }
-        mark_shutdown_done();
-        std::process::exit(0);
-    });
+    }
+    engine::set_location_hook_failed(false);
+    if let Some((hook, _)) = NAME_HOOK.take() {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+    engine::set_name_hook_failed(false);
+    if !fg_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+        engine::set_fg_hook_active(false);
+    }
+    if hotkey_registered {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_HOTKEY_ID);
+        }
+    }
+    data.uFlags = NIF_ICON;
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        let _ = DestroyIcon(icon);
+        let _ = DestroyWindow(hwnd);
+    }
+    mark_shutdown_done();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
     use std::time::Instant;
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};

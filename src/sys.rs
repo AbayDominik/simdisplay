@@ -835,6 +835,7 @@ pub fn hide_main_window() {
     }
 }
 
+#[allow(dead_code)]
 pub fn idle_message_loop() {
     let _ = trim_working_set();
     let mut msg = MSG::default();

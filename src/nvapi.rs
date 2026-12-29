@@ -66,6 +66,8 @@ static LAST_PRIMARY_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
 static SAVED_DISPLAY_MODES: OnceLock<Mutex<Vec<SavedDisplayMode>>> = OnceLock::new();
 static LAST_SCALING_RESTORE_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static SURROUND_OWNED_BY_APP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static SCALING_HELPER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn scaling_helper_request_id() -> String {
@@ -232,6 +234,19 @@ fn is_regular_non_reparse_path(path: &std::path::Path) -> bool {
 pub fn has_scaling_config_snapshot() -> bool {
     crate::sys::scaling_snapshot_path().is_ok_and(|path| is_regular_non_reparse_path(&path))
         || saved_scaling_config_path().is_some_and(|path| is_regular_non_reparse_path(&path))
+}
+
+pub fn has_saved_modes_snapshot() -> bool {
+    saved_modes_path().is_some_and(|path| is_regular_non_reparse_path(&path))
+}
+
+/// Returns true only when Surround is active and Sim Display appears to own it
+/// (enabled in this session or backed by a saved recovery snapshot).
+pub fn owns_active_surround() -> bool {
+    is_surround_active()
+        && (SURROUND_OWNED_BY_APP.load(Ordering::Acquire)
+            || has_scaling_config_snapshot()
+            || has_saved_modes_snapshot())
 }
 
 fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
@@ -1541,9 +1556,12 @@ pub fn enable_surround(
             if !had_saved_modes {
                 clear_saved_modes();
             }
+        } else {
+            SURROUND_OWNED_BY_APP.store(true, Ordering::Release);
         }
         return Err(err);
     }
+    SURROUND_OWNED_BY_APP.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -1559,6 +1577,7 @@ pub fn disable_surround() -> Result<bool> {
     let active_grids = nv.enum_grids()?;
     let has_surround = active_grids.iter().any(|g| g.display_count > 1);
     if !has_surround {
+        SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
         return Ok(false);
     }
 
@@ -1570,6 +1589,7 @@ pub fn disable_surround() -> Result<bool> {
         if rc == NVAPI_OK {
             // Confirm Surround actually tore down before returning.
             if nv.poll_surround_inactive(std::time::Duration::from_secs(4)) {
+                SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
                 return Ok(true);
             }
             attempt_errors.push(
@@ -1677,14 +1697,20 @@ pub fn disable_surround() -> Result<bool> {
 
     // Attempt 2: split all displays into independent 1x1 grids at their saved native modes.
     match nv.set_grids(&split_saved) {
-        Ok(()) => return Ok(true),
+        Ok(()) => {
+            SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+            return Ok(true);
+        }
         Err(e) => attempt_errors.push(format!("native-mode 1x1 split failed: {e:#}")),
     }
 
     // Attempt 3: split using the active Surround grid's settings (known-valid for Mosaic API).
     let split_active = build_split_grids(false);
     match nv.set_grids(&split_active) {
-        Ok(()) => return Ok(true),
+        Ok(()) => {
+            SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+            return Ok(true);
+        }
         Err(e) => attempt_errors.push(format!("active-mode 1x1 split failed: {e:#}")),
     }
 

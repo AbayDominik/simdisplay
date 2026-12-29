@@ -560,41 +560,9 @@ impl App {
                                             .clicked()
                                         {
                                             if let Some(exe) = process_name(&self.rule_exe) {
-                                                match ipc_call(
-                                                    &ipc,
-                                                    &IpcRequest::CaptureWindowRect(exe.clone()),
-                                                ) {
-                                                    Some(IpcResponse::WindowRect(Ok(Some(
-                                                        captured,
-                                                    )))) => {
-                                                        self.rect = captured;
-                                                        self.rule_error = None;
-                                                    }
-                                                    Some(IpcResponse::WindowRect(Ok(None))) => {
-                                                        self.rule_error = Some(
-                                                            if language == Language::Hungarian {
-                                                                format!(
-                                                                    "Nem található látható ablak ehhez: {exe}."
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "No visible window found for {exe}."
-                                                                )
-                                                            },
-                                                        );
-                                                    }
-                                                    Some(IpcResponse::WindowRect(Err(e))) => {
-                                                        self.rule_error = Some(e);
-                                                    }
-                                                    _ => {
-                                                        self.rule_error = Some(
-                                                            i18n::text(
-                                                                language,
-                                                                "Could not reach background engine.",
-                                                            )
-                                                            .to_string(),
-                                                        );
-                                                    }
+                                                if self.capture_rect_exe.is_none() {
+                                                    self.capture_rect_exe = Some(exe.clone());
+                                                    ipc::queue_capture_window_rect(&ipc, exe);
                                                 }
                                             } else {
                                                 self.rule_error =

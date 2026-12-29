@@ -45,7 +45,6 @@ fn active_focus_action_transitions_correctly() {
         exe_utf16_lower: encode_lower_utf16("cs2.exe"),
         pid: 100,
         proc_handle: None,
-        exit_watcher: None,
         rule: Rule {
             restore_on_alt_tab: true,
             ..Default::default()
@@ -284,7 +283,6 @@ fn restore_retry_backoff_and_exhaustion() {
         exe_utf16_lower: encode_lower_utf16("cs2.exe"),
         pid: 100,
         proc_handle: None,
-        exit_watcher: None,
         rule: Rule {
             restore_on_alt_tab: true,
             ..Default::default()

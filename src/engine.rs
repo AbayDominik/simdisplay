@@ -2,32 +2,27 @@
 //! - Rules: a known game starts -> apply its profile and window rule; restore on exit or alt-tab.
 //! - Auto mode: a fullscreen foreground app -> turn other monitors off; restore on alt-tab or exit.
 //! - Commands: apply, restore, launch, and test actions from the GUI, tray, and CLI.
-use crate::config::{self, Config, FullscreenCfg, RevertFile, Rule};
+use crate::config::{
+    self, Config, FullscreenCfg, InstantReplayExitAction, InstantReplayMode, RevertFile, Rule,
+};
 use crate::display::{self, from_wide, Profile};
 use crate::{focus, sys, win_placement, window};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
-use windows::core::{HRESULT, PCWSTR};
+use std::time::{Duration, Instant};
+use windows::core::HRESULT;
 use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
-    HWND, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows::Win32::Storage::FileSystem::{
-    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 const MAX_ENGINE_WAIT: Duration = Duration::from_secs(60);
@@ -35,7 +30,6 @@ const MIN_ALT_TAB_SETTLE: Duration = Duration::from_millis(250);
 const LAUNCH_FOCUS_GRACE: Duration = Duration::from_secs(10);
 const TITLE_RECHECK_WINDOW: Duration = Duration::from_secs(3);
 const TITLE_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
-const CFG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 const REVERT_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const ALT_TAB_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -53,8 +47,8 @@ static LOCATION_HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 static NAME_WATCH_PID: AtomicU32 = AtomicU32::new(0);
 static NAME_HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 static PROCESS_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+static IR_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
-static CONFIG_FILE_DIRTY: AtomicBool = AtomicBool::new(false);
 static ENGINE_STOP: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RESTORE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -67,7 +61,7 @@ pub use restore::{
     discard_revert, has_unexpired_revert, has_valid_revert, mark_shutting_down, restore_now,
     revert, revert_and_wait, revert_on_shutdown, save_revert_for_cli, RestoreResult,
 };
-use restore::{lock_display_seq, revert_locked};
+use restore::{lock_display_seq, revert_and_exit_surround, revert_locked};
 use restore::{revert_state, revert_with_hook, set_aside_revert, RevertRead};
 
 fn log_display_warnings(sh: &SharedRef) {
@@ -301,6 +295,36 @@ fn classify_fullscreen_target(cfg: &FullscreenCfg, pid: u32, exe: &str) -> Fulls
     }
 }
 
+struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<Self> {
+        let h = unsafe { CreateEventW(None, false, false, None).ok()? };
+        (!h.is_invalid()).then_some(Self(h))
+    }
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub struct Shared {
     pub cfg: Arc<Config>,
     pub log: VecDeque<String>,
@@ -308,43 +332,12 @@ pub struct Shared {
     pub status: String,
     pub cmds: VecDeque<Cmd>,
     pub elevated: bool,
-    wake: Arc<Condvar>,
+    wake: Option<WakeEvent>,
     wake_revision: u64,
     pub config_saved_revision: u64,
     pub display_revision: u64,
 }
 pub type SharedRef = Arc<Mutex<Shared>>;
-
-fn wait_until_changed(s: &SharedRef, observed_revision: u64) {
-    if ENGINE_STOP.load(Ordering::Acquire) {
-        return;
-    }
-    let shared = lock(s);
-    if ENGINE_STOP.load(Ordering::Acquire) {
-        return;
-    }
-    if shared.wake_revision == observed_revision {
-        let wake = Arc::clone(&shared.wake);
-        drop(wake.wait(shared).unwrap_or_else(|e| e.into_inner()));
-    }
-}
-
-fn wait_until_changed_or_timeout(s: &SharedRef, observed_revision: u64, timeout: Duration) {
-    if ENGINE_STOP.load(Ordering::Acquire) {
-        return;
-    }
-    let shared = lock(s);
-    if ENGINE_STOP.load(Ordering::Acquire) {
-        return;
-    }
-    if shared.wake_revision == observed_revision {
-        let wake = Arc::clone(&shared.wake);
-        let (shared, _) = wake
-            .wait_timeout(shared, timeout)
-            .unwrap_or_else(|e| e.into_inner());
-        drop(shared);
-    }
-}
 
 pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
@@ -373,7 +366,7 @@ pub fn new_shared() -> SharedRef {
         status: "idle".into(),
         cmds: VecDeque::new(),
         elevated: sys::is_elevated(),
-        wake: Arc::new(Condvar::new()),
+        wake: WakeEvent::new(),
         wake_revision: 0,
         config_saved_revision: 0,
         display_revision: 0,
@@ -413,7 +406,9 @@ pub fn notify_power_resumed(s: &SharedRef) {
 
 fn notify_changed_locked(shared: &mut Shared) {
     shared.wake_revision = shared.wake_revision.wrapping_add(1);
-    shared.wake.notify_all();
+    if let Some(wake) = &shared.wake {
+        wake.signal();
+    }
 }
 
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
@@ -462,7 +457,6 @@ fn set_status(s: &SharedRef, st: impl Into<String>) {
 
 struct OwnedProcess {
     handle: HANDLE,
-    created_at: u64,
 }
 
 impl OwnedProcess {
@@ -478,28 +472,10 @@ impl OwnedProcess {
             )
             .ok()?
         };
-        let created_at = process_creation_time(handle).unwrap_or(0);
-        Some(Self { handle, created_at })
+        Some(Self { handle })
     }
-
     fn is_alive(&self) -> bool {
-        let wait = unsafe { WaitForSingleObject(self.handle, 0) };
-        if wait != WAIT_TIMEOUT {
-            return false;
-        }
-        let mut code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) }.is_ok();
-        if !ok || code != STILL_ACTIVE.0 as u32 {
-            return false;
-        }
-        if self.created_at != 0 {
-            if let Some(now_created) = process_creation_time(self.handle) {
-                if now_created != self.created_at {
-                    return false;
-                }
-            }
-        }
-        true
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
     }
 }
 
@@ -513,205 +489,38 @@ impl Drop for OwnedProcess {
     }
 }
 
-/// Waits on a duplicated process handle + manual-reset cancel event so game exits wake
-/// the engine in <1ms without periodic polling during gameplay.
-struct ProcessExitWatcher {
-    cancel_event: HANDLE,
-    exited: Arc<AtomicBool>,
+struct IrActive {
+    pid: u32,
+    exe: String,
+    proc_handle: OwnedProcess,
 }
 
-impl ProcessExitWatcher {
-    fn spawn(proc_handle: HANDLE, sh: SharedRef) -> Option<Self> {
-        let cur_proc = unsafe { GetCurrentProcess() };
-        let mut dup_proc = HANDLE::default();
-        unsafe {
-            DuplicateHandle(
-                cur_proc,
-                proc_handle,
-                cur_proc,
-                &mut dup_proc,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            )
-            .ok()?;
-        }
-        let cancel_event = match unsafe { CreateEventW(None, true, false, None) } {
-            Ok(ev) => ev,
-            Err(_) => {
-                unsafe {
-                    let _ = CloseHandle(dup_proc);
-                }
-                return None;
-            }
-        };
-        let mut dup_cancel = HANDLE::default();
-        if unsafe {
-            DuplicateHandle(
-                cur_proc,
-                cancel_event,
-                cur_proc,
-                &mut dup_cancel,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            )
-        }
-        .is_err()
-        {
-            unsafe {
-                let _ = CloseHandle(dup_proc);
-                let _ = CloseHandle(cancel_event);
-            }
-            return None;
-        }
-
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_bg = Arc::clone(&exited);
-        let raw_proc = dup_proc.0 as usize;
-        let raw_cancel = dup_cancel.0 as usize;
-        let spawned = thread::Builder::new()
-            .name("sim-display-proc-wait".into())
-            .stack_size(64 * 1024)
+fn queue_ir_set(sh: &SharedRef, enable: bool) {
+    static IR_TX: OnceLock<std::sync::mpsc::Sender<(bool, SharedRef)>> = OnceLock::new();
+    let tx = IR_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, SharedRef)>();
+        let _ = thread::Builder::new()
+            .name("sim-display-ir".into())
             .spawn(move || {
-                let h_proc = HANDLE(raw_proc as *mut std::ffi::c_void);
-                let h_cancel = HANDLE(raw_cancel as *mut std::ffi::c_void);
-                let handles = [h_proc, h_cancel];
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                if wait == WAIT_OBJECT_0 {
-                    exited_bg.store(true, Ordering::Release);
-                    PROCESS_EXIT_PENDING.store(true, Ordering::Release);
-                    notify_changed(&sh);
-                }
-                unsafe {
-                    let _ = CloseHandle(h_proc);
-                    let _ = CloseHandle(h_cancel);
-                }
-            });
-        if spawned.is_err() {
-            unsafe {
-                let _ = CloseHandle(dup_proc);
-                let _ = CloseHandle(dup_cancel);
-                let _ = CloseHandle(cancel_event);
-            }
-            return None;
-        }
-
-        Some(Self {
-            cancel_event,
-            exited,
-        })
-    }
-
-    fn has_exited(&self) -> bool {
-        self.exited.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for ProcessExitWatcher {
-    fn drop(&mut self) {
-        if !self.cancel_event.is_invalid() {
-            unsafe {
-                let _ = SetEvent(self.cancel_event);
-                let _ = CloseHandle(self.cancel_event);
-            }
-        }
-    }
-}
-
-struct ConfigDirWatcher {
-    cancel_event: HANDLE,
-}
-
-impl ConfigDirWatcher {
-    fn spawn(sh: SharedRef) -> Option<Self> {
-        let dir = config::config_path().ok()?.parent()?.to_path_buf();
-        let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        let filter =
-            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
-        let notify = unsafe {
-            FindFirstChangeNotificationW(PCWSTR::from_raw(wide_dir.as_ptr()), false, filter)
-        }
-        .ok()?;
-        if notify.is_invalid() {
-            return None;
-        }
-        let cancel_event = match unsafe { CreateEventW(None, true, false, None) } {
-            Ok(ev) => ev,
-            Err(_) => {
-                unsafe {
-                    let _ = FindCloseChangeNotification(notify);
-                }
-                return None;
-            }
-        };
-        let cur_proc = unsafe { GetCurrentProcess() };
-        let mut dup_cancel = HANDLE::default();
-        if unsafe {
-            DuplicateHandle(
-                cur_proc,
-                cancel_event,
-                cur_proc,
-                &mut dup_cancel,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            )
-        }
-        .is_err()
-        {
-            unsafe {
-                let _ = FindCloseChangeNotification(notify);
-                let _ = CloseHandle(cancel_event);
-            }
-            return None;
-        }
-        let raw_notify = notify.0 as usize;
-        let raw_cancel = dup_cancel.0 as usize;
-        let spawned = thread::Builder::new()
-            .name("sim-display-cfg-watch".into())
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                let h_notify = HANDLE(raw_notify as *mut std::ffi::c_void);
-                let h_cancel = HANDLE(raw_cancel as *mut std::ffi::c_void);
-                let handles = [h_notify, h_cancel];
-                loop {
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    if wait != WAIT_OBJECT_0 {
-                        break;
-                    }
-                    CONFIG_FILE_DIRTY.store(true, Ordering::Release);
-                    notify_changed(&sh);
-                    if unsafe { FindNextChangeNotification(h_notify) }.is_err() {
-                        break;
+                while let Ok((target, sh)) = rx.recv() {
+                    let label = if target { "ON" } else { "OFF" };
+                    match crate::instant_replay::set_enabled(target) {
+                        Ok(true) => log(&sh, format!("NVIDIA Instant Replay turned {label}")),
+                        Ok(false) => {}
+                        Err(e) => log(
+                            &sh,
+                            format!("NVIDIA Instant Replay ({label}) failed: {e:#}"),
+                        ),
                     }
                 }
-                unsafe {
-                    let _ = FindCloseChangeNotification(h_notify);
-                    let _ = CloseHandle(h_cancel);
-                }
             });
-        if spawned.is_err() {
-            unsafe {
-                let _ = FindCloseChangeNotification(notify);
-                let _ = CloseHandle(dup_cancel);
-                let _ = CloseHandle(cancel_event);
-            }
-            return None;
-        }
-        Some(Self { cancel_event })
-    }
+        tx
+    });
+    let _ = tx.send((enable, sh.clone()));
 }
 
-impl Drop for ConfigDirWatcher {
-    fn drop(&mut self) {
-        if !self.cancel_event.is_invalid() {
-            unsafe {
-                let _ = SetEvent(self.cancel_event);
-                let _ = CloseHandle(self.cancel_event);
-            }
-        }
-    }
+fn exe_in_ir_list(apps: &[String], exe: &str) -> bool {
+    apps.iter().any(|entry| entry.eq_ignore_ascii_case(exe))
 }
 
 struct Active {
@@ -719,7 +528,6 @@ struct Active {
     exe_utf16_lower: Vec<u16>,
     pid: u32,
     proc_handle: Option<OwnedProcess>,
-    exit_watcher: Option<ProcessExitWatcher>,
     rule: Rule,
     since: Instant,
     applies: u8,
@@ -829,7 +637,6 @@ struct AutoIso {
     exe_utf16_lower: Vec<u16>,
     pid: u32,
     proc_handle: Option<OwnedProcess>,
-    exit_watcher: Option<ProcessExitWatcher>,
     away_since: Option<Instant>,
     desktop_mode: Option<display::DesktopMode>,
     manually_reverted: bool,
@@ -1056,17 +863,6 @@ fn processes() -> Result<Vec<(u32, String)>> {
     Ok(out)
 }
 
-fn process_creation_time(handle: HANDLE) -> Option<u64> {
-    let mut created = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    unsafe {
-        GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
-    }
-    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
-}
-
 fn pid_is_alive_with_exe(pid: u32, expected_exe_utf16_lower: Option<&[u16]>) -> bool {
     if pid == 0 {
         return false;
@@ -1278,13 +1074,6 @@ fn isolate_keep(sh: &SharedRef, keep: Option<String>) -> bool {
     }
 }
 
-fn config_file_sig() -> Option<(SystemTime, u64)> {
-    config::config_path()
-        .ok()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| Some((m.modified().ok()?, m.len())))
-}
-
 struct Engine {
     sh: SharedRef,
     cfg: Arc<Config>,
@@ -1304,11 +1093,10 @@ struct Engine {
     last_scan: Option<Instant>,
     last_fg: Instant,
     retry_after: Option<Instant>,
-    last_cfg_sig: Option<(SystemTime, u64)>,
-    pending_cfg_sig: Option<(SystemTime, u64, Instant)>,
     observed_saved_rev: u64,
     stale_revert: bool,
-    _config_watcher: Option<ConfigDirWatcher>,
+    ir_active: Option<IrActive>,
+    ir_initial_checked: bool,
 }
 
 fn build_enabled_rule_exes(cfg: &Config) -> Vec<(usize, Vec<u16>)> {
@@ -1463,7 +1251,6 @@ impl Engine {
             (Arc::clone(&g.cfg), g.config_saved_revision, g.wake_revision)
         };
         let enabled_rule_exes = build_enabled_rule_exes(&cfg);
-        let config_watcher = ConfigDirWatcher::spawn(Arc::clone(&sh));
         let now = Instant::now();
         Engine {
             sh,
@@ -1484,11 +1271,10 @@ impl Engine {
             last_scan: None,
             last_fg: now,
             retry_after: None,
-            last_cfg_sig: config_file_sig(),
-            pending_cfg_sig: None,
             observed_saved_rev: saved_rev,
             stale_revert: false,
-            _config_watcher: config_watcher,
+            ir_active: None,
+            ir_initial_checked: false,
         }
     }
 
@@ -1545,8 +1331,10 @@ impl Engine {
         };
         let alt_tab_delay =
             Duration::from_secs(u64::from(cfg.alt_tab_delay_s)).max(MIN_ALT_TAB_SETTLE);
-        if let Some(c) = &self.cand {
-            consider(c.since + Duration::from_secs(cfg.fullscreen.delay_s as u64));
+        if cfg.watcher_enabled && has_enabled_fullscreen_target(&cfg.fullscreen) {
+            if let Some(c) = &self.cand {
+                consider(c.since + Duration::from_secs(cfg.fullscreen.delay_s as u64));
+            }
         }
         if let Some(au) = &self.auto {
             if let Some(retry_at) = au.restore_retry_at {
@@ -1592,6 +1380,7 @@ impl Engine {
     fn reconcile_tracked_rules(&mut self) {
         if !self.cfg.watcher_enabled {
             self.launching_rules.clear();
+            self.cand = None;
             return;
         }
         let cfg = Arc::clone(&self.cfg);
@@ -1719,6 +1508,27 @@ impl Engine {
                 }
             }
         }
+        if !has_enabled_fullscreen_target(&cfg.fullscreen)
+            || self.cand.as_ref().is_some_and(|c| {
+                classify_fullscreen_target(&cfg.fullscreen, c.pid, &c.exe)
+                    != FullscreenTarget::Allowed
+            })
+        {
+            self.cand = None;
+        }
+        let release_auto = self.auto.as_ref().is_some_and(|au| {
+            !au.manually_reverted
+                && (!cfg.fullscreen.enabled
+                    || classify_fullscreen_target(&cfg.fullscreen, au.pid, &au.exe)
+                        == FullscreenTarget::Ignored)
+        });
+        if release_auto {
+            log(
+                &self.sh,
+                "fullscreen automation rule excluded or disabled - restoring layout",
+            );
+            self.leave_auto(LeaveAutoMode::Ended);
+        }
     }
 
     fn refresh_cached_cfg(&mut self) {
@@ -1734,14 +1544,12 @@ impl Engine {
                 self.initial_fg_checked = false;
                 self.last_scan = None;
                 cfg_updated = true;
+                self.ir_initial_checked = false;
             }
             g.config_saved_revision
         };
         if saved_rev != self.observed_saved_rev {
             self.observed_saved_rev = saved_rev;
-            CONFIG_FILE_DIRTY.store(false, Ordering::Release);
-            self.last_cfg_sig = config_file_sig();
-            self.pending_cfg_sig = None;
             if cfg_updated {
                 if old_hotkey.as_deref() != Some(self.cfg.restore_hotkey.as_str()) {
                     crate::tray::reload_hotkey();
@@ -1751,39 +1559,8 @@ impl Engine {
             return;
         }
         let sync_requested = CONFIG_SYNC_REQUESTED.swap(false, Ordering::AcqRel);
-        let file_dirty = CONFIG_FILE_DIRTY.swap(false, Ordering::AcqRel);
-        if sync_requested {
-            self.last_cfg_sig = None;
-            self.pending_cfg_sig = None;
-        }
-        if !sync_requested && !file_dirty && self.pending_cfg_sig.is_none() {
+        if !sync_requested {
             return;
-        }
-        let Some(current_sig) = config_file_sig() else {
-            if self
-                .pending_cfg_sig
-                .is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(5))
-            {
-                self.pending_cfg_sig = None;
-            }
-            return;
-        };
-        if Some(current_sig) == self.last_cfg_sig {
-            self.pending_cfg_sig = None;
-            return;
-        }
-        match self.pending_cfg_sig {
-            Some((mtime, len, since)) if (mtime, len) == current_sig => {
-                if !sync_requested && since.elapsed() < CFG_RELOAD_DEBOUNCE {
-                    return;
-                }
-            }
-            _ => {
-                if !sync_requested {
-                    self.pending_cfg_sig = Some((current_sig.0, current_sig.1, Instant::now()));
-                    return;
-                }
-            }
         }
         let Ok(path) = config::config_path() else {
             return;
@@ -1807,8 +1584,6 @@ impl Engine {
                 }
             }
         }
-        self.last_cfg_sig = Some(current_sig);
-        self.pending_cfg_sig = None;
         let Some(reloaded) = reloaded_cfg else {
             if let Some(err) = last_err {
                 log(
@@ -2226,7 +2001,7 @@ impl Engine {
             },
             Cmd::Revert => {
                 if has_valid_revert()
-                    || crate::nvapi::is_surround_active()
+                    || crate::nvapi::owns_active_surround()
                     || crate::nvapi::has_scaling_config_snapshot()
                 {
                     self.stale_revert = !restore_succeeded(revert(&sh));
@@ -2240,15 +2015,11 @@ impl Engine {
                 if self.auto.is_none() && self.active.is_none() && self.pending.is_none() {
                     if let Some(c) = self.cand.take() {
                         let proc_handle = OwnedProcess::open(c.pid);
-                        let exit_watcher = proc_handle
-                            .as_ref()
-                            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         self.auto = Some(AutoIso {
                             exe_utf16_lower: encode_lower_utf16(&c.exe),
                             exe: c.exe,
                             pid: c.pid,
                             proc_handle,
-                            exit_watcher,
                             away_since: None,
                             desktop_mode: None,
                             manually_reverted: true,
@@ -2503,7 +2274,7 @@ impl Engine {
                 }
             }
             Cmd::DisableSurround => {
-                self.stale_revert = !restore_succeeded(revert(&sh));
+                self.stale_revert = !restore_succeeded(revert_and_exit_surround(&sh));
                 self.auto = None;
                 self.cand = None;
                 self.retry_after = Some(Instant::now() + Duration::from_secs(30));
@@ -2586,16 +2357,12 @@ impl Engine {
             },
         );
         let proc_handle = OwnedProcess::open(pid);
-        let exit_watcher = proc_handle
-            .as_ref()
-            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
         self.initial_fg_checked = false;
         self.active = Some(Active {
             exe: r.exe.clone(),
             exe_utf16_lower: encode_lower_utf16(r.exe.trim()),
             pid,
             proc_handle,
-            exit_watcher,
             rule: r.clone(),
             since: Instant::now(),
             applies: 0,
@@ -2739,15 +2506,10 @@ impl Engine {
         }
 
         if let Some(mut a) = self.active.take() {
-            let watcher_signaled = a
-                .exit_watcher
-                .as_ref()
-                .is_some_and(ProcessExitWatcher::has_exited);
-            let same_instance_alive = !watcher_signaled
-                && a.proc_handle.as_ref().map_or_else(
-                    || pid_is_alive_with_exe(a.pid, Some(&a.exe_utf16_lower)),
-                    OwnedProcess::is_alive,
-                );
+            let same_instance_alive = a.proc_handle.as_ref().map_or_else(
+                || pid_is_alive_with_exe(a.pid, Some(&a.exe_utf16_lower)),
+                OwnedProcess::is_alive,
+            );
             if !same_instance_alive {
                 let replacement = find_pids_for_exe_utf16(&a.exe_utf16_lower, a.pid)
                     .ok()
@@ -2766,10 +2528,6 @@ impl Engine {
                     log(&sh, format!("{} switched to pid {new_pid}", a.exe));
                     a.pid = new_pid;
                     a.proc_handle = OwnedProcess::open(new_pid);
-                    a.exit_watcher = a
-                        .proc_handle
-                        .as_ref()
-                        .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                     a.since = Instant::now();
                     a.applies = 0;
                     a.window_rule_failed = false;
@@ -2840,10 +2598,6 @@ impl Engine {
                         if let Some(pid) = applied_pid {
                             if pid != a.pid {
                                 a.proc_handle = OwnedProcess::open(pid);
-                                a.exit_watcher = a
-                                    .proc_handle
-                                    .as_ref()
-                                    .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                             }
                             a.pid = pid;
                             if a.applies < 2 {
@@ -2879,15 +2633,10 @@ impl Engine {
                 self.cand = None;
                 set_status(&sh, "idle");
             } else {
-                let watcher_signaled = au
-                    .exit_watcher
-                    .as_ref()
-                    .is_some_and(ProcessExitWatcher::has_exited);
-                let same_instance_alive = !watcher_signaled
-                    && au.proc_handle.as_ref().map_or_else(
-                        || pid_is_alive_with_exe(au.pid, Some(&au.exe_utf16_lower)),
-                        OwnedProcess::is_alive,
-                    );
+                let same_instance_alive = au.proc_handle.as_ref().map_or_else(
+                    || pid_is_alive_with_exe(au.pid, Some(&au.exe_utf16_lower)),
+                    OwnedProcess::is_alive,
+                );
                 if !same_instance_alive {
                     let replacement = find_pids_for_exe_utf16(&au.exe_utf16_lower, au.pid)
                         .ok()
@@ -2898,10 +2647,6 @@ impl Engine {
                     if let Some(new_pid) = replacement {
                         au.pid = new_pid;
                         au.proc_handle = OwnedProcess::open(new_pid);
-                        au.exit_watcher = au
-                            .proc_handle
-                            .as_ref()
-                            .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         self.auto = Some(au);
                     } else {
                         let retry_due = au.restore_retry_at.is_none_or(|t| Instant::now() >= t);
@@ -2988,10 +2733,6 @@ impl Engine {
                     if same_exe {
                         if fpid != a.pid {
                             a.proc_handle = OwnedProcess::open(fpid);
-                            a.exit_watcher = a
-                                .proc_handle
-                                .as_ref()
-                                .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         }
                         a.pid = fpid;
                         a.seen_focus = true;
@@ -3122,10 +2863,6 @@ impl Engine {
                     if same_exe {
                         if fpid != au.pid {
                             au.proc_handle = OwnedProcess::open(fpid);
-                            au.exit_watcher = au
-                                .proc_handle
-                                .as_ref()
-                                .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                         }
                         au.pid = fpid;
                         au.away_since = None;
@@ -3240,12 +2977,12 @@ impl Engine {
             return;
         }
         let sh = self.sh.clone();
-        match display::enumerate() {
+        let monitors = match display::enumerate() {
             Ok(monitors) if monitors.len() < 2 => {
                 self.retry_after = Some(Instant::now() + Duration::from_secs(10));
                 return;
             }
-            Ok(_) => {}
+            Ok(monitors) => monitors,
             Err(e) => {
                 log(
                     &sh,
@@ -3254,17 +2991,13 @@ impl Engine {
                 self.retry_after = Some(Instant::now() + Duration::from_secs(60));
                 return;
             }
-        }
+        };
         let keep = match cfg.fullscreen.keep.clone() {
             Some(k) => Some(k),
-            None => match display::device_for_gdi(&c.gdi) {
-                Ok(keep) => keep,
-                Err(e) => {
-                    log(&sh, format!("could not identify the game display: {e:#}"));
-                    self.retry_after = Some(Instant::now() + Duration::from_secs(60));
-                    return;
-                }
-            },
+            None => monitors
+                .iter()
+                .find(|m| m.gdi.eq_ignore_ascii_case(&c.gdi))
+                .map(|m| m.device_path.clone()),
         };
         let Some(keep) = keep else {
             log(
@@ -3292,22 +3025,18 @@ impl Engine {
         let desktop_mode = if cfg.fullscreen.restore_on_alt_tab {
             None
         } else {
-            display::capture_desktop_mode_if_temp(&keep)
+            display::capture_desktop_mode_if_temp_in(&monitors, &keep)
         };
         match display::isolate(&keep) {
             Ok(()) => {
                 bump_restore_generation();
                 set_status(&sh, format!("fullscreen: {}", c.exe));
                 let proc_handle = OwnedProcess::open(c.pid);
-                let exit_watcher = proc_handle
-                    .as_ref()
-                    .and_then(|p| ProcessExitWatcher::spawn(p.handle, sh.clone()));
                 self.auto = Some(AutoIso {
                     exe_utf16_lower: encode_lower_utf16(&c.exe),
                     exe: c.exe,
                     pid: c.pid,
                     proc_handle,
-                    exit_watcher,
                     away_since: None,
                     desktop_mode,
                     manually_reverted: false,
@@ -3340,9 +3069,9 @@ impl Engine {
             let tracked_work =
                 self.active.is_some() || self.auto.is_some() || self.pending.is_some();
             let cfg = Arc::clone(&self.cfg);
-            let cfg_debounce_deadline = self
-                .pending_cfg_sig
-                .map(|(_, _, since)| since + CFG_RELOAD_DEBOUNCE);
+            let ir_exit = IR_EXIT_PENDING.swap(false, Ordering::AcqRel);
+            let ir_fg_pending = FG_EVENT_PENDING.load(Ordering::Acquire);
+            self.ir_tick(&cfg, ir_exit, ir_fg_pending);
             if should_scan_processes(&cfg, tracked_work) {
                 let proc_exited = PROCESS_EXIT_PENDING.swap(false, Ordering::AcqRel);
                 let fg_woken = FG_EVENT_PENDING.swap(false, Ordering::AcqRel);
@@ -3391,11 +3120,11 @@ impl Engine {
                 let active_handled_by_watcher = self
                     .active
                     .as_ref()
-                    .is_some_and(|a| a.exit_watcher.is_some() && !a.needs_window_scan());
+                    .is_some_and(|a| a.proc_handle.is_some() && !a.needs_window_scan());
                 let auto_handled_by_watcher = self
                     .auto
                     .as_ref()
-                    .is_some_and(|au| au.exit_watcher.is_some());
+                    .is_some_and(|au| au.proc_handle.is_some());
                 let scan_interval = effective_process_interval(
                     &cfg,
                     !self.enabled_rule_exes.is_empty(),
@@ -3441,9 +3170,12 @@ impl Engine {
                     self.pending.is_some(),
                     self.auto.is_some(),
                 );
+                let ir_fg_needed =
+                    cfg.instant_replay.enabled && !cfg.instant_replay.apps.is_empty();
                 let fg_needed = want_focus
                     || (self.active.is_none() && !self.enabled_rule_exes.is_empty())
-                    || self.pending.is_some();
+                    || self.pending.is_some()
+                    || ir_fg_needed;
                 FG_HOOK_NEEDED.store(fg_needed, Ordering::Release);
                 let retry_due = self.retry_after.is_some_and(|t| Instant::now() >= t);
                 if retry_due {
@@ -3493,11 +3225,11 @@ impl Engine {
                 let active_handled_after = self
                     .active
                     .as_ref()
-                    .is_some_and(|a| a.exit_watcher.is_some() && !a.needs_window_scan());
+                    .is_some_and(|a| a.proc_handle.is_some() && !a.needs_window_scan());
                 let auto_handled_after = self
                     .auto
                     .as_ref()
-                    .is_some_and(|au| au.exit_watcher.is_some());
+                    .is_some_and(|au| au.proc_handle.is_some());
                 if let Some(interval) = effective_process_interval(
                     &cfg,
                     !self.enabled_rule_exes.is_empty(),
@@ -3559,37 +3291,143 @@ impl Engine {
                         }
                     }
                 }
-                if let Some(deadline) = cfg_debounce_deadline {
-                    consider_wait(deadline.saturating_duration_since(Instant::now()));
-                }
-                match wait_for {
-                    Some(delay) => {
-                        let clamped = delay.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT);
-                        wait_until_changed_or_timeout(&self.sh, observed_revision, clamped);
-                    }
-                    None => {
-                        wait_until_changed(&self.sh, observed_revision);
-                    }
-                }
+                let timeout =
+                    wait_for.map(|d| d.max(Duration::from_millis(1)).min(MAX_ENGINE_WAIT));
+                self.wait_for_events(observed_revision, timeout);
             } else {
-                FG_HOOK_NEEDED.store(false, Ordering::Release);
+                let ir_fg_needed =
+                    cfg.instant_replay.enabled && !cfg.instant_replay.apps.is_empty();
+                FG_HOOK_NEEDED.store(ir_fg_needed, Ordering::Release);
+                FG_EVENT_PENDING.store(false, Ordering::Release);
                 self.fg_title_watch = false;
                 self.fg_recheck_pid = None;
                 self.fg_recheck_until = None;
                 self.last_fg_recheck = None;
                 set_location_watch_pid(0);
                 set_name_watch_pid(0);
-                let earliest_idle_deadline = cfg_debounce_deadline;
-                match earliest_idle_deadline {
-                    Some(deadline) => {
-                        let rem = deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(10));
-                        wait_until_changed_or_timeout(&self.sh, observed_revision, rem);
-                    }
-                    None => {
-                        wait_until_changed(&self.sh, observed_revision);
-                    }
+                self.wait_for_events(observed_revision, None);
+            }
+        }
+    }
+
+    fn ir_tick(&mut self, cfg: &Config, ir_exit: bool, fg_pending: bool) {
+        let ir = &cfg.instant_replay;
+        if !ir.enabled || ir.apps.is_empty() {
+            self.ir_active = None;
+            return;
+        }
+        if let Some(active) = &self.ir_active {
+            if !exe_in_ir_list(&ir.apps, &active.exe) {
+                self.ir_active = None;
+            } else if ir_exit || !active.proc_handle.is_alive() {
+                let exited_pid = active.pid;
+                self.ir_active = None;
+                let replacement = focus::foreground()
+                    .filter(|&(_, fpid)| fpid != exited_pid)
+                    .and_then(|(_, fpid)| {
+                        let exe = self.exe_for_pid(fpid)?;
+                        if !exe_in_ir_list(&ir.apps, &exe) {
+                            return None;
+                        }
+                        let proc_handle = OwnedProcess::open(fpid)?;
+                        Some(IrActive {
+                            pid: fpid,
+                            exe,
+                            proc_handle,
+                        })
+                    });
+                if let Some(next_active) = replacement {
+                    self.ir_active = Some(next_active);
+                    return;
+                }
+                match ir.on_exit {
+                    InstantReplayExitAction::TurnOn => queue_ir_set(&self.sh, true),
+                    InstantReplayExitAction::TurnOff => queue_ir_set(&self.sh, false),
+                    InstantReplayExitAction::DoNothing => {}
+                }
+            }
+            return;
+        }
+        if self.ir_initial_checked && !fg_pending {
+            return;
+        }
+        self.ir_initial_checked = true;
+        let Some((_, fpid)) = focus::foreground() else {
+            return;
+        };
+        let Some(exe) = self.exe_for_pid(fpid) else {
+            return;
+        };
+        if !exe_in_ir_list(&ir.apps, &exe) {
+            return;
+        }
+        let Some(proc_handle) = OwnedProcess::open(fpid) else {
+            return;
+        };
+        self.ir_active = Some(IrActive {
+            pid: fpid,
+            exe,
+            proc_handle,
+        });
+        let target = matches!(ir.mode, InstantReplayMode::EnableForListed);
+        queue_ir_set(&self.sh, target);
+    }
+
+    fn wait_for_events(&mut self, observed_revision: u64, timeout: Option<Duration>) {
+        if ENGINE_STOP.load(Ordering::Acquire) {
+            return;
+        }
+        let wake_handle = {
+            let shared = lock(&self.sh);
+            if ENGINE_STOP.load(Ordering::Acquire) || shared.wake_revision != observed_revision {
+                return;
+            }
+            shared.wake.as_ref().map(WakeEvent::raw)
+        };
+        let Some(wake_h) = wake_handle else {
+            thread::sleep(timeout.unwrap_or(Duration::from_millis(100)));
+            return;
+        };
+        let mut handles = [wake_h; 4];
+        let mut handle_count = 1usize;
+        let active_slot = self
+            .active
+            .as_ref()
+            .and_then(|a| a.proc_handle.as_ref())
+            .map(|p| {
+                let idx = handle_count;
+                handles[idx] = p.handle;
+                handle_count += 1;
+                idx
+            });
+        let auto_slot = self
+            .auto
+            .as_ref()
+            .and_then(|au| au.proc_handle.as_ref())
+            .map(|p| {
+                let idx = handle_count;
+                handles[idx] = p.handle;
+                handle_count += 1;
+                idx
+            });
+        let ir_slot = self.ir_active.as_ref().map(|ir| {
+            let idx = handle_count;
+            handles[idx] = ir.proc_handle.handle;
+            handle_count += 1;
+            idx
+        });
+        let timeout_ms = match timeout {
+            Some(d) => d.as_millis().min(u64::from(u32::MAX - 1)) as u32,
+            None => INFINITE,
+        };
+        let wait = unsafe { WaitForMultipleObjects(&handles[..handle_count], false, timeout_ms) };
+        if wait.0 >= WAIT_OBJECT_0.0 {
+            let idx = (wait.0 - WAIT_OBJECT_0.0) as usize;
+            if idx < handle_count {
+                if Some(idx) == active_slot || Some(idx) == auto_slot {
+                    PROCESS_EXIT_PENDING.store(true, Ordering::Release);
+                } else if Some(idx) == ir_slot {
+                    IR_EXIT_PENDING.store(true, Ordering::Release);
                 }
             }
         }

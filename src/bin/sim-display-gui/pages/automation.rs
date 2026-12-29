@@ -29,22 +29,23 @@ impl App {
                                 modify(&ipc, |c| c.fullscreen.enabled = en);
                             }
                             ui.horizontal(|ui| {
-                                let mut d = fs.delay_s;
+                                let current_d = fs.delay_s;
+                                let mut d = self.draft_fs_delay_s.unwrap_or(current_d);
                                 ui.label(i18n::text(language, "must be fullscreen for"))
                                     .on_hover_text(i18n::text(
                                         language,
                                         "Require a fullscreen window to remain detected before switching monitors.",
                                     ));
-                                if ui
+                                let resp = ui
                                     .add(egui::DragValue::new(&mut d).range(1..=60).suffix(" s"))
                                     .on_hover_text(i18n::text(
                                         language,
                                         "A longer wait avoids reacting to brief fullscreen menus or videos.",
-                                    ))
-                                    .changed()
-                                {
-                                    modify(&ipc, |c| c.fullscreen.delay_s = d);
-                                }
+                                    ));
+                                handle_drag_draft(
+                                    &resp, d, current_d, &mut self.draft_fs_delay_s,
+                                    |next| modify(&ipc, move |c| c.fullscreen.delay_s = next),
+                                );
                             });
                             ui.label(i18n::text(language, "When the game loses focus"));
                             let mut restore_on_alt_tab = fs.restore_on_alt_tab;

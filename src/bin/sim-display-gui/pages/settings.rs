@@ -1,27 +1,5 @@
 use crate::*;
 
-fn handle_drag_draft<T: Copy + PartialEq>(
-    resp: &egui::Response,
-    value: T,
-    current: T,
-    draft: &mut Option<T>,
-    commit: impl FnOnce(T),
-) {
-    let should_commit = resp.drag_stopped()
-        || resp.lost_focus()
-        || (!resp.dragged() && !resp.has_focus() && resp.changed());
-    if should_commit {
-        if value != current {
-            commit(value);
-        }
-        *draft = None;
-    } else if resp.dragged() || resp.has_focus() || resp.changed() {
-        *draft = Some(value);
-    } else {
-        *draft = None;
-    }
-}
-
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let ipc = self.ipc.clone();
@@ -129,11 +107,7 @@ impl App {
                                         )
                                         .clicked()
                                     {
-                                        if let Some(IpcResponse::State(snap)) =
-                                            ipc_call(&ipc, &IpcRequest::CheckUpdates)
-                                        {
-                                            self.apply_snapshot(*snap);
-                                        }
+                                        queue_state_action(&ipc, IpcRequest::CheckUpdates);
                                     }
                                     if let Some(m) = &self.update_status {
                                         let rendered = match m.as_str() {
@@ -148,6 +122,13 @@ impl App {
                                             .to_string(),
                                             "Up to date" => {
                                                 i18n::text(language, "Up to date").to_string()
+                                            }
+                                            "Exit the active game before installing updates." => {
+                                                i18n::text(
+                                                    language,
+                                                    "Exit the active game before installing updates.",
+                                                )
+                                                .to_string()
                                             }
                                             _ => {
                                                 if let Some(rest) =
@@ -411,43 +392,18 @@ impl App {
                                         }
                                     }
                                     if ui
-                                        .button(i18n::text(language, "Copy diagnostics"))
+                                        .add_enabled(
+                                            !self.diagnostics_pending,
+                                            egui::Button::new(i18n::text(language, "Copy diagnostics")),
+                                        )
                                         .on_hover_text(i18n::text(
                                             language,
                                             "Copy a privacy-safe summary of your displays, settings, and recent log entries for troubleshooting.",
                                         ))
                                         .clicked()
                                     {
-                                        if let Some(IpcResponse::State(snap)) = ipc_call(
-                                            &ipc,
-                                            &IpcRequest::GetState {
-                                                include_logs: true,
-                                                since_log_count: 0,
-                                                since_cfg_rev: Some(self.cached_cfg_rev),
-                                            },
-                                        ) {
-                                            if let Some(logs) = snap.logs {
-                                                self.cached_logs = logs;
-                                                self.cached_log_count = snap.log_count;
-                                            }
-                                        }
-                                        let summary = build_diagnostics_summary(
-                                            &self.cached_cfg,
-                                            &self.monitors,
-                                            &self.cached_status,
-                                            elevated,
-                                            tray_ok,
-                                            &self.cached_logs,
-                                        );
-                                        ui.ctx().copy_text(summary);
-                                        self.settings_feedback = Some((
-                                            true,
-                                            i18n::text(
-                                                language,
-                                                "Diagnostics copied to clipboard.",
-                                            )
-                                            .to_string(),
-                                        ));
+                                        self.diagnostics_pending = true;
+                                        ipc::queue_diagnostics(&ipc, Some(self.cached_cfg_rev));
                                     }
                                 });
                                 if let Some((ok, msg)) = &self.settings_feedback {

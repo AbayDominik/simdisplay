@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.3.5"
+#define AppVersion "1.4.0"
 #endif
 
 #define AppName "Sim Display"
