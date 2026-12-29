@@ -1,3 +1,8 @@
+## [1.4.2] - 2026-12-29
+
+### Fixes
+- **Close NVIDIA App MCP sessions on exit:** Exposed `instant_replay::close_session()` and called it when the daemon stops and via a `Drop` guard when the GUI window closes, sending best-effort `DELETE /mcp` so repeated GUI reopens and restarts never exhaust NVIDIA App's active session limit.
+
 ## [1.4.1] - 2026-12-29
 
 ### Fixes

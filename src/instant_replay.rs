@@ -421,6 +421,13 @@ fn query_status_with_sid(sid: Option<&str>) -> std::result::Result<bool, CallErr
     extract_instant_replay_enabled(&val).map_err(CallError::Other)
 }
 
+/// Close any cached MCP session best-effort (no-op if none was opened).
+pub fn close_session() {
+    if let Some(sid) = replace_session_id(None) {
+        close_session_best_effort(&sid);
+    }
+}
+
 /// Read the live `instantReplayEnabled` state from NVIDIA App.
 pub fn get_status() -> Result<bool> {
     with_session(query_status_with_sid)

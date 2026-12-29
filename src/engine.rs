@@ -3308,6 +3308,7 @@ impl Engine {
                 self.wait_for_events(observed_revision, None);
             }
         }
+        crate::instant_replay::close_session();
     }
 
     fn ir_tick(&mut self, cfg: &Config, ir_exit: bool, fg_pending: bool) {

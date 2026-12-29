@@ -1271,6 +1271,13 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
             .with_title(sys::WINDOW_TITLE),
         ..Default::default()
     };
+    struct IrSessionGuard;
+    impl Drop for IrSessionGuard {
+        fn drop(&mut self) {
+            sim_display::instant_replay::close_session();
+        }
+    }
+    let _ir_guard = IrSessionGuard;
     let res = eframe::run_native(
         sys::WINDOW_TITLE,
         opts,
