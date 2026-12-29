@@ -1,3 +1,12 @@
+## [1.4.1] - 2026-12-29
+
+### Fixes
+- **NVIDIA App MCP session reuse & HTTP 503 fix:** Reuses one cached `Mcp-Session-Id` per process instead of opening a new session on every click or game switch, re-initializes once on `400`/`404`/`410`, sends best-effort `DELETE /mcp` cleanup for expired, displaced, or failed-init sessions, and retries once after 250 ms on HTTP `503`.
+- **HTTP & SSE response parsing:** Finishes immediately on empty `204`/`304` and `202` `notifications/initialized` responses instead of waiting for timeout, prevents false chunked terminator matches inside payloads, truncates to exact `Content-Length`, and prefers JSON-RPC `result`/`error` events over earlier SSE notifications.
+
+### Performance
+- **Lower per-request overhead:** Parses HTTP response headers once per reply with zero-allocation header and chunked checks instead of re-scanning and lowercasing on every read chunk, reducing repeated Instant Replay checks from 3 HTTP requests to 1.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added
