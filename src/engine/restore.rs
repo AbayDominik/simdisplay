@@ -1,5 +1,6 @@
 //! Saved-layout recovery: the one restore path shared by the engine, tray, GUI and CLI.
 use super::*;
+use std::time::SystemTime;
 
 pub(super) enum RevertRead {
     Valid(RevertFile),
@@ -336,7 +337,7 @@ pub(super) fn lock_display_seq() -> std::sync::MutexGuard<'static, ()> {
 
 /// Restore used when the caller already holds `DISPLAY_SEQ_LOCK`.
 pub(super) fn revert_locked(sh: &SharedRef) -> RestoreResult {
-    restore(sh, false, false, false)
+    restore(sh, false, false, false, false)
 }
 
 /// Restore used by the engine, tray and GUI.

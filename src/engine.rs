@@ -3417,7 +3417,7 @@ impl Engine {
             idx
         });
         let timeout_ms = match timeout {
-            Some(d) => d.as_millis().min(u64::from(u32::MAX - 1)) as u32,
+            Some(d) => d.as_millis().min(u128::from(u32::MAX - 1)) as u32,
             None => INFINITE,
         };
         let wait = unsafe { WaitForMultipleObjects(&handles[..handle_count], false, timeout_ms) };
