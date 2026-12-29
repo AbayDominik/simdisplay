@@ -46,6 +46,7 @@ const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 
 #[derive(Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcRequest {
     GetState {
         include_logs: bool,

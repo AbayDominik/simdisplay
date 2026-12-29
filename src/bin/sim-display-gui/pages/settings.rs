@@ -3,8 +3,6 @@ use crate::*;
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let ipc = self.ipc.clone();
-        let tray_ok = self.tray_ok;
-        let elevated = self.elevated;
         let language = self.cached_cfg.language;
         egui::CollapsingHeader::new(i18n::text(language, "General"))
                             .default_open(true)

@@ -108,6 +108,8 @@ enum Page {
     Activity,
 }
 
+type EdidResultSlot = Arc<Mutex<Option<(EdidOpKind, Result<usize, String>)>>>;
+
 struct App {
     ipc: IpcClient,
     tray_ok: bool,
@@ -185,7 +187,7 @@ struct App {
     surround_bezel: i32,
     edid_report: Option<edid::SurroundEdidReport>,
     edid_busy: bool,
-    edid_result: Arc<Mutex<Option<(EdidOpKind, Result<usize, String>)>>>,
+    edid_result: EdidResultSlot,
     diagnostics_pending: bool,
     capture_rect_exe: Option<String>,
     ir_busy: bool,
