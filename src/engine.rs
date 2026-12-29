@@ -3421,14 +3421,12 @@ impl Engine {
             None => INFINITE,
         };
         let wait = unsafe { WaitForMultipleObjects(&handles[..handle_count], false, timeout_ms) };
-        if wait.0 >= WAIT_OBJECT_0.0 {
-            let idx = (wait.0 - WAIT_OBJECT_0.0) as usize;
-            if idx < handle_count {
-                if Some(idx) == active_slot || Some(idx) == auto_slot {
-                    PROCESS_EXIT_PENDING.store(true, Ordering::Release);
-                } else if Some(idx) == ir_slot {
-                    IR_EXIT_PENDING.store(true, Ordering::Release);
-                }
+        let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if idx < handle_count {
+            if Some(idx) == active_slot || Some(idx) == auto_slot {
+                PROCESS_EXIT_PENDING.store(true, Ordering::Release);
+            } else if Some(idx) == ir_slot {
+                IR_EXIT_PENDING.store(true, Ordering::Release);
             }
         }
     }

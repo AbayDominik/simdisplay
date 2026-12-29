@@ -658,7 +658,7 @@ fn make_icon() -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
         if let Ok(handle) = unsafe {
             LoadImageW(
                 Some(instance),
-                PCWSTR(1usize as *const u16),
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
                 IMAGE_ICON,
                 ICON_SIZE,
                 ICON_SIZE,

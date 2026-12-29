@@ -835,7 +835,8 @@ mod win {
                 }
             }
         }
-        let mut applied_backups: Vec<(String, Option<Vec<(u32, [u8; 128])>>)> = Vec::new();
+        type BlockBackup = (u32, [u8; 128]);
+        let mut applied_backups: Vec<(String, Option<Vec<BlockBackup>>)> = Vec::new();
         for (device_path, new_blocks) in &pending_writes {
             let previous = read_existing_override_entries(device_path);
             if let Err(err) = write_override_blocks(device_path, new_blocks) {
