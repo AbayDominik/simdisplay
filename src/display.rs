@@ -407,7 +407,25 @@ fn find_driver_target_for_hz(
 
 /// Tries to get the monitor onto (about) `hz` while keeping the signal at its real
 /// resolution. Returns true if the monitor is on an acceptable timing afterwards.
-fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
+type RefreshCache = std::collections::HashMap<(String, u32, u32), Vec<u32>>;
+
+fn cached_supported_refresh<'a>(
+    cache: &'a mut RefreshCache,
+    gdi: &str,
+    w: u32,
+    h: u32,
+) -> &'a [u32] {
+    cache
+        .entry((gdi.to_string(), w, h))
+        .or_insert_with(|| supported_refresh(gdi, w, h))
+}
+
+fn force_exact_rate(
+    m: &Active,
+    t: &MonitorState,
+    hz: u32,
+    refresh_cache: &mut RefreshCache,
+) -> bool {
     if hz == 0 {
         return true;
     }
@@ -415,7 +433,7 @@ fn force_exact_rate(m: &Active, t: &MonitorState, hz: u32) -> bool {
     if target_is_exact(m, min_hz, t.width, t.height) {
         return true;
     }
-    let supported = supported_refresh(&m.gdi, t.width, t.height);
+    let supported = cached_supported_refresh(refresh_cache, &m.gdi, t.width, t.height);
     if !supported.iter().any(|&r| r.abs_diff(hz) <= 1) {
         eprintln!(
             "{}x{} @ {hz} Hz is not offered by {}, not forcing an exact rate",
@@ -504,7 +522,10 @@ fn apply_target_mode_to_paths(
     touched
 }
 
-fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
+fn force_exact_rates_batched(
+    plan: &[(&Active, &MonitorState, bool, u32)],
+    refresh_cache: &mut RefreshCache,
+) {
     let Ok((base_paths, base_modes)) = query_paths() else {
         return;
     };
@@ -530,7 +551,7 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
     let mut batched_modes: Vec<(&Active, &MonitorState, u32, f64, DISPLAYCONFIG_TARGET_MODE)> =
         Vec::new();
     for &(m, t, hz, min_hz) in &needing {
-        let supported = supported_refresh(&m.gdi, t.width, t.height);
+        let supported = cached_supported_refresh(refresh_cache, &m.gdi, t.width, t.height);
         if !supported.iter().any(|&r| r.abs_diff(hz) <= 1) {
             continue;
         }
@@ -605,7 +626,7 @@ fn force_exact_rates_batched(plan: &[(&Active, &MonitorState, bool, u32)]) {
     // Fallback per monitor only for displays that still haven't settled.
     for (idx, &(m, t, hz, _)) in needing.iter().enumerate() {
         if !settled[idx] {
-            force_exact_rate(m, t, hz);
+            force_exact_rate(m, t, hz, refresh_cache);
         }
     }
 }
@@ -1117,6 +1138,7 @@ fn apply_inner(
     ignore_missing: bool,
     force_commit: bool,
     initial_active: Option<Vec<Active>>,
+    refresh_cache: &mut RefreshCache,
 ) -> Result<Vec<String>> {
     let (mut wanted_monitors, mut primary_idx) =
         layout::normalize_primary_origin(&profile.monitors)?;
@@ -1183,7 +1205,7 @@ fn apply_inner(
             *target_hz = cur_dm.dmDisplayFrequency;
             continue;
         }
-        let rates = supported_refresh(&m.gdi, t.width, t.height);
+        let rates = cached_supported_refresh(refresh_cache, &m.gdi, t.width, t.height);
         if rates.is_empty() {
             bail!(
                 "{}: {}x{} is not a supported resolution",
@@ -1254,7 +1276,7 @@ fn apply_inner(
     }
 
     // 2b) Batch exact refresh-rate retiming across all monitors into one SetDisplayConfig call.
-    force_exact_rates_batched(&plan);
+    force_exact_rates_batched(&plan, refresh_cache);
 
     // 3) best-effort DPI scaling & parallel HDR state settlement after resolutions are live
     if let Ok(cur_after) = enumerate() {
@@ -1297,7 +1319,14 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec
     if layout::same_layout(&before, &normalized) {
         return Ok((false, Vec::new()));
     }
-    match apply_inner(profile, ignore_missing, false, Some(before_active)) {
+    let mut refresh_cache = RefreshCache::new();
+    match apply_inner(
+        profile,
+        ignore_missing,
+        false,
+        Some(before_active),
+        &mut refresh_cache,
+    ) {
         Ok(missing) => Ok((true, missing)),
         Err(e) => {
             if let Err(rollback) = apply_inner(
@@ -1309,6 +1338,7 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec
                 true,
                 true,
                 None,
+                &mut refresh_cache,
             ) {
                 let _ = enable_all_unlocked();
                 return Err(e.context(format!("rollback also failed: {rollback:#}")));
@@ -1328,14 +1358,12 @@ pub fn apply(profile: &Profile) -> Result<bool> {
 /// Apply a profile while ignoring any disconnected monitors, falling back to Extend on failure.
 /// Returns an error whenever the full layout could not be applied (including partial restores or
 /// Extend fallbacks) so callers retain recovery state.
-pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
+/// Like `apply_best_effort`, but returns `(changed, missing)` so callers can avoid
+/// re-triggering Extend retries while the same monitor remains disconnected.
+pub fn apply_best_effort_detailed(profile: &Profile) -> Result<(bool, Vec<String>)> {
     let _guard = lock_display_op()?;
     match apply_with_mode(profile, true) {
-        Ok((changed, missing)) if missing.is_empty() => Ok(changed),
-        Ok((_, missing)) => Err(anyhow!(
-            "partially restored; missing monitor(s): {}",
-            missing.join(", ")
-        )),
+        Ok(res) => Ok(res),
         Err(e) => {
             if let Err(ext) = enable_all_unlocked() {
                 Err(e.context(format!("extend fallback failed: {ext:#}")))
@@ -1343,6 +1371,18 @@ pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
                 Err(anyhow!("{e:#}; fell back to Extend"))
             }
         }
+    }
+}
+
+pub fn apply_best_effort(profile: &Profile) -> Result<bool> {
+    let (changed, missing) = apply_best_effort_detailed(profile)?;
+    if missing.is_empty() {
+        Ok(changed)
+    } else {
+        Err(anyhow!(
+            "partially restored; missing monitor(s): {}",
+            missing.join(", ")
+        ))
     }
 }
 
@@ -1409,9 +1449,9 @@ pub fn sim_triple_custom(
     sh: u32,
     refresh_rates: [u32; 3],
 ) -> Result<Profile> {
-    let cur = capture()?;
-    let triple = layout::select_triple_monitors(&cur)?;
     let active = enumerate()?;
+    let cur = capture_from_active(&active, true, false)?;
+    let triple = layout::select_triple_monitors(&cur)?;
     let wanted_views: Vec<MonitorState> = triple
         .iter()
         .enumerate()
@@ -1425,6 +1465,7 @@ pub fn sim_triple_custom(
         })
         .collect();
     let resolved = resolve_monitors(&active, &wanted_views);
+    let all_paths = query_all_paths().ok();
     let mut rates: [(u32, Option<(u32, u32)>); 3] = [(0, None); 3];
     for (idx, ((m, slot), &hz)) in wanted_views
         .iter()
@@ -1433,14 +1474,18 @@ pub fn sim_triple_custom(
         .enumerate()
     {
         let exact = slot.and_then(|ai| {
-            find_driver_target_for_hz(
-                active[ai].target_adapter,
-                active[ai].target_id,
-                m.width,
-                m.height,
-                hz,
-            )
-            .map(|dt| dt.rate)
+            all_paths.as_ref().and_then(|(ap, am)| {
+                find_driver_target_in_all(
+                    ap,
+                    am,
+                    active[ai].target_adapter,
+                    active[ai].target_id,
+                    m.width,
+                    m.height,
+                    hz,
+                )
+                .map(|dt| dt.rate)
+            })
         });
         rates[idx] = (hz, exact);
     }
@@ -1451,9 +1496,9 @@ pub fn sim_triple_custom(
     })
 }
 pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Result<Profile> {
-    let cur = capture()?;
-    let triple = layout::select_triple_monitors(&cur)?;
     let active = enumerate()?;
+    let cur = capture_from_active(&active, true, false)?;
+    let triple = layout::select_triple_monitors(&cur)?;
     let wanted_views: Vec<MonitorState> = triple
         .iter()
         .enumerate()
@@ -1467,6 +1512,7 @@ pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Resu
         })
         .collect();
     let resolved = resolve_monitors(&active, &wanted_views);
+    let all_paths = query_all_paths().ok();
     let mut rates: [(u32, Option<(u32, u32)>); 3] = [(0, None); 3];
     for (idx, (m, slot)) in wanted_views.iter().zip(resolved.iter()).enumerate() {
         let ai =
@@ -1480,14 +1526,18 @@ pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Resu
                 m.height
             );
         };
-        let exact = find_driver_target_for_hz(
-            active[ai].target_adapter,
-            active[ai].target_id,
-            m.width,
-            m.height,
-            max_hz,
-        )
-        .map(|dt| dt.rate);
+        let exact = all_paths.as_ref().and_then(|(ap, am)| {
+            find_driver_target_in_all(
+                ap,
+                am,
+                active[ai].target_adapter,
+                active[ai].target_id,
+                m.width,
+                m.height,
+                max_hz,
+            )
+            .map(|dt| dt.rate)
+        });
         rates[idx] = (max_hz, exact);
     }
     Ok(Profile {
@@ -1722,7 +1772,7 @@ fn legacy_detach(keep: &str) -> Result<()> {
     Ok(())
 }
 
-fn connected_target_count() -> usize {
+pub fn connected_target_count() -> usize {
     let Ok((paths, _)) = query_all_paths() else {
         return 0;
     };

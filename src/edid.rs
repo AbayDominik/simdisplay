@@ -855,7 +855,7 @@ mod win {
         }
         let patched_count = pending_writes.len();
         if patched_count > 0 {
-            restart_display_adapters()?;
+            restart_nvidia_display_adapters()?;
         }
         Ok(patched_count)
     }
@@ -930,7 +930,7 @@ mod win {
             }
         }
         if removed > 0 {
-            restart_display_adapters()?;
+            restart_nvidia_display_adapters()?;
         }
         Ok(removed)
     }

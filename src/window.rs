@@ -46,8 +46,8 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                             s.best_any = Some((hwnd, area));
                         }
                         if let Some(filter) = s.title_filter {
-                            if window_title_matches(hwnd, filter)
-                                && s.best_matching.is_none_or(|(_, a)| area > a)
+                            if s.best_matching.is_none_or(|(_, a)| area > a)
+                                && window_title_matches(hwnd, filter)
                             {
                                 s.best_matching = Some((hwnd, area));
                             }

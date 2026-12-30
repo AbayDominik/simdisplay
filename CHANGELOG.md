@@ -1,3 +1,29 @@
+## [1.4.3] - 2026-12-30
+
+### Fixed
+- Avoid retrying or restarting the NVIDIA adapter when a saved display is missing or powered off during scaling restore; keep the recovery snapshot and return a distinct missing-display result.
+- Write a `nvapi-surround-released` marker after confirmed Surround disable (when a snapshot exists) so leftover snapshots do not claim later manually-enabled Surround sessions; clear it on the next enable or once snapshots are removed.
+- Store estimated boot time (`SystemTime::now() - GetTickCount64()`) with a 30-second tolerance in the `restart-pending` marker so rebooting skips redundant adapter restarts when registry values already match; upgrade legacy plain markers with the boot timestamp.
+- Read display configuration before capturing `ScalingConfig` in `snapshot_display_modes`, propagate `read_display_config` and `store_saved_modes` errors, and update the in-memory cache only after the disk write succeeds.
+- Fix missing `exe_utf16_is_ascii` field in both `Active` test initializers in `src/engine/tests.rs`.
+- Preserve `WPF_RESTORETOMAXIMIZED` and set `WPF_ASYNCWINDOWPLACEMENT` during window placement restore so maximized state is kept and a hung window cannot stall restoring the rest of the desktop (backward-compatible `SavedWindow.flags`).
+- Match edited game rules by stable `rule.id` instead of list index (falling back to index when no ID is present) to avoid overwriting the wrong rule if the list shifts.
+- Flush settings drafts and wait for pending IPC config saves before admin restart/exit, avoid overwriting the hotkey draft while edits or saves are pending, and close the Instant Replay session cleanly on GUI/updater/admin restart exit.
+- Avoid repeated Extend retries while the same monitor remains disconnected by tracking missing-monitor state across restores (`apply_best_effort_detailed` / `skip_missing_monitor_retry`).
+- Only log monitor refresh errors that persist across two consecutive refreshes instead of logging transient driver path rebuilds, and refresh the EDID compatibility report after applying or clearing overrides.
+- Track restore failure backoff, keep `revert.json` when applying a replacement rule layout directly without restoring first, and refine Instant Replay exit/polling handling.
+
+### Changed
+- Share a single `NvApiSession` per NVAPI operation instead of reloading and reinitializing NVAPI in each helper.
+- Restart only connected NVIDIA display adapters (`VEN_10DE&`) during scaling recovery and EDID override application.
+- Write `ScalingConfig` registry values directly with `RegSetValueExW` instead of spawning `reg.exe` per value.
+- Cache supported refresh rates during batched exact-rate display updates (`force_exact_rates_batched`) and add `connected_target_count()`.
+- Sample the foreground window once per engine wake, cache `has_enabled_fullscreen_target` and `has_title_rule` on config changes, and return `Arc<str>` from `exe_for_pid`.
+- Normalize `exe_path` once at config load, precompute the ASCII fast-path flag for UTF-16 rule matching, check window area before reading titles during window enumeration, and filter by PID before allocating window class names in placement capture.
+- Keep the log file handle open across writes instead of checking metadata and reopening per line, remove `trim_working_set`, drop redundant hotkey re-registration on `SyncConfig`, and pre-create the next IPC pipe instance before spawning the client thread.
+- Track pending GUI IPC modifications with a `Mutex`/`Condvar` (`has_pending_modifies`, `wait_pending_modifies`) instead of a bare atomic counter.
+- Consolidate duplicated SID and token helpers in `src/win_acl.rs`.
+
 ## [1.4.2] - 2026-12-29
 
 ### Fixes

@@ -739,13 +739,20 @@ impl App {
                                         let norm_opt = |opt: Option<&str>| {
                                             opt.map(|s| s.trim().to_lowercase())
                                         };
+                                        let editing_this = |index: usize, rule: &Rule| {
+                                            if !self.rule_id.is_empty() {
+                                                rule.id == self.rule_id
+                                            } else {
+                                                Some(index) == self.edit_rule_index
+                                            }
+                                        };
                                         let duplicate = self
                                             .cached_cfg
                                             .rules
                                             .iter()
                                             .enumerate()
                                             .any(|(index, rule)| {
-                                                Some(index) != self.edit_rule_index
+                                                !editing_this(index, rule)
                                                     && rule.exe.eq_ignore_ascii_case(&exe)
                                                     && norm_opt(rule.exe_path.as_deref())
                                                         == norm_opt(candidate_path.as_deref())
@@ -860,22 +867,29 @@ impl App {
                                         };
                                         self.rule_error = None;
                                         let edit_rule_index = self.edit_rule_index;
+                                        let edit_rule_id = self.rule_id.clone();
                                         modify(&ipc, move |c| {
-                                            if let Some(index) = edit_rule_index {
-                                                if let Some(existing) = c.rules.get_mut(index) {
-                                                    let enabled = existing.enabled;
-                                                    let prev_monitors = existing
-                                                        .surround
-                                                        .as_mut()
-                                                        .map(|sr| std::mem::take(&mut sr.monitors))
-                                                        .unwrap_or_default();
-                                                    let mut next = Rule { enabled, ..rule };
-                                                    if let Some(new_sr) = next.surround.as_mut() {
-                                                        new_sr.monitors = prev_monitors;
-                                                    }
-                                                    *existing = next;
-                                                }
+                                            let target = if !edit_rule_id.is_empty() {
+                                                c.rules.iter_mut().find(|r| r.id == edit_rule_id)
                                             } else {
+                                                edit_rule_index
+                                                    .and_then(|index| c.rules.get_mut(index))
+                                            };
+                                            if let Some(existing) = target {
+                                                let enabled = existing.enabled;
+                                                let prev_monitors = existing
+                                                    .surround
+                                                    .as_mut()
+                                                    .map(|sr| std::mem::take(&mut sr.monitors))
+                                                    .unwrap_or_default();
+                                                let mut next = Rule { enabled, ..rule };
+                                                if let Some(new_sr) = next.surround.as_mut() {
+                                                    new_sr.monitors = prev_monitors;
+                                                }
+                                                *existing = next;
+                                            } else if edit_rule_index.is_none()
+                                                && edit_rule_id.is_empty()
+                                            {
                                                 c.rules.push(rule);
                                             }
                                         });

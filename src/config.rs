@@ -60,6 +60,8 @@ pub struct SavedWindow {
     pub pid: u32,
     #[serde(default)]
     pub class_name: String,
+    #[serde(default)]
+    pub flags: u32,
     pub show_cmd: u32,
     pub normal_rect: [i32; 4],
     pub min_pos: [i32; 2],
@@ -545,6 +547,27 @@ fn normalize_opt_string(opt: &mut Option<String>) -> bool {
     }
 }
 
+fn normalize_exe_path(opt: &mut Option<String>) -> bool {
+    match opt {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                *opt = None;
+                true
+            } else {
+                let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+                if normalized != *val {
+                    *val = normalized;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        None => false,
+    }
+}
+
 pub fn migrate_legacy_fields(config: &mut Config) -> bool {
     let mut changed = false;
 
@@ -615,7 +638,7 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
             changed = true;
         }
 
-        changed |= normalize_opt_string(&mut rule.exe_path);
+        changed |= normalize_exe_path(&mut rule.exe_path);
         changed |= normalize_opt_string(&mut rule.window_title);
         changed |= normalize_opt_string(&mut rule.launch);
         changed |= normalize_opt_string(&mut rule.launch_args);
@@ -681,7 +704,7 @@ pub fn migrate_legacy_fields(config: &mut Config) -> bool {
             changed = true;
         }
 
-        changed |= normalize_opt_string(&mut rule.exe_path);
+        changed |= normalize_exe_path(&mut rule.exe_path);
         changed |= normalize_opt_string(&mut rule.window_title);
     }
 
@@ -1155,6 +1178,7 @@ mod tests {
                 hwnd: 99,
                 pid: 1234,
                 class_name: "Notepad".into(),
+                flags: 2,
                 show_cmd: 1,
                 normal_rect: [0, 0, 800, 600],
                 min_pos: [-1, -1],
@@ -1167,13 +1191,15 @@ mod tests {
         assert_eq!(parsed_modern.windows.len(), 1);
         assert_eq!(parsed_modern.windows[0].pid, 1234);
         assert_eq!(parsed_modern.windows[0].class_name, "Notepad");
+        assert_eq!(parsed_modern.windows[0].flags, 2);
 
-        // Backward compatibility: older SavedWindow JSON without pid/class_name
+        // Backward compatibility: older SavedWindow JSON without pid/class_name/flags
         let legacy_win =
             br#"{"hwnd":7,"show_cmd":1,"normal_rect":[0,0,10,10],"min_pos":[0,0],"max_pos":[0,0]}"#;
         let parsed_win: SavedWindow = serde_json::from_slice(legacy_win).unwrap();
         assert_eq!(parsed_win.hwnd, 7);
         assert_eq!(parsed_win.pid, 0);
+        assert_eq!(parsed_win.flags, 0);
         assert!(parsed_win.class_name.is_empty());
     }
 

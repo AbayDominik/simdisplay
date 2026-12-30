@@ -2,14 +2,14 @@ use crate::update_worker::UpdateHandle;
 use serde::{Deserialize, Serialize};
 use sim_display::config::{self, Config, SurroundRule};
 use sim_display::engine::{self, Cmd, SharedRef};
+use sim_display::tray;
 use sim_display::win_acl::SecurityDescriptor;
-use sim_display::{sys, tray};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -631,6 +631,7 @@ pub fn start_ipc_server(
                 continue;
             }
             active_clients.fetch_add(1, Ordering::AcqRel);
+            next_pipe = create_pipe_instance(&wide_name, &sd, false).ok();
             let active_clients_guard = active_clients.clone();
             let expected_token = server_token.clone();
             let pipe_raw = pipe.0 as usize;
@@ -639,9 +640,7 @@ pub fn start_ipc_server(
                 struct ClientSlot(Arc<AtomicUsize>);
                 impl Drop for ClientSlot {
                     fn drop(&mut self) {
-                        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            let _ = sys::trim_working_set();
-                        }
+                        self.0.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
                 let _slot = ClientSlot(active_clients_guard);
@@ -688,6 +687,7 @@ pub fn start_ipc_server(
                         if revert {
                             engine::revert_and_wait(&shared);
                         }
+                        sim_display::instant_replay::close_session();
                         std::process::exit(0);
                     }
                 }
@@ -729,7 +729,8 @@ pub struct IpcClientInner {
     pub last_config_error: Mutex<Option<String>>,
     pub dirty: AtomicBool,
     pub sync_in_flight: AtomicBool,
-    pending_modifies: AtomicUsize,
+    pending_modifies: Mutex<usize>,
+    pending_modifies_cv: Condvar,
     pending_state: Mutex<Option<Option<UiSnapshot>>>,
     pending_window_rect: Mutex<Option<Option<IpcResponse>>>,
     pending_diagnostics: Mutex<Option<Option<UiSnapshot>>>,
@@ -749,7 +750,8 @@ pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
         last_config_error: Mutex::new(None),
         dirty: AtomicBool::new(false),
         sync_in_flight: AtomicBool::new(false),
-        pending_modifies: AtomicUsize::new(0),
+        pending_modifies: Mutex::new(0),
+        pending_modifies_cv: Condvar::new(),
         pending_state: Mutex::new(None),
         pending_window_rect: Mutex::new(None),
         pending_diagnostics: Mutex::new(None),
@@ -766,10 +768,14 @@ pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
                             base_rev: Some(base_rev),
                         },
                     );
-                    let remaining = wc
-                        .pending_modifies
-                        .fetch_sub(1, Ordering::AcqRel)
-                        .saturating_sub(1);
+                    let remaining = {
+                        let mut n = wc
+                            .pending_modifies
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *n = n.saturating_sub(1);
+                        *n
+                    };
                     if let Some(IpcResponse::State(snap)) = resp {
                         if remaining == 0 {
                             if let Some(saved_cfg) = snap.cfg {
@@ -780,6 +786,9 @@ pub fn new_ipc_client(pipe_name: String, token: String) -> IpcClient {
                         *wc.last_config_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = snap.config_error;
+                    }
+                    if remaining == 0 {
+                        wc.pending_modifies_cv.notify_all();
                     }
                     wc.dirty.store(true, Ordering::Release);
                 }
@@ -916,13 +925,34 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
     None
 }
 
+pub fn has_pending_modifies(ipc: &IpcClient) -> bool {
+    *ipc.pending_modifies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        > 0
+}
+
+pub fn wait_pending_modifies(ipc: &IpcClient, timeout: Duration) {
+    let guard = ipc
+        .pending_modifies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = ipc
+        .pending_modifies_cv
+        .wait_timeout_while(guard, timeout, |n| *n > 0);
+}
+
 pub fn modify(ipc: &IpcClient, f: impl FnOnce(&mut Config)) {
     let (next_cfg, base_rev) = {
         let mut latest = ipc.latest_cfg.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut latest.0);
-        (latest.0.clone(), latest.1)
+        let base_rev = latest.1;
+        latest.1 = latest.1.wrapping_add(1);
+        (latest.0.clone(), base_rev)
     };
-    ipc.pending_modifies.fetch_add(1, Ordering::AcqRel);
+    *ipc.pending_modifies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) += 1;
     enqueue_job(
         ipc,
         IpcJob::Modify {

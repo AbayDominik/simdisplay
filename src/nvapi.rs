@@ -11,9 +11,13 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{s, w};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+    REG_BINARY, REG_OPTION_NON_VOLATILE,
+};
 
 #[derive(Clone, Copy)]
 struct SavedDisplayMode {
@@ -103,6 +107,50 @@ fn scaling_restore_pending_path() -> Option<std::path::PathBuf> {
         .map(|dir| dir.join("nvapi-scaling-restart-pending"))
 }
 
+fn surround_released_marker_path() -> Option<std::path::PathBuf> {
+    crate::config::dir()
+        .ok()
+        .map(|dir| dir.join("nvapi-surround-released"))
+}
+
+const BOOT_TIME_TOLERANCE_SECS: u64 = 30;
+
+fn current_boot_epoch_secs() -> Option<u64> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let uptime_secs = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+    Some(now_secs.saturating_sub(uptime_secs))
+}
+
+fn format_restart_marker(boot_epoch_secs: Option<u64>) -> String {
+    match boot_epoch_secs {
+        Some(boot_secs) => format!("restart required boot={boot_secs}\n"),
+        None => "restart required\n".to_string(),
+    }
+}
+
+fn parse_restart_marker_boot_secs(text: &str) -> Option<u64> {
+    text.split_whitespace()
+        .find_map(|token| token.strip_prefix("boot="))
+        .and_then(|value| value.parse().ok())
+}
+
+fn marker_boot_predates(saved_boot: u64, current_boot: u64) -> bool {
+    current_boot > saved_boot.saturating_add(BOOT_TIME_TOLERANCE_SECS)
+}
+
+fn read_restart_marker_boot_secs(pending_path: &std::path::Path) -> Option<u64> {
+    let Ok(Some(bytes)) = crate::sys::read_scaling_state_file(pending_path) else {
+        return None;
+    };
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_restart_marker_boot_secs(text)
+}
+
+const DISPLAY_DATABASE_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\nvlddmkm\State\DisplayDatabase";
 const DISPLAY_DATABASE_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\State\DisplayDatabase";
 const DISPLAY_DATABASE_PREFIX: &str =
@@ -240,13 +288,44 @@ pub fn has_saved_modes_snapshot() -> bool {
     saved_modes_path().is_some_and(|path| is_regular_non_reparse_path(&path))
 }
 
+fn is_surround_released() -> bool {
+    surround_released_marker_path().is_some_and(|path| is_regular_non_reparse_path(&path))
+}
+
+fn mark_surround_released() {
+    if let Some(path) = surround_released_marker_path() {
+        let _ = crate::config::write_atomic(&path, b"released");
+    }
+}
+
+fn mark_surround_released_if_snapshot_exists() {
+    if has_scaling_config_snapshot() || has_saved_modes_snapshot() {
+        mark_surround_released();
+    }
+}
+
+fn clear_surround_released() {
+    if let Some(path) = surround_released_marker_path() {
+        if is_regular_non_reparse_path(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn has_unreleased_snapshot() -> bool {
+    !is_surround_released() && (has_scaling_config_snapshot() || has_saved_modes_snapshot())
+}
+
+/// Returns true if Sim Display appears to own a Surround session (without opening NVAPI).
+pub fn has_surround_ownership_hint() -> bool {
+    SURROUND_OWNED_BY_APP.load(Ordering::Acquire) || has_unreleased_snapshot()
+}
+
 /// Returns true only when Surround is active and Sim Display appears to own it
-/// (enabled in this session or backed by a saved recovery snapshot).
+/// (enabled in this session or backed by an unreleased recovery snapshot).
 pub fn owns_active_surround() -> bool {
-    is_surround_active()
-        && (SURROUND_OWNED_BY_APP.load(Ordering::Acquire)
-            || has_scaling_config_snapshot()
-            || has_saved_modes_snapshot())
+    (SURROUND_OWNED_BY_APP.load(Ordering::Acquire) || has_unreleased_snapshot())
+        && is_surround_active()
 }
 
 fn snapshot_scaling_config(device_paths: &[String]) -> Result<()> {
@@ -373,6 +452,10 @@ fn ensure_surround_inactive() -> Result<()> {
 /// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
 /// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
 pub fn restore_scaling_config() -> Result<bool> {
+    restore_scaling_config_with_check(true)
+}
+
+fn restore_scaling_config_with_check(check_surround_inactive: bool) -> Result<bool> {
     let mut protected_snapshot: Option<(std::path::PathBuf, Vec<u8>)> = None;
     match crate::sys::scaling_snapshot_path() {
         Ok(snapshot_path) => {
@@ -455,10 +538,15 @@ pub fn restore_scaling_config() -> Result<bool> {
             } else {
                 std::fs::remove_file(&snapshot_path)?;
             }
+            if !has_saved_modes_snapshot() {
+                clear_surround_released();
+            }
             return Ok(false);
         }
         validate_scaling_config_entries(&saved)?;
-        ensure_surround_inactive()?;
+        if check_surround_inactive {
+            ensure_surround_inactive()?;
+        }
         let pending_path = crate::sys::create_scaling_result_dir()?.join("restart-pending");
         let restarted =
             restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending, true)?;
@@ -482,6 +570,9 @@ pub fn restore_scaling_config() -> Result<bool> {
         } else {
             std::fs::remove_file(&snapshot_path)?;
         }
+        if !has_saved_modes_snapshot() {
+            clear_surround_released();
+        }
         return Ok(restarted);
     }
 
@@ -493,7 +584,9 @@ pub fn restore_scaling_config() -> Result<bool> {
         }
         return Ok(false);
     }
-    ensure_surround_inactive()?;
+    if check_surround_inactive {
+        ensure_surround_inactive()?;
+    }
     let expected_monitors = crate::display::enumerate()
         .map_or(0, |active| active.len())
         .max(1);
@@ -520,6 +613,9 @@ pub fn restore_scaling_config() -> Result<bool> {
                 }
             }
         }
+    }
+    if !has_scaling_config_snapshot() && !has_saved_modes_snapshot() {
+        clear_surround_released();
     }
     Ok(result.restarted_adapter)
 }
@@ -721,42 +817,71 @@ fn restore_scaling_config_entries_elevated(
             pending_path.display()
         ),
     };
+    let saved_boot = if pending_exists {
+        read_restart_marker_boot_secs(pending_path)
+    } else {
+        None
+    };
+    let rebooted_since_pending = saved_boot
+        .zip(current_boot_epoch_secs())
+        .is_some_and(|(saved, current)| marker_boot_predates(saved, current));
     if changed.is_empty() && !pending_exists && !force_restart {
         return Ok(false);
     }
+    if changed.is_empty() && pending_exists && rebooted_since_pending && !force_restart {
+        crate::sys::remove_scaling_state_file(pending_path)
+            .map_err(|e| anyhow!("could not clear NVIDIA scaling restart marker: {e:#}"))?;
+        return Ok(false);
+    }
 
-    if !pending_exists {
-        crate::sys::write_scaling_state_file(pending_path, b"restart required")?;
+    if !pending_exists || rebooted_since_pending || saved_boot.is_none() {
+        let marker = format_restart_marker(current_boot_epoch_secs());
+        crate::sys::write_scaling_state_file(pending_path, marker.as_bytes())?;
     }
     for entry in changed {
-        let hex = entry
-            .data
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>();
-        let key = format!(r"{DISPLAY_DATABASE_KEY}\{}", entry.key);
-        let output = Command::new(reg_exe())
-            .args([
-                "add",
-                &key,
-                "/v",
-                "ScalingConfig",
-                "/t",
-                "REG_BINARY",
-                "/d",
-                &hex,
-                "/f",
-            ])
-            .creation_flags(NO_WINDOW)
-            .output()
-            .map_err(|e| anyhow!("could not restore NVIDIA scaling registry value: {e}"))?;
-        if !output.status.success() {
-            bail!(
-                "could not restore NVIDIA scaling registry value '{}': {}",
-                entry.key,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+        let subkey = format!(r"{DISPLAY_DATABASE_SUBKEY}\{}", entry.key);
+        let wsub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wsub.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .map_err(|e| {
+                anyhow!(
+                    "could not open NVIDIA scaling registry key '{}': {e}",
+                    entry.key
+                )
+            })?;
         }
+        let write_res = unsafe {
+            RegSetValueExW(
+                hkey,
+                w!("ScalingConfig"),
+                Some(0),
+                REG_BINARY,
+                Some(entry.data.as_slice()),
+            )
+            .ok()
+            .map_err(|e| {
+                anyhow!(
+                    "could not restore NVIDIA scaling registry value '{}': {e}",
+                    entry.key
+                )
+            })
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        write_res?;
     }
 
     let expected_monitors = if wait_for_displays {
@@ -843,10 +968,11 @@ fn load_saved_modes_from_disk() -> Vec<SavedDisplayMode> {
         .unwrap_or_default()
 }
 
-fn store_saved_modes(modes: &[SavedDisplayMode]) {
-    if let Some(path) = saved_modes_path() {
-        let _ = crate::config::write_atomic(&path, serialize_saved_modes(modes).as_bytes());
-    }
+fn store_saved_modes(modes: &[SavedDisplayMode]) -> Result<()> {
+    let path = saved_modes_path()
+        .ok_or_else(|| anyhow!("could not resolve NVIDIA scaling snapshot path"))?;
+    crate::config::write_atomic(&path, serialize_saved_modes(modes).as_bytes())
+        .map_err(|e| anyhow!("could not save NVIDIA display scaling modes: {e:#}"))
 }
 
 fn clear_saved_modes() {
@@ -856,6 +982,9 @@ fn clear_saved_modes() {
         .clear();
     if let Some(path) = saved_modes_path() {
         let _ = std::fs::remove_file(path);
+    }
+    if !has_scaling_config_snapshot() {
+        clear_surround_released();
     }
 }
 
@@ -1356,11 +1485,9 @@ impl NvApiSession {
             return Ok(());
         }
         let monitors = crate::display::capture()?;
+        let cfg = self.read_display_config()?;
         let device_paths: Vec<String> = monitors.iter().map(|m| m.device_path.clone()).collect();
         snapshot_scaling_config(&device_paths)?;
-        let Ok(cfg) = self.read_display_config() else {
-            return Ok(());
-        };
         let mut entries = Vec::new();
         for (i, (targets, details)) in cfg
             .target_vecs
@@ -1387,10 +1514,10 @@ impl NvApiSession {
             }
         }
         if !entries.is_empty() {
+            store_saved_modes(&entries)?;
             *saved_modes_store()
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = entries.clone();
-            store_saved_modes(&entries);
+                .unwrap_or_else(|e| e.into_inner()) = entries;
         }
         Ok(())
     }
@@ -1454,13 +1581,17 @@ pub fn is_available() -> bool {
 }
 
 /// Returns true if an NVIDIA Surround / Mosaic multi-display grid is currently active.
+fn is_surround_active_with(nv: &NvApiSession) -> bool {
+    nv.enum_grids()
+        .map(|grids| grids.iter().any(|g| g.display_count > 1))
+        .unwrap_or(false)
+}
+
 pub fn is_surround_active() -> bool {
     let Ok(nv) = NvApiSession::open() else {
         return false;
     };
-    nv.enum_grids()
-        .map(|grids| grids.iter().any(|g| g.display_count > 1))
-        .unwrap_or(false)
+    is_surround_active_with(&nv)
 }
 
 /// Enable 1xN horizontal NVIDIA Surround across `ordered_gdi_names` (left -> right)
@@ -1538,6 +1669,8 @@ pub fn enable_surround(
         };
     }
 
+    let had_surround_released = is_surround_released();
+    clear_surround_released();
     let res = nv.set_grids(&[grid]);
     if let Err(err) = res {
         let still_active = nv
@@ -1547,7 +1680,7 @@ pub fn enable_surround(
         drop(nv);
         if !still_active {
             if !had_scaling_snapshot {
-                if let Err(restore_err) = restore_scaling_config() {
+                if let Err(restore_err) = restore_scaling_config_with_check(false) {
                     return Err(anyhow::anyhow!(
                         "{err:#} (additionally, cleaning up the NVIDIA scaling snapshot failed: {restore_err:#})"
                     ));
@@ -1555,6 +1688,9 @@ pub fn enable_surround(
             }
             if !had_saved_modes {
                 clear_saved_modes();
+            }
+            if had_surround_released {
+                mark_surround_released_if_snapshot_exists();
             }
         } else {
             SURROUND_OWNED_BY_APP.store(true, Ordering::Release);
@@ -1574,10 +1710,15 @@ pub fn enable_surround(
 /// Returns `Ok(true)` if Surround was active and disabled.
 pub fn disable_surround() -> Result<bool> {
     let nv = NvApiSession::open()?;
+    disable_surround_with(&nv)
+}
+
+fn disable_surround_with(nv: &NvApiSession) -> Result<bool> {
     let active_grids = nv.enum_grids()?;
     let has_surround = active_grids.iter().any(|g| g.display_count > 1);
     if !has_surround {
         SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+        mark_surround_released_if_snapshot_exists();
         return Ok(false);
     }
 
@@ -1590,6 +1731,7 @@ pub fn disable_surround() -> Result<bool> {
             // Confirm Surround actually tore down before returning.
             if nv.poll_surround_inactive(std::time::Duration::from_secs(4)) {
                 SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+                mark_surround_released_if_snapshot_exists();
                 return Ok(true);
             }
             attempt_errors.push(
@@ -1730,8 +1872,46 @@ pub fn disable_surround() -> Result<bool> {
 /// Wait until NVAPI reports Surround inactive and Windows `QueryDisplayConfig` succeeds.
 /// Returns an error rather than allowing scaling restoration to run on an unconfirmed topology.
 pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> {
-    let deadline = std::time::Instant::now() + timeout;
     let nv = NvApiSession::open()?;
+    wait_until_surround_inactive_with(&nv, timeout)
+}
+
+/// Check, disable, and confirm Surround teardown using a single `NvApiSession`.
+/// Returns `Ok(true)` if Surround was active and confirmed disabled.
+pub fn exit_surround_and_wait(force_disable: bool, timeout: std::time::Duration) -> Result<bool> {
+    let nv = match NvApiSession::open() {
+        Ok(nv) => nv,
+        Err(e) if force_disable => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    if !force_disable && !is_surround_active_with(&nv) {
+        return Ok(false);
+    }
+    match disable_surround_with(&nv) {
+        Ok(true) => {
+            wait_until_surround_inactive_with(&nv, timeout)?;
+            SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+            mark_surround_released_if_snapshot_exists();
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(e) => {
+            if is_surround_active_with(&nv) {
+                Err(e)
+            } else {
+                SURROUND_OWNED_BY_APP.store(false, Ordering::Release);
+                mark_surround_released_if_snapshot_exists();
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn wait_until_surround_inactive_with(
+    nv: &NvApiSession,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
 
     loop {
         let error = match nv.enum_grids() {
@@ -1763,9 +1943,29 @@ pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> 
     }
 }
 
+/// Result of attempting to restore pre-Surround `NV_SCALING` modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayScalingRestore {
+    /// Restored at least one display's scaling mode and verified read-back.
+    Restored,
+    /// No scaling change was needed (already matched or no saved snapshot).
+    NoChange,
+    /// One or more saved displays are currently missing/powered off; snapshot retained.
+    MissingDisplay(String),
+    /// The driver does not expose `NvAPI_DISP_SetDisplayConfig`.
+    Unsupported,
+}
+
+enum ScalingWriteAttempt {
+    Changed,
+    Unchanged,
+    MissingDisplay(String),
+    Failed(anyhow::Error),
+}
+
 /// Restore each display's pre-Surround `NV_SCALING` mode (e.g. Display / "Megjelenítő" scaling
-/// instead of GPU scaling that NVIDIA Surround flips on). `None` means the driver lacks the setter.
-pub fn restore_display_scaling() -> Result<Option<bool>> {
+/// instead of GPU scaling that NVIDIA Surround flips on).
+pub fn restore_display_scaling() -> Result<DisplayScalingRestore> {
     let mut saved = saved_modes_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1774,7 +1974,7 @@ pub fn restore_display_scaling() -> Result<Option<bool>> {
         // Recover the pre-Surround snapshot written by an earlier process (crash recovery).
         saved = load_saved_modes_from_disk();
         if saved.is_empty() {
-            return Ok(Some(false));
+            return Ok(DisplayScalingRestore::NoChange);
         }
         *saved_modes_store()
             .lock()
@@ -1790,7 +1990,7 @@ pub fn restore_display_scaling() -> Result<Option<bool>> {
         .collect();
     if wanted.is_empty() {
         clear_saved_modes();
-        return Ok(Some(false));
+        return Ok(DisplayScalingRestore::NoChange);
     }
 
     let nv = match NvApiSession::open() {
@@ -1801,7 +2001,7 @@ pub fn restore_display_scaling() -> Result<Option<bool>> {
         }
     };
     let Some(set_cfg) = nv.set_display_config else {
-        return Ok(None);
+        return Ok(DisplayScalingRestore::Unsupported);
     };
 
     let verify = |label: &str| -> Result<()> {
@@ -1833,98 +2033,105 @@ pub fn restore_display_scaling() -> Result<Option<bool>> {
         }
     };
 
-    let try_write = |sanitize: bool, zero_source: bool, strip_source_mode: bool| -> Result<bool> {
-        let mut cfg = nv.read_display_config()?;
-        let target_ids: Vec<u32> = cfg
-            .target_vecs
-            .iter()
-            .flatten()
-            .map(|target| target.display_id)
-            .collect();
-        let missing = missing_scaling_display_ids(&wanted, &target_ids);
-        if !missing.is_empty() {
-            bail!(
-                "saved scaling displays are missing from the current display config ({})",
-                missing
+    let try_write =
+        |sanitize: bool, zero_source: bool, strip_source_mode: bool| -> ScalingWriteAttempt {
+            let mut cfg = match nv.read_display_config() {
+                Ok(cfg) => cfg,
+                Err(e) => return ScalingWriteAttempt::Failed(e),
+            };
+            let target_ids: Vec<u32> = cfg
+                .target_vecs
+                .iter()
+                .flatten()
+                .map(|target| target.display_id)
+                .collect();
+            let missing = missing_scaling_display_ids(&wanted, &target_ids);
+            if !missing.is_empty() {
+                let ids = missing
                     .iter()
                     .map(|display_id| display_id.to_string())
                     .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+                    .join(", ");
+                return ScalingWriteAttempt::MissingDisplay(format!(
+                    "saved scaling displays are missing from the current display config ({ids})"
+                ));
+            }
 
-        let mut changed = false;
-        for (targets, details) in cfg.target_vecs.iter_mut().zip(cfg.detail_vecs.iter_mut()) {
-            for (t, d) in targets.iter_mut().zip(details.iter_mut()) {
-                if sanitize {
-                    // Clear output-only / driver-internal fields per NVAPI spec so
-                    // SetDisplayConfig can update scaling without rejecting DSC/DisplayID
-                    // timings with NVAPI_ERROR (-1).
-                    t.target_id = 0;
-                    d.refresh_rate_1k = 0;
-                    d.raw_reserved &= 0x3; // keep only interlaced + clone-primary bits
-                    d.connector = 0;
-                    d.tv_format = 0;
-                    d.timing_override = 0;
-                    d.timing = NvTiming::default();
-                }
-                if let Some(&(_, expected)) = wanted.iter().find(|(id, _)| *id == t.display_id) {
-                    if d.scaling != expected {
-                        d.scaling = expected;
-                        changed = true;
+            let mut changed = false;
+            for (targets, details) in cfg.target_vecs.iter_mut().zip(cfg.detail_vecs.iter_mut()) {
+                for (t, d) in targets.iter_mut().zip(details.iter_mut()) {
+                    if sanitize {
+                        // Clear output-only / driver-internal fields per NVAPI spec so
+                        // SetDisplayConfig can update scaling without rejecting DSC/DisplayID
+                        // timings with NVAPI_ERROR (-1).
+                        t.target_id = 0;
+                        d.refresh_rate_1k = 0;
+                        d.raw_reserved &= 0x3; // keep only interlaced + clone-primary bits
+                        d.connector = 0;
+                        d.tv_format = 0;
+                        d.timing_override = 0;
+                        d.timing = NvTiming::default();
+                    }
+                    if let Some(&(_, expected)) = wanted.iter().find(|(id, _)| *id == t.display_id)
+                    {
+                        if d.scaling != expected {
+                            d.scaling = expected;
+                            changed = true;
+                        }
                     }
                 }
             }
-        }
-        if !changed {
-            return Ok(false);
-        }
-        if sanitize {
-            // Per NVAPI spec: color_format must be Unknown (0), spanning is XP-only, reserved
-            // bits must be 0, and os_adapter_luid is only for non-NVIDIA adapters.
-            for sm in &mut cfg._source_modes {
-                sm.color_format = 0;
-                sm.spanning_orientation = 0;
-                sm.raw_reserved &= 0x3; // keep only bGDIPrimary + bSLIFocus
+            if !changed {
+                return ScalingWriteAttempt::Unchanged;
             }
-            for path in &mut cfg.paths {
-                if zero_source {
-                    path.source_id = 0;
+            if sanitize {
+                // Per NVAPI spec: color_format must be Unknown (0), spanning is XP-only, reserved
+                // bits must be 0, and os_adapter_luid is only for non-NVIDIA adapters.
+                for sm in &mut cfg._source_modes {
+                    sm.color_format = 0;
+                    sm.spanning_orientation = 0;
+                    sm.raw_reserved &= 0x3; // keep only bGDIPrimary + bSLIFocus
                 }
-                path.raw_reserved &= 0x1; // keep only IsNonNVIDIAAdapter
-                path.os_adapter_luid = std::ptr::null_mut();
+                for path in &mut cfg.paths {
+                    if zero_source {
+                        path.source_id = 0;
+                    }
+                    path.raw_reserved &= 0x1; // keep only IsNonNVIDIAAdapter
+                    path.os_adapter_luid = std::ptr::null_mut();
+                }
             }
-        }
-        if strip_source_mode {
-            for path in &mut cfg.paths {
-                path.source_mode_info = std::ptr::null_mut();
+            if strip_source_mode {
+                for path in &mut cfg.paths {
+                    path.source_mode_info = std::ptr::null_mut();
+                }
             }
-        }
 
-        // Validate with the driver first before committing so an unsupported driver path
-        // can never disturb live display modes or NVIDIA App scaling options.
-        let mut rc = unsafe {
-            set_cfg(
-                cfg.paths.len() as u32,
-                cfg.paths.as_mut_ptr(),
-                NV_DISPLAYCONFIG_VALIDATE_ONLY,
-            )
-        };
-        if rc == NVAPI_OK {
-            rc = unsafe {
+            // Validate with the driver first before committing so an unsupported driver path
+            // can never disturb live display modes or NVIDIA App scaling options.
+            let mut rc = unsafe {
                 set_cfg(
                     cfg.paths.len() as u32,
                     cfg.paths.as_mut_ptr(),
-                    NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
+                    NV_DISPLAYCONFIG_VALIDATE_ONLY,
                 )
             };
-        }
-        drop(cfg);
-        if rc != NVAPI_OK {
-            bail!("NvAPI_DISP_SetDisplayConfig failed ({rc})");
-        }
-        Ok(true)
-    };
+            if rc == NVAPI_OK {
+                rc = unsafe {
+                    set_cfg(
+                        cfg.paths.len() as u32,
+                        cfg.paths.as_mut_ptr(),
+                        NV_DISPLAYCONFIG_SAVE_TO_PERSISTENCE,
+                    )
+                };
+            }
+            drop(cfg);
+            if rc != NVAPI_OK {
+                return ScalingWriteAttempt::Failed(anyhow!(
+                    "NvAPI_DISP_SetDisplayConfig failed ({rc})"
+                ));
+            }
+            ScalingWriteAttempt::Changed
+        };
 
     // Prefer replaying the live config with only `scaling` changed (the same form NVIDIA's own
     // tools use); if the driver rejects those fields, fall back to sanitized and target-only
@@ -1937,23 +2144,27 @@ pub fn restore_display_scaling() -> Result<Option<bool>> {
         ("target-only", true, true, true),
     ] {
         match try_write(sanitize, zero_source, strip_source_mode) {
-            Ok(true) => match verify(name) {
+            ScalingWriteAttempt::MissingDisplay(detail) => {
+                LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
+                return Ok(DisplayScalingRestore::MissingDisplay(detail));
+            }
+            ScalingWriteAttempt::Changed => match verify(name) {
                 Ok(()) => {
                     LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
                     clear_saved_modes();
-                    return Ok(Some(true));
+                    return Ok(DisplayScalingRestore::Restored);
                 }
                 Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
             },
-            Ok(false) => match verify(name) {
+            ScalingWriteAttempt::Unchanged => match verify(name) {
                 Ok(()) => {
                     LAST_SCALING_RESTORE_FAILED.store(false, Ordering::Relaxed);
                     clear_saved_modes();
-                    return Ok(Some(false));
+                    return Ok(DisplayScalingRestore::NoChange);
                 }
                 Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
             },
-            Err(e) => attempt_errors.push(format!("{name}: {e:#}")),
+            ScalingWriteAttempt::Failed(e) => attempt_errors.push(format!("{name}: {e:#}")),
         }
     }
     LAST_SCALING_RESTORE_FAILED.store(true, Ordering::Relaxed);
@@ -2093,5 +2304,23 @@ mod tests {
         let wanted = [(10, 1), (20, 6), (30, 7)];
         assert_eq!(missing_scaling_display_ids(&wanted, &[10, 30]), vec![20]);
         assert!(missing_scaling_display_ids(&wanted, &[10, 20, 30]).is_empty());
+    }
+
+    #[test]
+    fn restart_marker_boot_secs_parses_new_and_legacy_formats() {
+        let marker = format_restart_marker(Some(1_735_000_123));
+        assert_eq!(parse_restart_marker_boot_secs(&marker), Some(1_735_000_123));
+        assert_eq!(parse_restart_marker_boot_secs("restart required"), None);
+        assert_eq!(
+            parse_restart_marker_boot_secs(&format_restart_marker(None)),
+            None
+        );
+    }
+
+    #[test]
+    fn restart_marker_predates_boot_respects_tolerance() {
+        assert!(!marker_boot_predates(1_000, 1_000));
+        assert!(!marker_boot_predates(1_000, 1_030));
+        assert!(marker_boot_predates(1_000, 1_031));
     }
 }

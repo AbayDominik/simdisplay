@@ -183,11 +183,14 @@ impl App {
                 {
                     match sys::restart_as_admin() {
                         Ok(()) => {
+                            self.flush_settings_drafts();
+                            wait_pending_modifies(&ipc, Duration::from_secs(2));
                             quit_timeout(
                                 &ipc,
                                 IpcRequest::QuitWithoutRevert,
                                 Duration::from_secs(2),
                             );
+                            instant_replay::close_session();
                             std::process::exit(0);
                         }
                         Err(e) => log_msg(&ipc, format!("{e:#}")),

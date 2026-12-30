@@ -73,14 +73,19 @@ impl Drop for OwnedSid {
     }
 }
 
-fn allocate_admins_sid() -> Result<OwnedSid> {
+fn allocate_well_known_sid(
+    label: &str,
+    sub_authority_count: u8,
+    sub_authority_0: u32,
+    sub_authority_1: u32,
+) -> Result<OwnedSid> {
     let mut sid = PSID::default();
     unsafe {
         AllocateAndInitializeSid(
             &SECURITY_NT_AUTHORITY,
-            2,
-            0x0000_0020,
-            0x0000_0220,
+            sub_authority_count,
+            sub_authority_0,
+            sub_authority_1,
             0,
             0,
             0,
@@ -89,51 +94,21 @@ fn allocate_admins_sid() -> Result<OwnedSid> {
             0,
             &mut sid,
         )
-        .context("AllocateAndInitializeSid(Administrators) failed")?;
+        .with_context(|| format!("AllocateAndInitializeSid({label}) failed"))?;
     }
     Ok(OwnedSid(sid))
+}
+
+fn allocate_admins_sid() -> Result<OwnedSid> {
+    allocate_well_known_sid("Administrators", 2, 0x0000_0020, 0x0000_0220)
 }
 
 fn allocate_system_sid() -> Result<OwnedSid> {
-    let mut sid = PSID::default();
-    unsafe {
-        AllocateAndInitializeSid(
-            &SECURITY_NT_AUTHORITY,
-            1,
-            0x0000_0012,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            &mut sid,
-        )
-        .context("AllocateAndInitializeSid(SYSTEM) failed")?;
-    }
-    Ok(OwnedSid(sid))
+    allocate_well_known_sid("SYSTEM", 1, 0x0000_0012, 0)
 }
 
 fn allocate_users_sid() -> Result<OwnedSid> {
-    let mut sid = PSID::default();
-    unsafe {
-        AllocateAndInitializeSid(
-            &SECURITY_NT_AUTHORITY,
-            2,
-            0x0000_0020,
-            0x0000_0221,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            &mut sid,
-        )
-        .context("AllocateAndInitializeSid(Users) failed")?;
-    }
-    Ok(OwnedSid(sid))
+    allocate_well_known_sid("Users", 2, 0x0000_0020, 0x0000_0221)
 }
 
 struct OwnedSecurityDescriptor(*mut c_void);
@@ -179,41 +154,51 @@ impl SecurityDescriptor {
     }
 }
 
+fn current_user_token_buf() -> Result<Vec<u64>> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .context("OpenProcessToken failed")?;
+    }
+    let token_buf = (|| -> Result<Vec<u64>> {
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if (needed as usize) < size_of::<TOKEN_USER>() {
+            bail!("GetTokenInformation(TokenUser) returned invalid length");
+        }
+        let words = (needed as usize).div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                (words * size_of::<u64>()) as u32,
+                &mut needed,
+            )
+            .context("GetTokenInformation(TokenUser) failed")?;
+        }
+        Ok(buf)
+    })();
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    let token_buf = token_buf?;
+    let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    if user_sid.is_invalid() {
+        bail!("current process token returned an invalid user SID");
+    }
+    Ok(token_buf)
+}
+
+fn token_user_sid(token_buf: &[u64]) -> PSID {
+    unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid }
+}
+
 impl SecurityDescriptor {
     pub fn current_user_sid_string() -> Result<String> {
-        let mut token = HANDLE::default();
-        unsafe {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-                .context("OpenProcessToken failed")?;
-        }
-        let token_buf = (|| -> Result<Vec<u64>> {
-            let mut needed = 0u32;
-            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-            if (needed as usize) < size_of::<TOKEN_USER>() {
-                bail!("GetTokenInformation(TokenUser) returned invalid length");
-            }
-            let words = (needed as usize).div_ceil(size_of::<u64>());
-            let mut buf = vec![0u64; words];
-            unsafe {
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    Some(buf.as_mut_ptr().cast::<c_void>()),
-                    (words * size_of::<u64>()) as u32,
-                    &mut needed,
-                )
-                .context("GetTokenInformation(TokenUser) failed")?;
-            }
-            Ok(buf)
-        })();
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        let token_buf = token_buf?;
-        let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
-        if user_sid.is_invalid() {
-            bail!("current process token returned an invalid user SID");
-        }
+        let token_buf = current_user_token_buf()?;
+        let user_sid = token_user_sid(&token_buf);
 
         let mut string_sid = PWSTR::default();
         unsafe {
@@ -239,39 +224,8 @@ impl SecurityDescriptor {
 
     /// Build a DACL granting `access_mask` exclusively to the current process token's user SID.
     pub fn current_user_only(access_mask: u32) -> Result<Self> {
-        let mut token = HANDLE::default();
-        unsafe {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-                .context("OpenProcessToken failed")?;
-        }
-        let token_buf = (|| -> Result<Vec<u64>> {
-            let mut needed = 0u32;
-            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-            if (needed as usize) < size_of::<TOKEN_USER>() {
-                bail!("GetTokenInformation(TokenUser) returned invalid length");
-            }
-            let words = (needed as usize).div_ceil(size_of::<u64>());
-            let mut buf = vec![0u64; words];
-            unsafe {
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    Some(buf.as_mut_ptr().cast::<c_void>()),
-                    (words * size_of::<u64>()) as u32,
-                    &mut needed,
-                )
-                .context("GetTokenInformation(TokenUser) failed")?;
-            }
-            Ok(buf)
-        })();
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        let token_buf = token_buf?;
-        let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
-        if user_sid.is_invalid() {
-            bail!("current process token returned an invalid user SID");
-        }
+        let token_buf = current_user_token_buf()?;
+        let user_sid = token_user_sid(&token_buf);
 
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: access_mask,

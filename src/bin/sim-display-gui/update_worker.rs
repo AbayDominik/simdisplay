@@ -104,6 +104,7 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                             tray::request_quit_without_revert();
                             tray::wait_for_shutdown(Duration::from_secs(5));
                         }
+                        sim_display::instant_replay::close_session();
                         std::process::exit(0);
                     }
                     Err(e) => {
@@ -152,7 +153,6 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                     st.install_req = Some((rel, sys::has_ui_window()));
                     continue;
                 }
-                let _ = sys::trim_working_set();
             }
 
             let st = lock.lock().unwrap_or_else(|e| e.into_inner());

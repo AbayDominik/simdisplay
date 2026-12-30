@@ -6,9 +6,10 @@ mod update_worker;
 
 use eframe::egui;
 use ipc::{
-    ipc_call, log_msg, modify, new_ipc_client, queue_state_action, queue_sync, quit_timeout,
-    send_cmd, start_ipc_server, take_pending_diagnostics, take_pending_state,
-    take_pending_window_rect, IpcClient, IpcCmd, IpcRequest, IpcResponse, UiSnapshot,
+    has_pending_modifies, ipc_call, log_msg, modify, new_ipc_client, queue_state_action,
+    queue_sync, quit_timeout, send_cmd, start_ipc_server, take_pending_diagnostics,
+    take_pending_state, take_pending_window_rect, wait_pending_modifies, IpcClient, IpcCmd,
+    IpcRequest, IpcResponse, UiSnapshot,
 };
 use monitor_map::monitor_map;
 use sim_display::config::{
@@ -110,6 +111,17 @@ enum Page {
 
 type EdidResultSlot = Arc<Mutex<Option<(EdidOpKind, Result<usize, String>)>>>;
 
+enum BgProbeResult {
+    Monitors(Result<Vec<MonitorState>, String>),
+    StartupProbes {
+        nvapi_available: bool,
+        scaling_restore_task_ready: bool,
+    },
+    ScalingTaskReady(bool),
+}
+
+type BgProbeSlot = Arc<Mutex<Vec<BgProbeResult>>>;
+
 struct App {
     ipc: IpcClient,
     tray_ok: bool,
@@ -128,6 +140,14 @@ struct App {
     last_monitor_refresh: Instant,
     last_monitor_error: Option<String>,
     pending_monitor_error: Option<String>,
+    egui_ctx: egui::Context,
+    bg_results: BgProbeSlot,
+    monitors_busy: bool,
+    monitors_refresh_queued: bool,
+    initial_monitors_loaded: bool,
+    startup_probe_busy: bool,
+    scaling_task_check_busy: bool,
+    pending_edid_report_refresh: bool,
     pending_profile_overwrite: Option<Profile>,
     pending_profile_delete: Option<String>,
     profile_warning: Option<&'static str>,
@@ -309,15 +329,35 @@ pub(crate) fn handle_drag_draft<T: Copy + PartialEq>(
 }
 
 impl App {
-    fn new(ipc: IpcClient, initial: UiSnapshot, just_updated_version: Option<String>) -> Self {
-        let monitors = match display::capture() {
-            Ok(monitors) => monitors,
-            Err(e) => {
-                log_msg(&ipc, format!("could not read connected monitors: {e:#}"));
-                Vec::new()
-            }
-        };
+    fn new(
+        ipc: IpcClient,
+        initial: UiSnapshot,
+        just_updated_version: Option<String>,
+        egui_ctx: egui::Context,
+    ) -> Self {
+        let monitors = Vec::new();
         let rect = default_window_rect(&monitors);
+        let bg_results: BgProbeSlot = Arc::new(Mutex::new(Vec::new()));
+        let bg_tx = Arc::clone(&bg_results);
+        let ctx_tx = egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mon_res = display::capture().map_err(|e| format!("{e:#}"));
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::Monitors(mon_res));
+            ctx_tx.request_repaint();
+            let nvapi_available = nvapi::is_available();
+            let scaling_restore_task_ready = sys::scaling_restore_task_installed();
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::StartupProbes {
+                    nvapi_available,
+                    scaling_restore_task_ready,
+                });
+            ctx_tx.request_repaint();
+        });
         let initial_cfg = initial.cfg.unwrap_or_default();
         let hotkey_draft = initial_cfg.restore_hotkey.clone();
         let last_synced_hotkey = hotkey_draft.clone();
@@ -335,7 +375,7 @@ impl App {
             cached_display_rev: initial.display_revision,
             cached_status: initial.status,
             elevated: initial.elevated,
-            scaling_restore_task_ready: sys::scaling_restore_task_installed(),
+            scaling_restore_task_ready: false,
             scaling_restore_task_setup_pending: false,
             scaling_restore_task_setup_started: None,
             scaling_restore_task_setup_started_wall: None,
@@ -345,6 +385,14 @@ impl App {
             last_monitor_refresh: Instant::now(),
             last_monitor_error: None,
             pending_monitor_error: None,
+            egui_ctx,
+            bg_results,
+            monitors_busy: true,
+            monitors_refresh_queued: false,
+            initial_monitors_loaded: false,
+            startup_probe_busy: true,
+            scaling_task_check_busy: false,
+            pending_edid_report_refresh: false,
             pending_profile_overwrite: None,
             pending_profile_delete: None,
             profile_warning: None,
@@ -396,7 +444,7 @@ impl App {
             rule_surround_h: 1080,
             rule_surround_hz: 240,
             rule_surround_bezel: 0,
-            nvapi_available: nvapi::is_available(),
+            nvapi_available: false,
             surround_w: 1920,
             surround_h: 1080,
             surround_hz: 240,
@@ -423,21 +471,32 @@ impl App {
     fn apply_snapshot(&mut self, snap: UiSnapshot) {
         self.tray_ok = snap.tray_ok;
         self.elevated = snap.elevated;
-        if let Some(cfg) = snap.cfg {
-            if snap.config_saved_revision != self.cached_cfg_rev {
-                if cfg.restore_hotkey != self.last_synced_hotkey
-                    && self.hotkey_draft == self.last_synced_hotkey
-                {
-                    self.hotkey_draft = cfg.restore_hotkey.clone();
+        if !has_pending_modifies(&self.ipc) {
+            if let Some(cfg) = snap.cfg {
+                if snap.config_saved_revision != self.cached_cfg_rev {
+                    if cfg.restore_hotkey != self.last_synced_hotkey
+                        && self.hotkey_draft == self.last_synced_hotkey
+                    {
+                        self.hotkey_draft = cfg.restore_hotkey.clone();
+                    }
+                    self.last_synced_hotkey = cfg.restore_hotkey.clone();
+                    self.cached_cfg = cfg.clone();
+                    self.cached_cfg_rev = snap.config_saved_revision;
+                    *self
+                        .ipc
+                        .latest_cfg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = (cfg, snap.config_saved_revision);
+                } else {
+                    let mut latest = self
+                        .ipc
+                        .latest_cfg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if latest.1 != snap.config_saved_revision {
+                        *latest = (cfg, snap.config_saved_revision);
+                    }
                 }
-                self.last_synced_hotkey = cfg.restore_hotkey.clone();
-                self.cached_cfg = cfg.clone();
-                self.cached_cfg_rev = snap.config_saved_revision;
-                *self
-                    .ipc
-                    .latest_cfg
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = (cfg, snap.config_saved_revision);
             }
         }
         let status_changed = self.cached_status != snap.status;
@@ -504,26 +563,110 @@ impl App {
     }
 
     fn refresh_monitors(&mut self) {
-        match display::capture() {
-            Ok(monitors) => {
-                self.monitors = monitors;
-                self.last_monitor_error = None;
-                self.pending_monitor_error = None;
-            }
-            Err(e) => {
-                let error = format!("{e:#}");
-                if self.last_monitor_error.as_deref() == Some(&error) {
-                    // already logged
-                } else if self.pending_monitor_error.as_deref() == Some(&error) {
-                    // Only log failures that persist across two refreshes; a single miss is
-                    // the driver rebuilding display paths and fixes itself.
-                    log_msg(&self.ipc, format!("monitor refresh failed: {error}"));
-                    self.last_monitor_error = Some(error);
+        if self.monitors_busy {
+            self.monitors_refresh_queued = true;
+            return;
+        }
+        self.monitors_busy = true;
+        self.monitors_refresh_queued = false;
+        let bg_tx = Arc::clone(&self.bg_results);
+        let ctx_tx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = display::capture().map_err(|e| format!("{e:#}"));
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::Monitors(res));
+            ctx_tx.request_repaint();
+        });
+    }
+
+    fn drain_bg_results(&mut self) {
+        let items: Vec<BgProbeResult> = {
+            let mut guard = self.bg_results.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut requeue_monitors = false;
+        for item in items {
+            match item {
+                BgProbeResult::Monitors(Ok(monitors)) => {
+                    self.monitors_busy = false;
+                    if !self.initial_monitors_loaded
+                        && !monitors.is_empty()
+                        && self.edit_rule_index.is_none()
+                    {
+                        self.rect = default_window_rect(&monitors);
+                    }
+                    self.initial_monitors_loaded = true;
+                    self.monitors = monitors;
+                    self.last_monitor_error = None;
                     self.pending_monitor_error = None;
-                } else {
-                    self.pending_monitor_error = Some(error);
+                    if self.pending_edid_report_refresh && !self.monitors_refresh_queued {
+                        self.pending_edid_report_refresh = false;
+                        let edids = edid::read_connected_edids(&self.monitors);
+                        self.edid_report = Some(edid::check_surround_timing_compatibility(
+                            &edids,
+                            self.surround_w,
+                            self.surround_h,
+                            self.surround_hz,
+                        ));
+                    }
+                    if self.monitors_refresh_queued {
+                        requeue_monitors = true;
+                    }
+                }
+                BgProbeResult::Monitors(Err(error)) => {
+                    self.monitors_busy = false;
+                    if !self.initial_monitors_loaded {
+                        log_msg(
+                            &self.ipc,
+                            format!("could not read connected monitors: {error}"),
+                        );
+                        self.initial_monitors_loaded = true;
+                    } else if self.last_monitor_error.as_deref() == Some(&error) {
+                        // already logged
+                    } else if self.pending_monitor_error.as_deref() == Some(&error) {
+                        // Only log failures that persist across two refreshes; a single miss is
+                        // the driver rebuilding display paths and fixes itself.
+                        log_msg(&self.ipc, format!("monitor refresh failed: {error}"));
+                        self.last_monitor_error = Some(error);
+                        self.pending_monitor_error = None;
+                    } else {
+                        self.pending_monitor_error = Some(error);
+                    }
+                    if self.monitors_refresh_queued {
+                        requeue_monitors = true;
+                    }
+                }
+                BgProbeResult::StartupProbes {
+                    nvapi_available,
+                    scaling_restore_task_ready,
+                } => {
+                    self.startup_probe_busy = false;
+                    self.nvapi_available = nvapi_available;
+                    self.scaling_restore_task_ready = scaling_restore_task_ready;
+                }
+                BgProbeResult::ScalingTaskReady(ready) => {
+                    self.scaling_task_check_busy = false;
+                    self.scaling_restore_task_ready = ready;
+                    if self.scaling_restore_task_setup_pending && ready {
+                        self.scaling_restore_task_setup_pending = false;
+                        self.scaling_restore_task_setup_started = None;
+                        self.scaling_restore_task_setup_started_wall = None;
+                        self.surround_feedback = Some((
+                            true,
+                            i18n::text(
+                                self.cached_cfg.language,
+                                "Automatic scaling recovery is set up.",
+                            )
+                            .to_string(),
+                        ));
+                    }
                 }
             }
+        }
+        if requeue_monitors {
+            self.refresh_monitors();
         }
     }
 
@@ -683,31 +826,33 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.flush_settings_drafts();
+            wait_pending_modifies(&self.ipc, Duration::from_secs(2));
             if !self.tray_ok {
                 quit_timeout(&self.ipc, IpcRequest::Quit, Duration::from_secs(2));
             }
             return;
         }
 
+        self.drain_bg_results();
         let sr = ctx.content_rect();
-        if self.scaling_restore_task_setup_pending
-            && self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(1500)
-        {
-            self.last_scaling_restore_task_check = Instant::now();
-            self.scaling_restore_task_ready = sys::scaling_restore_task_installed();
-            if self.scaling_restore_task_ready {
-                self.scaling_restore_task_setup_pending = false;
-                self.scaling_restore_task_setup_started = None;
-                self.scaling_restore_task_setup_started_wall = None;
-                self.surround_feedback = Some((
-                    true,
-                    i18n::text(
-                        self.cached_cfg.language,
-                        "Automatic scaling recovery is set up.",
-                    )
-                    .to_string(),
-                ));
-            } else if let Some(err) = self
+        if self.scaling_restore_task_setup_pending {
+            if !self.scaling_task_check_busy
+                && self.last_scaling_restore_task_check.elapsed() >= Duration::from_millis(1500)
+            {
+                self.last_scaling_restore_task_check = Instant::now();
+                self.scaling_task_check_busy = true;
+                let bg_tx = Arc::clone(&self.bg_results);
+                let ctx_tx = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let ready = sys::scaling_restore_task_installed();
+                    bg_tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(BgProbeResult::ScalingTaskReady(ready));
+                    ctx_tx.request_repaint();
+                });
+            }
+            if let Some(err) = self
                 .scaling_restore_task_setup_started_wall
                 .and_then(sys::scaling_restore_setup_error_since)
             {
@@ -813,14 +958,8 @@ impl eframe::App for App {
             let language = self.cached_cfg.language;
             match (kind, res) {
                 (EdidOpKind::Apply, Ok(n)) if n > 0 => {
+                    self.pending_edid_report_refresh = true;
                     self.refresh_monitors();
-                    let edids = edid::read_connected_edids(&self.monitors);
-                    self.edid_report = Some(edid::check_surround_timing_compatibility(
-                        &edids,
-                        self.surround_w,
-                        self.surround_h,
-                        self.surround_hz,
-                    ));
                     self.surround_feedback = Some((
                         true,
                         i18n::text(
@@ -838,14 +977,8 @@ impl eframe::App for App {
                     ));
                 }
                 (EdidOpKind::Clear, Ok(n)) if n > 0 => {
+                    self.pending_edid_report_refresh = true;
                     self.refresh_monitors();
-                    let edids = edid::read_connected_edids(&self.monitors);
-                    self.edid_report = Some(edid::check_surround_timing_compatibility(
-                        &edids,
-                        self.surround_w,
-                        self.surround_h,
-                        self.surround_hz,
-                    ));
                     self.surround_feedback = Some((
                         true,
                         i18n::text(
@@ -877,6 +1010,9 @@ impl eframe::App for App {
 
         let repaint_after = if self.edid_busy
             || self.ir_busy
+            || self.monitors_busy
+            || self.startup_probe_busy
+            || self.scaling_task_check_busy
             || self.diagnostics_pending
             || self.capture_rect_exe.is_some()
             || self.ipc.sync_in_flight.load(Ordering::Acquire)
@@ -1040,7 +1176,10 @@ impl eframe::App for App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(i18n::text(language, "Quit")).clicked() {
+                        self.flush_settings_drafts();
+                        wait_pending_modifies(&ipc, Duration::from_secs(2));
                         quit_timeout(&ipc, IpcRequest::Quit, Duration::from_secs(2));
+                        instant_replay::close_session();
                         std::process::exit(0);
                     }
                     if ui
@@ -1287,10 +1426,16 @@ fn run_ui_process(args: &[String]) -> Result<(), eframe::Error> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(43, 139, 125);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 55, 62);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(ipc, *initial, just_updated_version)))
+            Ok(Box::new(App::new(
+                ipc,
+                *initial,
+                just_updated_version,
+                cc.egui_ctx.clone(),
+            )))
         }),
     );
     if res.is_ok() {
+        instant_replay::close_session();
         std::process::exit(0);
     }
     res
@@ -1352,7 +1497,7 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
         updates_for_idle.1.notify_all();
     });
     sim_display::updater::cleanup_stale_stage_dirs();
-    engine::spawn(shared.clone());
+    let engine_handle = engine::spawn(shared.clone());
     spawn_update_worker(shared.clone(), tray_ok.clone(), updates);
     sim_display::cpu_diag::start_if_enabled(shared.clone());
 
@@ -1362,6 +1507,8 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
             sys::open_ui_window(&ui_pipe_on_ready, just_updated_version.as_deref());
         }
     });
+    engine::request_stop();
+    let _ = engine_handle.join();
     Ok(())
 }
 

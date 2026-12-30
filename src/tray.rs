@@ -1045,7 +1045,6 @@ pub fn run_on_current_thread(
     }
     update_location_hook();
     update_name_hook();
-    let _ = sys::trim_working_set();
 
     let mut last_status = status;
     let mut last_language = language;
@@ -1077,7 +1076,6 @@ pub fn run_on_current_thread(
                 TrayEvent::OpenGui => sys::open_ui_window(&ui_pipe, None),
                 TrayEvent::SyncConfig => {
                     engine::request_config_sync(&sh);
-                    apply_emergency_hotkey(hwnd, &sh, &mut hotkey_registered);
                     refresh_tooltip(
                         &mut data,
                         &sh,

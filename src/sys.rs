@@ -28,7 +28,6 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -778,13 +777,6 @@ pub fn spawn_detached(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn trim_working_set() -> Result<()> {
-    unsafe {
-        K32EmptyWorkingSet(GetCurrentProcess()).ok()?;
-    }
-    Ok(())
-}
-
 /// Show + focus the main window. `own` = this process, otherwise wake the running tray instance.
 pub fn show_main_window(own: bool) {
     if own {
@@ -837,7 +829,6 @@ pub fn hide_main_window() {
 
 #[allow(dead_code)]
 pub fn idle_message_loop() {
-    let _ = trim_working_set();
     let mut msg = MSG::default();
     loop {
         let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -2581,13 +2572,16 @@ pub fn process_matches_rule(
     if !proc_name.eq_ignore_ascii_case(exe.trim()) {
         return false;
     }
-    if let Some(expected_path) = exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(expected_path) = exe_path {
         let Some(actual_path) = process_full_path(pid) else {
             return false;
         };
-        let norm_expected = expected_path.replace('/', "\\").to_ascii_lowercase();
-        let norm_actual = actual_path.replace('/', "\\");
-        if norm_actual != norm_expected {
+        let norm_actual = if actual_path.contains('/') {
+            std::borrow::Cow::Owned(actual_path.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(actual_path.as_str())
+        };
+        if norm_actual.as_ref() != expected_path {
             return false;
         }
     }

@@ -43,6 +43,7 @@ fn active_focus_action_transitions_correctly() {
     let mut a = Active {
         exe: "cs2.exe".into(),
         exe_utf16_lower: encode_lower_utf16("cs2.exe"),
+        exe_utf16_is_ascii: true,
         pid: 100,
         proc_handle: None,
         rule: Rule {
@@ -281,6 +282,7 @@ fn restore_retry_backoff_and_exhaustion() {
     let mut a = Active {
         exe: "cs2.exe".into(),
         exe_utf16_lower: encode_lower_utf16("cs2.exe"),
+        exe_utf16_is_ascii: true,
         pid: 100,
         proc_handle: None,
         rule: Rule {

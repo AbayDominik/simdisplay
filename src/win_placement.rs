@@ -63,13 +63,13 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
         return BOOL(1);
     }
-    let class_name = window_class_name(hwnd);
-    if is_shell_window_class(&class_name) {
-        return BOOL(1);
-    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 || pid == *self_pid || *exclude_pid == Some(pid) {
+        return BOOL(1);
+    }
+    let class_name = window_class_name(hwnd);
+    if is_shell_window_class(&class_name) {
         return BOOL(1);
     }
     let mut wp = WINDOWPLACEMENT {
@@ -83,6 +83,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 hwnd: hwnd.0 as isize,
                 pid,
                 class_name,
+                flags: wp.flags.0,
                 show_cmd: wp.showCmd,
                 normal_rect: [r.left, r.top, r.right, r.bottom],
                 min_pos: [wp.ptMinPosition.x, wp.ptMinPosition.y],
@@ -115,6 +116,7 @@ fn target_show_cmd(saved_show: u32) -> u32 {
 
 fn placement_matches_saved(
     cur_show: u32,
+    cur_flags: u32,
     cur_normal: [i32; 4],
     cur_min: [i32; 2],
     cur_max: [i32; 2],
@@ -122,6 +124,7 @@ fn placement_matches_saved(
     target_show: u32,
 ) -> bool {
     normalize_show_cmd(cur_show) == normalize_show_cmd(target_show)
+        && (cur_flags & 2) == (item.flags & 2)
         && cur_normal == item.normal_rect
         && cur_min == item.min_pos
         && cur_max == item.max_pos
@@ -164,11 +167,20 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             let cur_min = [wp.ptMinPosition.x, wp.ptMinPosition.y];
             let cur_max = [wp.ptMaxPosition.x, wp.ptMaxPosition.y];
             let target_show = target_show_cmd(item.show_cmd);
-            if placement_matches_saved(wp.showCmd, cur_normal, cur_min, cur_max, item, target_show)
-            {
+            if placement_matches_saved(
+                wp.showCmd,
+                wp.flags.0,
+                cur_normal,
+                cur_min,
+                cur_max,
+                item,
+                target_show,
+            ) {
                 continue;
             }
-            wp.flags = WINDOWPLACEMENT_FLAGS(0);
+            // Preserve WPF_RESTORETOMAXIMIZED (2) and set WPF_ASYNCWINDOWPLACEMENT (4)
+            // so a hung window cannot stall restoring the rest of the desktop.
+            wp.flags = WINDOWPLACEMENT_FLAGS((item.flags & 2) | 4);
             wp.rcNormalPosition = RECT {
                 left: item.normal_rect[0],
                 top: item.normal_rect[1],
@@ -385,6 +397,7 @@ mod tests {
             hwnd: 1,
             pid: 42,
             class_name: "Chrome_WidgetWin_1".into(),
+            flags: 2,
             show_cmd: SW_SHOWNORMAL.0 as u32,
             normal_rect: [10, 20, 1010, 720],
             min_pos: [-1, -1],
@@ -393,14 +406,7 @@ mod tests {
         let target = target_show_cmd(item.show_cmd);
         assert!(placement_matches_saved(
             SW_SHOWNORMAL.0 as u32,
-            item.normal_rect,
-            item.min_pos,
-            item.max_pos,
-            &item,
-            target,
-        ));
-        assert!(!placement_matches_saved(
-            SW_SHOWMINIMIZED.0 as u32,
+            2,
             item.normal_rect,
             item.min_pos,
             item.max_pos,
@@ -409,6 +415,25 @@ mod tests {
         ));
         assert!(!placement_matches_saved(
             SW_SHOWNORMAL.0 as u32,
+            0,
+            item.normal_rect,
+            item.min_pos,
+            item.max_pos,
+            &item,
+            target,
+        ));
+        assert!(!placement_matches_saved(
+            SW_SHOWMINIMIZED.0 as u32,
+            2,
+            item.normal_rect,
+            item.min_pos,
+            item.max_pos,
+            &item,
+            target,
+        ));
+        assert!(!placement_matches_saved(
+            SW_SHOWNORMAL.0 as u32,
+            2,
             [0, 0, 800, 600],
             item.min_pos,
             item.max_pos,

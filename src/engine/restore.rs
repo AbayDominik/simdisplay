@@ -2,6 +2,32 @@
 use super::*;
 use std::time::SystemTime;
 
+static LAST_RESTORE_HAD_MISSING_MONITORS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn last_restore_had_missing_monitors() -> bool {
+    LAST_RESTORE_HAD_MISSING_MONITORS.load(Ordering::Acquire)
+}
+
+fn apply_best_effort_for_restore(profile: &Profile) -> Result<bool> {
+    match display::apply_best_effort_detailed(profile) {
+        Ok((changed, missing)) if missing.is_empty() => {
+            LAST_RESTORE_HAD_MISSING_MONITORS.store(false, Ordering::Release);
+            Ok(changed)
+        }
+        Ok((_, missing)) => {
+            LAST_RESTORE_HAD_MISSING_MONITORS.store(true, Ordering::Release);
+            Err(anyhow!(
+                "partially restored; missing monitor(s): {}",
+                missing.join(", ")
+            ))
+        }
+        Err(e) => {
+            LAST_RESTORE_HAD_MISSING_MONITORS.store(false, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
 pub(super) enum RevertRead {
     Valid(RevertFile),
     OwnedByOther(u32),
@@ -179,12 +205,6 @@ fn finish_scaling_restore(
     }
 }
 
-fn restore_display_scaling_once() -> anyhow::Result<bool> {
-    crate::nvapi::restore_display_scaling()?.ok_or_else(|| {
-        anyhow::anyhow!("the NVIDIA driver does not expose a display scaling setter")
-    })
-}
-
 fn restore_nvapi_scaling_config(sh: &SharedRef) -> (bool, bool) {
     match crate::nvapi::restore_scaling_config() {
         Ok(true) => {
@@ -212,8 +232,8 @@ fn restore_nvapi_display_scaling(
 ) -> ScalingRestoreOutcome {
     let mut last_err = None;
     for attempt in 0..5 {
-        match restore_display_scaling_once() {
-            Ok(true) => {
+        match crate::nvapi::restore_display_scaling() {
+            Ok(crate::nvapi::DisplayScalingRestore::Restored) => {
                 log(sh, "restored NVIDIA display scaling mode");
                 return finish_scaling_restore(
                     sh,
@@ -222,8 +242,30 @@ fn restore_nvapi_display_scaling(
                     true,
                 );
             }
-            Ok(false) => {
+            Ok(crate::nvapi::DisplayScalingRestore::NoChange) => {
                 return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, true)
+            }
+            Ok(crate::nvapi::DisplayScalingRestore::MissingDisplay(detail)) => {
+                log(
+                    sh,
+                    format!(
+                        "{detail}; keeping scaling snapshot and skipping retries/adapter restart"
+                    ),
+                );
+                return finish_scaling_restore(
+                    sh,
+                    restarted_adapter,
+                    scaling_config_restored,
+                    false,
+                );
+            }
+            Ok(crate::nvapi::DisplayScalingRestore::Unsupported) => {
+                last_err = Some(anyhow::anyhow!(
+                    "the NVIDIA driver does not expose a display scaling setter"
+                ));
+                if attempt < 4 {
+                    thread::sleep(Duration::from_millis(500));
+                }
             }
             Err(e) => {
                 last_err = Some(e);
@@ -279,15 +321,37 @@ fn restore_nvapi_display_scaling(
         );
     }
     for attempt in 0..4 {
-        match restore_display_scaling_once() {
-            Ok(true) => {
+        match crate::nvapi::restore_display_scaling() {
+            Ok(crate::nvapi::DisplayScalingRestore::Restored) => {
                 log(
                     sh,
                     "restored NVIDIA display scaling mode (after adapter restart)",
                 );
                 return finish_scaling_restore(sh, true, scaling_config_restored, true);
             }
-            Ok(false) => return finish_scaling_restore(sh, true, scaling_config_restored, true),
+            Ok(crate::nvapi::DisplayScalingRestore::NoChange) => {
+                return finish_scaling_restore(sh, true, scaling_config_restored, true)
+            }
+            Ok(crate::nvapi::DisplayScalingRestore::MissingDisplay(detail)) => {
+                log(
+                    sh,
+                    format!("{detail}; keeping scaling snapshot after adapter restart"),
+                );
+                return finish_scaling_restore(sh, true, scaling_config_restored, false);
+            }
+            Ok(crate::nvapi::DisplayScalingRestore::Unsupported) => {
+                if attempt == 3 {
+                    log(
+                        sh,
+                        concat!(
+                            "scaling restore still failing after adapter restart: ",
+                            "the NVIDIA driver does not expose a display scaling setter",
+                        ),
+                    );
+                } else {
+                    thread::sleep(Duration::from_millis(1000));
+                }
+            }
             Err(e) => {
                 if attempt == 3 {
                     log(
@@ -381,34 +445,23 @@ fn restore(
     force_disable_surround: bool,
 ) -> RestoreResult {
     let shutting_down = shutting_down || SHUTTING_DOWN.load(Ordering::Acquire);
+    LAST_RESTORE_HAD_MISSING_MONITORS.store(false, Ordering::Release);
     let gen = bump_restore_generation();
     let mut exited_surround = false;
-    if force_disable_surround || crate::nvapi::owns_active_surround() {
-        match crate::nvapi::disable_surround() {
+    if force_disable_surround || crate::nvapi::has_surround_ownership_hint() {
+        match crate::nvapi::exit_surround_and_wait(force_disable_surround, Duration::from_secs(10))
+        {
             Ok(true) => {
-                log(sh, "exiting NVIDIA Surround...");
-                if let Err(e) = crate::nvapi::wait_until_surround_inactive(Duration::from_secs(10))
-                {
-                    log(
-                        sh,
-                        format!(
-                            "could not confirm NVIDIA Surround is inactive; keeping recovery state: {e:#}"
-                        ),
-                    );
-                    return RestoreResult::Failed;
-                }
                 exited_surround = true;
                 log(sh, "NVIDIA Surround disabled");
             }
             Ok(false) => {}
             Err(e) => {
-                if crate::nvapi::is_surround_active() {
-                    log(
-                        sh,
-                        format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
-                    );
-                    return RestoreResult::Failed;
-                }
+                log(
+                    sh,
+                    format!("could not exit NVIDIA Surround; keeping recovery state: {e:#}"),
+                );
+                return RestoreResult::Failed;
             }
         }
     }
@@ -447,7 +500,7 @@ fn restore(
             } else {
                 (false, true)
             };
-            let mut apply_res = display::apply_best_effort(&rf.profile);
+            let mut apply_res = apply_best_effort_for_restore(&rf.profile);
             log_display_warnings(sh);
             if let Err(e) = &apply_res {
                 log(sh, format!("restore failed: {e:#} (revert.json kept)"));
@@ -461,7 +514,7 @@ fn restore(
                 }
             };
             if scaling_outcome.restarted_adapter && !restarted_adapter {
-                apply_res = display::apply_best_effort(&rf.profile);
+                apply_res = apply_best_effort_for_restore(&rf.profile);
                 log_display_warnings(sh);
                 if let Err(e) = &apply_res {
                     log(
@@ -475,7 +528,9 @@ fn restore(
                 if should_restore_scaling || !rf.windows.is_empty() {
                     // Run window restoration and taskbar recovery off the critical path so
                     // display restores finish immediately while still catching late moves.
-                    let delays: &[u64] = if should_restore_scaling {
+                    let delays: &[u64] = if shutting_down {
+                        &[0]
+                    } else if should_restore_scaling {
                         if scaling_outcome.restarted_adapter {
                             &[600, 1600]
                         } else {
