@@ -16,7 +16,7 @@ fn apply_best_effort_for_restore(profile: &Profile) -> Result<bool> {
         }
         Ok((_, missing)) => {
             LAST_RESTORE_HAD_MISSING_MONITORS.store(true, Ordering::Release);
-            Err(anyhow!(
+            Err(anyhow::anyhow!(
                 "partially restored; missing monitor(s): {}",
                 missing.join(", ")
             ))
