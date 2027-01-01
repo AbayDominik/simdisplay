@@ -38,6 +38,7 @@ const RESTORE_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(15),
     Duration::from_secs(60),
 ];
+const MAX_APPLY_FAILURES: u8 = 3;
 
 static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -61,6 +62,16 @@ struct LogFileState {
 }
 
 static LOG_FILE: Mutex<Option<LogFileState>> = Mutex::new(None);
+static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn cached_log_path() -> Option<&'static std::path::Path> {
+    if let Some(p) = LOG_PATH.get() {
+        return Some(p.as_path());
+    }
+    let p = config::log_path().ok()?;
+    let _ = LOG_PATH.set(p);
+    LOG_PATH.get().map(std::path::PathBuf::as_path)
+}
 
 fn rotate_log_if_needed(path: &std::path::Path, force: bool) {
     let should_rotate = force
@@ -366,10 +377,10 @@ pub fn lock(s: &SharedRef) -> MutexGuard<'_, Shared> {
 }
 
 pub fn new_shared() -> SharedRef {
-    if let Ok(p) = config::log_path() {
+    if let Some(p) = cached_log_path() {
         let mut guard = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
-        rotate_log_if_needed(&p, false);
+        rotate_log_if_needed(p, false);
     }
     let (cfg, load_error) = match config::load() {
         Ok(cfg) => (cfg, None),
@@ -410,6 +421,7 @@ pub fn notify_changed(s: &SharedRef) {
 static POWER_RESUME_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn notify_display_changed(s: &SharedRef) {
+    display::invalidate_refresh_cache();
     let mut shared = lock(s);
     shared.display_revision = shared.display_revision.wrapping_add(1);
     notify_changed_locked(&mut shared);
@@ -428,35 +440,40 @@ fn notify_changed_locked(shared: &mut Shared) {
 }
 
 pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
-    let line = format!("{}  {}", config::timestamp(), msg.as_ref());
-    if let Ok(p) = config::log_path() {
+    let mut line = format!("{}  {}", config::timestamp(), msg.as_ref());
+    if let Some(p) = cached_log_path() {
         let mut guard = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = guard.as_ref() {
             if st.path != p {
                 *guard = None;
             } else if st.len > MAX_LOG_BYTES {
                 *guard = None;
-                rotate_log_if_needed(&p, true);
+                rotate_log_if_needed(p, true);
             }
         }
         if guard.is_none() {
-            rotate_log_if_needed(&p, false);
+            rotate_log_if_needed(p, false);
             if let Ok(file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&p)
+                .open(p)
             {
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                *guard = Some(LogFileState { path: p, file, len });
+                *guard = Some(LogFileState {
+                    path: p.to_path_buf(),
+                    file,
+                    len,
+                });
             }
         }
         if let Some(st) = guard.as_mut() {
-            let written = format!("{line}\n");
-            if st.file.write_all(written.as_bytes()).is_ok() {
-                st.len = st.len.saturating_add(written.len() as u64);
+            line.push('\n');
+            if st.file.write_all(line.as_bytes()).is_ok() {
+                st.len = st.len.saturating_add(line.len() as u64);
             } else {
                 *guard = None;
             }
+            line.pop();
         }
     }
     let mut g = lock(s);
@@ -467,12 +484,16 @@ pub fn log(s: &SharedRef, msg: impl AsRef<str>) {
     }
 }
 
-fn set_status(s: &SharedRef, st: impl Into<String>) {
-    let next = st.into();
+fn set_status(s: &SharedRef, st: impl AsRef<str>) {
+    let next = st.as_ref();
     let became_idle = {
         let mut g = lock(s);
-        let changed_to_idle = next == "idle" && g.status != "idle";
-        g.status = next;
+        if g.status == next {
+            return;
+        }
+        let changed_to_idle = next == "idle";
+        g.status.clear();
+        g.status.push_str(next);
         changed_to_idle
     };
     if became_idle {
@@ -562,6 +583,7 @@ struct Active {
     since: Instant,
     applies: u8,
     last_window_attempt: Option<Instant>,
+    last_enforce_check: Option<Instant>,
     /// display changes for this game are currently in effect
     entered: bool,
     /// Keep a manual restore from being undone until this process exits.
@@ -573,6 +595,7 @@ struct Active {
     launch_grace_until: Option<Instant>,
     restore_failures: u8,
     restore_retry_at: Option<Instant>,
+    apply_failures: u8,
 }
 
 impl Active {
@@ -610,7 +633,7 @@ impl Active {
         if w.enforce_for_s > 0 {
             let enforce_deadline = ready_at + Duration::from_secs(u64::from(w.enforce_for_s));
             if now <= enforce_deadline {
-                let next_enforce = match self.last_window_attempt {
+                let next_enforce = match self.last_enforce_check {
                     Some(t) => t + Duration::from_millis(1500),
                     None => now,
                 };
@@ -655,9 +678,41 @@ fn active_focus_action(
             return Some(ActiveFocusAction::Restore);
         }
     } else if !active.entered && focused && delay_elapsed {
-        return Some(ActiveFocusAction::Reapply);
+        return (active.apply_failures < MAX_APPLY_FAILURES).then_some(ActiveFocusAction::Reapply);
     }
     None
+}
+
+fn layout_matches_rule_for_recovery(
+    rule: &Rule,
+    profiles: &BTreeMap<String, Profile>,
+    current: &[display::MonitorState],
+) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    if rule.hdr.is_some_and(|want| current.iter().filter_map(|m| m.hdr).any(|h| h != want)) {
+        return false;
+    }
+    if rule.isolate {
+        if current.len() != 1 {
+            return false;
+        }
+        return match rule.keep_monitor.as_deref() {
+            Some(keep) if !keep.is_empty() => current[0].device_path == keep,
+            _ => true,
+        };
+    }
+    if !rule.profile.is_empty() {
+        let Some(profile) = profiles.get(&rule.profile) else {
+            return false;
+        };
+        let Ok((wanted, _)) = crate::layout::normalize_primary_origin(&profile.monitors) else {
+            return false;
+        };
+        return crate::layout::same_layout_mode(current, &wanted, true, true, rule.hdr.is_none());
+    }
+    rule.hdr.is_some()
 }
 
 const ISOLATED_DESKTOP_SETTLE: Duration = Duration::from_millis(400);
@@ -788,17 +843,45 @@ impl ProcessSnapshot {
     }
 }
 
-/// Zero-allocation process snapshot scan matching enabled rules in UTF-16.
-fn find_matching_rule_in_snapshot(
+enum IdleScanMatch {
+    Pending(u32),
+    Rule(usize, u32),
+}
+
+/// Single zero-allocation process snapshot scan checking `pending` and enabled rules together.
+fn find_pending_or_rule_in_snapshot(
+    pending: Option<&Rule>,
     rules: &[Rule],
     rule_exes_utf16: &[(usize, Vec<u16>, bool)],
-) -> Result<Option<(usize, u32)>> {
-    if rule_exes_utf16.is_empty() {
+) -> Result<Option<IdleScanMatch>> {
+    let pending_target = pending.and_then(|rule| {
+        let exe_trimmed = rule.exe.trim();
+        let target_utf16 = encode_lower_utf16(exe_trimmed);
+        if target_utf16.is_empty() {
+            return None;
+        }
+        let is_ascii = target_utf16.iter().all(|&c| c < 0x80);
+        Some((rule, exe_trimmed, target_utf16, is_ascii))
+    });
+    if pending_target.is_none() && rule_exes_utf16.is_empty() {
         return Ok(None);
     }
     let mut snap = ProcessSnapshot::open()?;
     let mut best: Option<(usize, u32)> = None;
     while let Some(e) = snap.next_entry()? {
+        if let Some((rule, exe_trimmed, target_utf16, is_ascii)) = &pending_target {
+            if wide_eq_lower_utf16_with_ascii(&e.szExeFile, target_utf16, *is_ascii)
+                && sys::process_matches_rule(
+                    e.th32ProcessID,
+                    exe_trimmed,
+                    &rule.exe,
+                    rule.exe_path.as_deref(),
+                    rule.window_title.as_deref(),
+                )
+            {
+                return Ok(Some(IdleScanMatch::Pending(e.th32ProcessID)));
+            }
+        }
         for (rule_idx, target_utf16, is_ascii) in rule_exes_utf16 {
             if best.is_some_and(|(bi, _)| *rule_idx >= bi) {
                 break;
@@ -813,38 +896,15 @@ fn find_matching_rule_in_snapshot(
                     rule.window_title.as_deref(),
                 ) {
                     best = Some((*rule_idx, e.th32ProcessID));
-                    if *rule_idx == rule_exes_utf16[0].0 {
-                        return Ok(best);
+                    if pending_target.is_none() && *rule_idx == rule_exes_utf16[0].0 {
+                        return Ok(Some(IdleScanMatch::Rule(*rule_idx, e.th32ProcessID)));
                     }
                     break;
                 }
             }
         }
     }
-    Ok(best)
-}
-
-fn find_process_for_rule(rule: &Rule) -> Result<Option<u32>> {
-    let target_utf16 = encode_lower_utf16(rule.exe.trim());
-    if target_utf16.is_empty() {
-        return Ok(None);
-    }
-    let target_is_ascii = target_utf16.iter().all(|&c| c < 0x80);
-    let mut snap = ProcessSnapshot::open()?;
-    while let Some(e) = snap.next_entry()? {
-        if wide_eq_lower_utf16_with_ascii(&e.szExeFile, &target_utf16, target_is_ascii)
-            && sys::process_matches_rule(
-                e.th32ProcessID,
-                rule.exe.trim(),
-                &rule.exe,
-                rule.exe_path.as_deref(),
-                rule.window_title.as_deref(),
-            )
-        {
-            return Ok(Some(e.th32ProcessID));
-        }
-    }
-    Ok(None)
+    Ok(best.map(|(rule_idx, pid)| IdleScanMatch::Rule(rule_idx, pid)))
 }
 
 /// Zero-allocation process snapshot query returning PIDs whose exe matches `target_lower`.
@@ -896,7 +956,13 @@ fn rule_exe_already_running(sh: &SharedRef, rule: &Rule) -> bool {
     match processes() {
         Ok(list)
             if list.iter().any(|(pid, n)| {
-                sys::process_matches_rule(*pid, n, &rule.exe, rule.exe_path.as_deref(), None)
+                sys::process_matches_rule(
+                    *pid,
+                    n,
+                    &rule.exe,
+                    rule.exe_path.as_deref(),
+                    rule.window_title.as_deref(),
+                )
             }) =>
         {
             log(sh, format!("{} is already running", rule.exe));
@@ -917,6 +983,27 @@ fn processes() -> Result<Vec<(u32, String)>> {
     let mut out = Vec::new();
     processes_into(&mut out)?;
     Ok(out)
+}
+
+/// Single snapshot check returning `(pid_alive, other_matching_pids)` when `OpenProcess` fails.
+fn check_pid_and_find_replacements(
+    pid: u32,
+    target_lower: &[u16],
+    target_is_ascii: bool,
+) -> (bool, Vec<u32>) {
+    let Ok(mut snap) = ProcessSnapshot::open() else {
+        return (false, Vec::new());
+    };
+    let mut others = Vec::new();
+    while let Ok(Some(e)) = snap.next_entry() {
+        if wide_eq_lower_utf16_with_ascii(&e.szExeFile, target_lower, target_is_ascii) {
+            if e.th32ProcessID == pid {
+                return (true, Vec::new());
+            }
+            others.push(e.th32ProcessID);
+        }
+    }
+    (false, others)
 }
 
 fn pid_is_alive_with_exe_ascii(
@@ -1199,6 +1286,7 @@ fn should_poll_focus(
     active_rule_restores_on_alt_tab: Option<bool>,
     pending: bool,
     auto_active: bool,
+    has_fs_target: bool,
 ) -> bool {
     if !cfg.watcher_enabled {
         return false;
@@ -1212,7 +1300,7 @@ fn should_poll_focus(
     if auto_active {
         return cfg.fullscreen.restore_on_alt_tab;
     }
-    has_enabled_fullscreen_target(&cfg.fullscreen)
+    has_fs_target
 }
 
 fn focus_poll_interval_inner(
@@ -1220,17 +1308,24 @@ fn focus_poll_interval_inner(
     active_rule_restores_on_alt_tab: Option<bool>,
     pending: bool,
     auto_active: bool,
+    has_fs_target: bool,
     fg_hook_active: bool,
     location_poll_needed: bool,
 ) -> Option<Duration> {
-    if !should_poll_focus(cfg, active_rule_restores_on_alt_tab, pending, auto_active) {
+    if !should_poll_focus(
+        cfg,
+        active_rule_restores_on_alt_tab,
+        pending,
+        auto_active,
+        has_fs_target,
+    ) {
         return None;
     }
 
     // With WinEvent hooks active, sleep until an event or exact countdown deadline fires.
     // Poll only when a focused fullscreen target lacks a working location hook or uses title matching.
     if fg_hook_active {
-        if has_enabled_fullscreen_target(&cfg.fullscreen)
+        if has_fs_target
             && active_rule_restores_on_alt_tab.is_none()
             && !pending
             && !auto_active
@@ -1255,6 +1350,7 @@ fn focus_poll_interval(
     active_rule_restores_on_alt_tab: Option<bool>,
     pending: bool,
     auto_active: bool,
+    has_fs_target: bool,
     location_poll_needed: bool,
 ) -> Option<Duration> {
     focus_poll_interval_inner(
@@ -1262,6 +1358,7 @@ fn focus_poll_interval(
         active_rule_restores_on_alt_tab,
         pending,
         auto_active,
+        has_fs_target,
         FG_HOOK_ACTIVE.load(Ordering::Relaxed),
         location_poll_needed,
     )
@@ -1271,6 +1368,7 @@ fn focus_poll_interval(
 fn effective_process_interval_inner(
     cfg: &Config,
     has_enabled_rules: bool,
+    has_title_rule: bool,
     active_handled_by_watcher: bool,
     auto_handled_by_watcher: bool,
     pending: bool,
@@ -1289,37 +1387,10 @@ fn effective_process_interval_inner(
         // Pure fullscreen automation mode: no process snapshots needed while idle.
         return None;
     }
-    let has_title_rule = cfg.rules.iter().any(|r| {
-        r.enabled
-            && r.window_title
-                .as_deref()
-                .is_some_and(|title| !title.trim().is_empty())
-    });
     if !active_present && !pending && !auto_active && !has_title_rule && fg_hook_active {
         return None;
     }
     Some(Duration::from_millis(cfg.poll_ms.max(250)))
-}
-
-fn effective_process_interval(
-    cfg: &Config,
-    has_enabled_rules: bool,
-    active_handled_by_watcher: bool,
-    auto_handled_by_watcher: bool,
-    pending: bool,
-    auto_active: bool,
-    active_present: bool,
-) -> Option<Duration> {
-    effective_process_interval_inner(
-        cfg,
-        has_enabled_rules,
-        active_handled_by_watcher,
-        auto_handled_by_watcher,
-        pending,
-        auto_active,
-        active_present,
-        FG_HOOK_ACTIVE.load(Ordering::Relaxed),
-    )
 }
 
 impl Engine {
@@ -1387,6 +1458,38 @@ impl Engine {
             && (tracked_work || self.has_fs_target || !self.enabled_rule_exes.is_empty())
     }
 
+    fn current_scan_interval(&self, cfg: &Config) -> Option<Duration> {
+        let active_handled_by_watcher = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.proc_handle.is_some() && !a.needs_window_scan());
+        let auto_handled_by_watcher = self
+            .auto
+            .as_ref()
+            .is_some_and(|au| au.proc_handle.is_some());
+        let fg_hook_active = FG_HOOK_ACTIVE.load(Ordering::Relaxed);
+        if self.active.is_none()
+            && self.pending.is_none()
+            && self.auto.is_none()
+            && !self.has_title_rule
+            && fg_hook_active
+        {
+            None
+        } else {
+            effective_process_interval_inner(
+                cfg,
+                !self.enabled_rule_exes.is_empty(),
+                self.has_title_rule,
+                active_handled_by_watcher,
+                auto_handled_by_watcher,
+                self.pending.is_some(),
+                self.auto.is_some(),
+                self.active.is_some(),
+                fg_hook_active,
+            )
+        }
+    }
+
     fn focus_rule_state(&self) -> Option<bool> {
         if let Some(active) = &self.active {
             return Some(
@@ -1429,7 +1532,11 @@ impl Engine {
         }
         if let Some(au) = &self.auto {
             if let Some(retry_at) = au.restore_retry_at {
-                consider(retry_at);
+                if !au.manually_reverted
+                    && (!cfg.fullscreen.enabled || cfg.fullscreen.restore_on_alt_tab)
+                {
+                    consider(retry_at);
+                }
             } else if !au.manually_reverted
                 && cfg.fullscreen.restore_on_alt_tab
                 && RESTORE_RETRY_DELAYS
@@ -1460,7 +1567,7 @@ impl Engine {
                             consider(until);
                         }
                     }
-                } else if !a.entered && a.focus_state {
+                } else if !a.entered && a.focus_state && a.apply_failures < MAX_APPLY_FAILURES {
                     consider(a.focus_since + alt_tab_delay);
                 }
             }
@@ -1488,9 +1595,11 @@ impl Engine {
                 let alt_tab_toggled_on = !a.rule.restore_on_alt_tab && updated.restore_on_alt_tab;
                 let alt_tab_toggled_off = a.rule.restore_on_alt_tab && !updated.restore_on_alt_tab;
                 a.rule = updated;
+                a.apply_failures = 0;
                 if window_changed {
                     a.applies = 0;
                     a.last_window_attempt = None;
+                    a.last_enforce_check = None;
                     a.window_rule_failed = false;
                 }
                 if alt_tab_toggled_on {
@@ -1528,6 +1637,7 @@ impl Engine {
                         a.since = Instant::now();
                         a.applies = 0;
                         a.last_window_attempt = None;
+                        a.last_enforce_check = None;
                         set_status(
                             &self.sh,
                             if a.entered {
@@ -1552,6 +1662,7 @@ impl Engine {
                     a.since = Instant::now();
                     a.applies = 0;
                     a.last_window_attempt = None;
+                    a.last_enforce_check = None;
                     set_status(
                         &self.sh,
                         if a.entered {
@@ -1619,6 +1730,10 @@ impl Engine {
                 "fullscreen automation rule excluded or disabled - restoring layout",
             );
             self.leave_auto(LeaveAutoMode::Ended);
+        } else if let Some(au) = self.auto.as_mut() {
+            if cfg.fullscreen.enabled && !cfg.fullscreen.restore_on_alt_tab {
+                au.restore_retry_at = None;
+            }
         }
     }
 
@@ -1630,6 +1745,10 @@ impl Engine {
             self.observed_cfg_rev = g.wake_revision;
             if g.config_saved_revision != self.observed_saved_rev {
                 old_hotkey = Some(self.cfg.restore_hotkey.clone());
+                if self.cfg.instant_replay.mode != g.cfg.instant_replay.mode {
+                    self.ir_active = None;
+                    self.last_ir_poll = None;
+                }
                 self.cfg = Arc::clone(&g.cfg);
                 self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
                 self.has_fs_target = has_enabled_fullscreen_target(&self.cfg.fullscreen);
@@ -1691,6 +1810,10 @@ impl Engine {
         g.cfg = Arc::clone(&arc_reloaded);
         g.config_saved_revision = g.config_saved_revision.wrapping_add(1);
         let hotkey_changed = self.cfg.restore_hotkey != arc_reloaded.restore_hotkey;
+        if self.cfg.instant_replay.mode != arc_reloaded.instant_replay.mode {
+            self.ir_active = None;
+            self.last_ir_poll = None;
+        }
         self.cfg = arc_reloaded;
         self.enabled_rule_exes = build_enabled_rule_exes(&self.cfg);
         self.has_fs_target = has_enabled_fullscreen_target(&self.cfg.fullscreen);
@@ -2138,6 +2261,7 @@ impl Engine {
                 {
                     self.stale_revert = !restore_succeeded(revert(&sh));
                 } else {
+                    let _seq = lock_display_seq();
                     log(&sh, "no saved layout - switching all monitors on");
                     match display::enable_all() {
                         Ok(()) => log(&sh, "all monitors on"),
@@ -2478,6 +2602,8 @@ impl Engine {
             && !r.surround_enabled()
             && !self.stale_revert
             && has_unexpired_revert()
+            && display::capture()
+                .is_ok_and(|current| layout_matches_rule_for_recovery(r, &cfg.profiles, &current))
         {
             entered = true;
             log(
@@ -2523,6 +2649,7 @@ impl Engine {
             since: Instant::now(),
             applies: 0,
             last_window_attempt: None,
+            last_enforce_check: None,
             entered,
             manually_reverted,
             window_rule_failed: false,
@@ -2532,6 +2659,7 @@ impl Engine {
             launch_grace_until,
             restore_failures: 0,
             restore_retry_at: None,
+            apply_failures: 0,
         });
     }
 
@@ -2666,31 +2794,38 @@ impl Engine {
         }
 
         if let Some(mut a) = self.active.take() {
-            let same_instance_alive = a.proc_handle.as_ref().map_or_else(
+            let (same_instance_alive, pre_scanned_pids) = a.proc_handle.as_ref().map_or_else(
                 || {
-                    pid_is_alive_with_exe_ascii(
-                        a.pid,
-                        Some(&a.exe_utf16_lower),
-                        a.exe_utf16_is_ascii,
-                    )
+                    if a.pid == 0 {
+                        (false, Some(Vec::new()))
+                    } else if let Some(p) = OwnedProcess::open(a.pid) {
+                        (p.is_alive(), None)
+                    } else {
+                        let (alive, others) = check_pid_and_find_replacements(
+                            a.pid,
+                            &a.exe_utf16_lower,
+                            a.exe_utf16_is_ascii,
+                        );
+                        (alive, Some(others))
+                    }
                 },
-                OwnedProcess::is_alive,
+                |p| (p.is_alive(), None),
             );
             if !same_instance_alive {
-                let replacement =
-                    find_pids_for_exe_utf16(&a.exe_utf16_lower, a.exe_utf16_is_ascii, a.pid)
-                        .ok()
-                        .and_then(|pids| {
-                            pids.into_iter().find(|&pid| {
-                                sys::process_matches_rule(
-                                    pid,
-                                    &a.exe,
-                                    &a.exe,
-                                    a.rule.exe_path.as_deref(),
-                                    a.rule.window_title.as_deref(),
-                                )
-                            })
-                        });
+                let candidate_pids = pre_scanned_pids.or_else(|| {
+                    find_pids_for_exe_utf16(&a.exe_utf16_lower, a.exe_utf16_is_ascii, a.pid).ok()
+                });
+                let replacement = candidate_pids.and_then(|pids| {
+                    pids.into_iter().find(|&pid| {
+                        sys::process_matches_rule(
+                            pid,
+                            &a.exe,
+                            &a.exe,
+                            a.rule.exe_path.as_deref(),
+                            a.rule.window_title.as_deref(),
+                        )
+                    })
+                });
                 if let Some(new_pid) = replacement {
                     log(&sh, format!("{} switched to pid {new_pid}", a.exe));
                     a.pid = new_pid;
@@ -2699,6 +2834,7 @@ impl Engine {
                     a.applies = 0;
                     a.window_rule_failed = false;
                     a.last_window_attempt = None;
+                    a.last_enforce_check = None;
                     self.active = Some(a);
                     return;
                 }
@@ -2736,47 +2872,58 @@ impl Engine {
                     let enforce_window_open =
                         w.enforce_for_s > 0 && ready && a.since.elapsed() <= enforce_deadline;
                     let enforce_check_due = enforce_window_open
-                        && a.last_window_attempt
+                        && a.last_enforce_check
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
                     let enforcing =
                         enforce_check_due && !window::is_window_positioned(a.pid, &a.rule);
                     if enforce_check_due && !enforcing {
-                        a.last_window_attempt = Some(Instant::now());
+                        a.last_enforce_check = Some(Instant::now());
                     }
                     let initial_due = a.applies < 2
                         && ready
                         && a.last_window_attempt
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     if initial_due || enforcing {
-                        a.last_window_attempt = Some(Instant::now());
-                        let mut candidate_pids = vec![a.pid];
-                        if let Ok(other_pids) =
-                            find_pids_for_exe_utf16(&a.exe_utf16_lower, a.exe_utf16_is_ascii, a.pid)
-                        {
-                            for pid in other_pids {
-                                if sys::process_matches_rule(
-                                    pid,
-                                    &a.exe,
-                                    &a.exe,
-                                    a.rule.exe_path.as_deref(),
-                                    a.rule.window_title.as_deref(),
-                                ) {
-                                    candidate_pids.push(pid);
-                                }
-                            }
+                        let attempt_now = Instant::now();
+                        if initial_due {
+                            a.last_window_attempt = Some(attempt_now);
+                        }
+                        if enforce_check_due {
+                            a.last_enforce_check = Some(attempt_now);
                         }
                         let mut applied_pid = None;
                         let mut apply_err = None;
-                        for pid in candidate_pids {
-                            match window::apply_rule(pid, &a.rule) {
-                                Ok(true) => {
-                                    applied_pid = Some(pid);
-                                    break;
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    apply_err = Some(e);
-                                    break;
+                        match window::apply_rule(a.pid, &a.rule) {
+                            Ok(true) => applied_pid = Some(a.pid),
+                            Err(e) => apply_err = Some(e),
+                            Ok(false) => {
+                                if let Ok(other_pids) = find_pids_for_exe_utf16(
+                                    &a.exe_utf16_lower,
+                                    a.exe_utf16_is_ascii,
+                                    a.pid,
+                                ) {
+                                    for pid in other_pids {
+                                        if !sys::process_matches_rule(
+                                            pid,
+                                            &a.exe,
+                                            &a.exe,
+                                            a.rule.exe_path.as_deref(),
+                                            a.rule.window_title.as_deref(),
+                                        ) {
+                                            continue;
+                                        }
+                                        match window::apply_rule(pid, &a.rule) {
+                                            Ok(true) => {
+                                                applied_pid = Some(pid);
+                                                break;
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                apply_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2818,24 +2965,32 @@ impl Engine {
                 self.cand = None;
                 set_status(&sh, "idle");
             } else {
-                let same_instance_alive = au.proc_handle.as_ref().map_or_else(
+                let (same_instance_alive, pre_scanned_pids) = au.proc_handle.as_ref().map_or_else(
                     || {
-                        pid_is_alive_with_exe_ascii(
-                            au.pid,
-                            Some(&au.exe_utf16_lower),
-                            au.exe_utf16_is_ascii,
-                        )
+                        if au.pid == 0 {
+                            (false, Some(Vec::new()))
+                        } else if let Some(p) = OwnedProcess::open(au.pid) {
+                            (p.is_alive(), None)
+                        } else {
+                            let (alive, others) = check_pid_and_find_replacements(
+                                au.pid,
+                                &au.exe_utf16_lower,
+                                au.exe_utf16_is_ascii,
+                            );
+                            (alive, Some(others))
+                        }
                     },
-                    OwnedProcess::is_alive,
+                    |p| (p.is_alive(), None),
                 );
                 if !same_instance_alive {
-                    let replacement =
+                    let candidate_pids = pre_scanned_pids.or_else(|| {
                         find_pids_for_exe_utf16(&au.exe_utf16_lower, au.exe_utf16_is_ascii, au.pid)
                             .ok()
-                            .and_then(|pids| {
-                                pids.into_iter()
-                                    .find(|&pid| window::capture_window_rect(pid).is_some())
-                            });
+                    });
+                    let replacement = candidate_pids.and_then(|pids| {
+                        pids.into_iter()
+                            .find(|&pid| window::capture_window_rect(pid).is_some())
+                    });
                     if let Some(new_pid) = replacement {
                         au.pid = new_pid;
                         au.proc_handle = OwnedProcess::open(new_pid);
@@ -2857,22 +3012,18 @@ impl Engine {
             }
         }
 
-        if let Some(p) = self.pending.clone() {
-            match find_process_for_rule(&p.rule) {
-                Ok(Some(pid)) => {
-                    self.start(&p.rule, pid, cfg);
-                    return;
+        let pending_rule = self.pending.as_ref().map(|p| p.rule.clone());
+        match find_pending_or_rule_in_snapshot(
+            pending_rule.as_ref(),
+            &cfg.rules,
+            &self.enabled_rule_exes,
+        ) {
+            Ok(Some(IdleScanMatch::Pending(pid))) => {
+                if let Some(rule) = pending_rule.as_ref() {
+                    self.start(rule, pid, cfg);
                 }
-                Ok(None) => {}
-                Err(e) => log(&sh, format!("process list failed: {e:#}")),
             }
-        }
-
-        if self.enabled_rule_exes.is_empty() {
-            return;
-        }
-        match find_matching_rule_in_snapshot(&cfg.rules, &self.enabled_rule_exes) {
-            Ok(Some((rule_idx, pid))) => {
+            Ok(Some(IdleScanMatch::Rule(rule_idx, pid))) => {
                 if let Some(r) = cfg.rules.get(rule_idx) {
                     self.start(r, pid, cfg);
                 }
@@ -2966,11 +3117,25 @@ impl Engine {
                                 a.since = Instant::now();
                                 a.applies = 0;
                                 a.last_window_attempt = None;
+                                a.last_enforce_check = None;
                                 a.restore_failures = 0;
                                 a.restore_retry_at = None;
+                                a.apply_failures = 0;
                                 set_status(&sh, format!("game running: {}", a.exe));
                             } else {
-                                a.focus_since = Instant::now() + Duration::from_secs(5);
+                                a.apply_failures = a.apply_failures.saturating_add(1);
+                                if a.apply_failures >= MAX_APPLY_FAILURES {
+                                    log(
+                                        &sh,
+                                        format!(
+                                            "display switch for {} failed {} times; pausing retries until config changes",
+                                            a.exe, a.apply_failures
+                                        ),
+                                    );
+                                    set_status(&sh, format!("{} (display switch failed)", a.exe));
+                                } else {
+                                    a.focus_since = Instant::now() + Duration::from_secs(5);
+                                }
                             }
                         }
                         None => {}
@@ -3054,6 +3219,9 @@ impl Engine {
                     };
                     if !same_exe && self.is_ignored_overlay(cfg, hwnd, fpid) {
                         au.away_since = None;
+                        if au.restore_retry_at.is_some_and(|t| t <= now) {
+                            au.restore_retry_at = Some(now + Duration::from_secs(5));
+                        }
                         self.auto = Some(au);
                         return fg;
                     }
@@ -3227,6 +3395,8 @@ impl Engine {
         match display::isolate(&keep) {
             Ok(()) => {
                 bump_restore_generation();
+                self.pending_exit_restore = None;
+                self.missing_retry_monitors = None;
                 set_status(&sh, format!("fullscreen: {}", c.exe));
                 let proc_handle = OwnedProcess::open(c.pid);
                 self.auto = Some(AutoIso {
@@ -3319,33 +3489,7 @@ impl Engine {
                     }
                 }
 
-                let active_handled_by_watcher = self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.proc_handle.is_some() && !a.needs_window_scan());
-                let auto_handled_by_watcher = self
-                    .auto
-                    .as_ref()
-                    .is_some_and(|au| au.proc_handle.is_some());
-                let fg_hook_active = FG_HOOK_ACTIVE.load(Ordering::Relaxed);
-                let scan_interval = if self.active.is_none()
-                    && self.pending.is_none()
-                    && self.auto.is_none()
-                    && !self.has_title_rule
-                    && fg_hook_active
-                {
-                    None
-                } else {
-                    effective_process_interval(
-                        &cfg,
-                        !self.enabled_rule_exes.is_empty(),
-                        active_handled_by_watcher,
-                        auto_handled_by_watcher,
-                        self.pending.is_some(),
-                        self.auto.is_some(),
-                        self.active.is_some(),
-                    )
-                };
+                let scan_interval = self.current_scan_interval(&cfg);
                 let scan_elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
                 let window_scan_due = self
                     .active
@@ -3419,6 +3563,7 @@ impl Engine {
                     focus_rule_state,
                     self.pending.is_some(),
                     self.auto.is_some(),
+                    self.has_fs_target,
                 );
                 let ir_fg_needed =
                     cfg.instant_replay.enabled && !cfg.instant_replay.apps.is_empty();
@@ -3439,6 +3584,7 @@ impl Engine {
                     focus_rule_state,
                     self.pending.is_some(),
                     self.auto.is_some(),
+                    self.has_fs_target,
                     location_poll_needed,
                 );
                 let countdown_due = self
@@ -3471,32 +3617,7 @@ impl Engine {
                     });
                 };
 
-                let active_handled_after = self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.proc_handle.is_some() && !a.needs_window_scan());
-                let auto_handled_after = self
-                    .auto
-                    .as_ref()
-                    .is_some_and(|au| au.proc_handle.is_some());
-                let wait_interval = if self.active.is_none()
-                    && self.pending.is_none()
-                    && self.auto.is_none()
-                    && !self.has_title_rule
-                    && FG_HOOK_ACTIVE.load(Ordering::Relaxed)
-                {
-                    None
-                } else {
-                    effective_process_interval(
-                        &cfg,
-                        !self.enabled_rule_exes.is_empty(),
-                        active_handled_after,
-                        auto_handled_after,
-                        self.pending.is_some(),
-                        self.auto.is_some(),
-                        self.active.is_some(),
-                    )
-                };
+                let wait_interval = self.current_scan_interval(&cfg);
                 if let Some(interval) = wait_interval {
                     let elapsed = self.last_scan.map(|t| t.elapsed()).unwrap_or_default();
                     consider_wait(interval.saturating_sub(elapsed));
@@ -3531,6 +3652,7 @@ impl Engine {
                     self.focus_rule_state(),
                     self.pending.is_some(),
                     self.auto.is_some(),
+                    self.has_fs_target,
                     location_poll_after,
                 ) {
                     consider_wait(f_interval.saturating_sub(self.last_fg.elapsed()));

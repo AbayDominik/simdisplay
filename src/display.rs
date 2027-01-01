@@ -4,7 +4,8 @@ use crate::layout;
 pub use crate::layout::{MonitorState, Profile};
 use anyhow::{anyhow, bail, Context, Result};
 use std::mem::{size_of, zeroed};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static DISPLAY_OP_LOCK: Mutex<()> = Mutex::new(());
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -277,12 +278,28 @@ fn active_target_size(
         })
 }
 
-/// Hz is high enough AND the signal really is w x h (not a scaled native timing).
-fn target_is_exact(m: &Active, min_hz: f64, w: u32, h: u32) -> bool {
+fn exact_target_rate(t: &MonitorState, hz: u32) -> Option<(u32, u32)> {
+    match t.refresh_exact {
+        Some((num, den)) if num > 0 && den > 0 => Some((num, den)),
+        _ if hz > 0 => Some((hz, 1)),
+        _ => None,
+    }
+}
+
+fn rate_matches(actual_hz: f64, target_f: f64, has_exact: bool) -> bool {
+    if has_exact {
+        (actual_hz - target_f).abs() <= HZ_TOLERANCE
+    } else {
+        actual_hz >= target_f - HZ_TOLERANCE
+    }
+}
+
+/// Hz matches target AND the signal really is w x h (not a scaled native timing).
+fn target_is_exact(m: &Active, target_f: f64, has_exact: bool, w: u32, h: u32) -> bool {
     let Ok((p, md)) = query_paths() else {
         return false;
     };
-    active_target_hz(&p, &md, m.target_adapter, m.target_id) >= min_hz
+    rate_matches(active_target_hz(&p, &md, m.target_adapter, m.target_id), target_f, has_exact)
         && active_target_size(&p, &md, m.target_adapter, m.target_id)
             .is_none_or(|(aw, ah)| mode_dimensions_match(aw, ah, w, h))
 }
@@ -345,16 +362,15 @@ struct ExactDriverTarget {
 /// Finds a driver-provided timing at exactly w x h whose refresh is within 0.01 Hz of
 /// `target_hz`. Never returns a timing from a different resolution (that is what made
 /// 1080p get sent as a 1440p signal and GPU-upscaled).
-fn find_driver_target_in_all(
+fn find_driver_target_for_rate_in_all(
     paths: &[DISPLAYCONFIG_PATH_INFO],
     modes: &[DISPLAYCONFIG_MODE_INFO],
     target_adapter: LUID,
     target_id: u32,
     w: u32,
     h: u32,
-    target_hz: u32,
+    target_f: f64,
 ) -> Option<ExactDriverTarget> {
-    let target_f = f64::from(target_hz);
     let mut best: Option<(ExactDriverTarget, f64)> = None;
 
     for p in paths {
@@ -394,6 +410,37 @@ fn find_driver_target_in_all(
     best.map(|(c, _)| c)
 }
 
+fn find_driver_target_in_all(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    target_adapter: LUID,
+    target_id: u32,
+    w: u32,
+    h: u32,
+    target_hz: u32,
+) -> Option<ExactDriverTarget> {
+    find_driver_target_for_rate_in_all(
+        paths,
+        modes,
+        target_adapter,
+        target_id,
+        w,
+        h,
+        f64::from(target_hz),
+    )
+}
+
+fn find_driver_target_for_rate(
+    target_adapter: LUID,
+    target_id: u32,
+    w: u32,
+    h: u32,
+    target_f: f64,
+) -> Option<ExactDriverTarget> {
+    let (paths, modes) = query_all_paths().ok()?;
+    find_driver_target_for_rate_in_all(&paths, &modes, target_adapter, target_id, w, h, target_f)
+}
+
 fn find_driver_target_for_hz(
     target_adapter: LUID,
     target_id: u32,
@@ -401,13 +448,57 @@ fn find_driver_target_for_hz(
     h: u32,
     target_hz: u32,
 ) -> Option<ExactDriverTarget> {
-    let (paths, modes) = query_all_paths().ok()?;
-    find_driver_target_in_all(&paths, &modes, target_adapter, target_id, w, h, target_hz)
+    find_driver_target_for_rate(target_adapter, target_id, w, h, f64::from(target_hz))
 }
 
 /// Tries to get the monitor onto (about) `hz` while keeping the signal at its real
 /// resolution. Returns true if the monitor is on an acceptable timing afterwards.
 type RefreshCache = std::collections::HashMap<(String, u32, u32), Vec<u32>>;
+
+struct RefreshCacheEntry {
+    gdi: String,
+    w: u32,
+    h: u32,
+    rates: Vec<u32>,
+}
+
+static REFRESH_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+static REFRESH_CACHE: OnceLock<Mutex<(u64, Vec<RefreshCacheEntry>)>> = OnceLock::new();
+
+pub fn invalidate_refresh_cache() {
+    REFRESH_CACHE_GEN.fetch_add(1, Ordering::Release);
+}
+
+fn supported_refresh_cached(gdi: &str, w: u32, h: u32) -> Vec<u32> {
+    let cache_gen = REFRESH_CACHE_GEN.load(Ordering::Acquire);
+    let cache = REFRESH_CACHE.get_or_init(|| Mutex::new((cache_gen, Vec::new())));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != cache_gen {
+            guard.1.clear();
+            guard.0 = cache_gen;
+        } else if let Some(entry) = guard.1.iter().find(|e| e.w == w && e.h == h && e.gdi == gdi) {
+            return entry.rates.clone();
+        }
+    }
+    let rates = supported_refresh(gdi, w, h);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != cache_gen {
+        guard.1.clear();
+        guard.0 = cache_gen;
+    }
+    if let Some(entry) = guard.1.iter_mut().find(|e| e.w == w && e.h == h && e.gdi == gdi) {
+        entry.rates.clone_from(&rates);
+    } else {
+        guard.1.push(RefreshCacheEntry {
+            gdi: gdi.to_string(),
+            w,
+            h,
+            rates: rates.clone(),
+        });
+    }
+    rates
+}
 
 fn cached_supported_refresh<'a>(
     cache: &'a mut RefreshCache,
@@ -417,7 +508,7 @@ fn cached_supported_refresh<'a>(
 ) -> &'a [u32] {
     cache
         .entry((gdi.to_string(), w, h))
-        .or_insert_with(|| supported_refresh(gdi, w, h))
+        .or_insert_with(|| supported_refresh_cached(gdi, w, h))
 }
 
 fn force_exact_rate(
@@ -426,17 +517,24 @@ fn force_exact_rate(
     hz: u32,
     refresh_cache: &mut RefreshCache,
 ) -> bool {
-    if hz == 0 {
+    let Some((num, den)) = exact_target_rate(t, hz) else {
         return true;
-    }
-    let min_hz = f64::from(hz) - HZ_TOLERANCE;
-    if target_is_exact(m, min_hz, t.width, t.height) {
+    };
+    let target_f = rational_hz(num, den);
+    let has_exact = t.refresh_exact.is_some_and(|(n, d)| n > 0 && d > 0);
+    let approx_hz = target_f.round() as u32;
+    let hz_label = if has_exact {
+        format!("{target_f:.2}")
+    } else {
+        approx_hz.to_string()
+    };
+    if target_is_exact(m, target_f, has_exact, t.width, t.height) {
         return true;
     }
     let supported = cached_supported_refresh(refresh_cache, &m.gdi, t.width, t.height);
-    if !supported.iter().any(|&r| r.abs_diff(hz) <= 1) {
+    if !supported.iter().any(|&r| r.abs_diff(approx_hz) <= 1) {
         eprintln!(
-            "{}x{} @ {hz} Hz is not offered by {}, not forcing an exact rate",
+            "{}x{} @ {hz_label} Hz is not offered by {}, not forcing an exact rate",
             t.width, t.height, t.name
         );
         return false;
@@ -447,7 +545,7 @@ fn force_exact_rate(
 
     let mut candidates: Vec<DISPLAYCONFIG_TARGET_MODE> = Vec::new();
     if let Some(dt) =
-        find_driver_target_for_hz(m.target_adapter, m.target_id, t.width, t.height, hz)
+        find_driver_target_for_rate(m.target_adapter, m.target_id, t.width, t.height, target_f)
     {
         candidates.push(dt.target_mode);
     }
@@ -459,7 +557,7 @@ fn force_exact_rate(
         .filter(|x| x.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
         .map(|x| unsafe { x.Anonymous.targetMode });
     if let Some(c) = cur_tm {
-        candidates.push(synth_target_mode(c, hz, 1));
+        candidates.push(synth_target_mode(c, num, den));
     }
 
     let virt = sdc_virtual_flags(&base_paths);
@@ -483,14 +581,14 @@ fn force_exact_rate(
                 continue;
             }
             let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
-            eprintln!("SDC rc={r} ({hz} Hz on {})", t.name);
-            if r == 0 && target_is_exact(m, min_hz, t.width, t.height) {
+            eprintln!("SDC rc={r} ({hz_label} Hz on {})", t.name);
+            if r == 0 && target_is_exact(m, target_f, has_exact, t.width, t.height) {
                 return true;
             }
         }
     }
     eprintln!(
-        "driver wouldn't take exact {hz} Hz at {}x{} on {} (staying on its own timing)",
+        "driver wouldn't take exact {hz_label} Hz at {}x{} on {} (staying on its own timing)",
         t.width, t.height, t.name
     );
     false
@@ -526,21 +624,42 @@ fn force_exact_rates_batched(
     plan: &[(&Active, &MonitorState, bool, u32)],
     refresh_cache: &mut RefreshCache,
 ) {
+    struct RetimeItem<'a> {
+        active: &'a Active,
+        target: &'a MonitorState,
+        hz: u32,
+        num: u32,
+        den: u32,
+        target_f: f64,
+        has_exact: bool,
+    }
+
     let Ok((base_paths, base_modes)) = query_paths() else {
         return;
     };
-    let mut needing: Vec<(&Active, &MonitorState, u32, f64)> = Vec::new();
+    let mut needing: Vec<RetimeItem<'_>> = Vec::new();
     for &(m, t, _, hz) in plan {
-        if hz == 0 {
+        let Some((num, den)) = exact_target_rate(t, hz) else {
             continue;
-        }
-        let min_hz = f64::from(hz) - HZ_TOLERANCE;
-        let already_exact =
-            active_target_hz(&base_paths, &base_modes, m.target_adapter, m.target_id) >= min_hz
-                && active_target_size(&base_paths, &base_modes, m.target_adapter, m.target_id)
-                    .is_some_and(|(w, h)| mode_dimensions_match(w, h, t.width, t.height));
+        };
+        let target_f = rational_hz(num, den);
+        let has_exact = t.refresh_exact.is_some_and(|(n, d)| n > 0 && d > 0);
+        let already_exact = rate_matches(
+            active_target_hz(&base_paths, &base_modes, m.target_adapter, m.target_id),
+            target_f,
+            has_exact,
+        ) && active_target_size(&base_paths, &base_modes, m.target_adapter, m.target_id)
+            .is_some_and(|(w, h)| mode_dimensions_match(w, h, t.width, t.height));
         if !already_exact {
-            needing.push((m, t, hz, min_hz));
+            needing.push(RetimeItem {
+                active: m,
+                target: t,
+                hz,
+                num,
+                den,
+                target_f,
+                has_exact,
+            });
         }
     }
     if needing.is_empty() {
@@ -548,28 +667,41 @@ fn force_exact_rates_batched(
     }
 
     let all_cached = query_all_paths().ok();
-    let mut batched_modes: Vec<(&Active, &MonitorState, u32, f64, DISPLAYCONFIG_TARGET_MODE)> =
-        Vec::new();
-    for &(m, t, hz, min_hz) in &needing {
-        let supported = cached_supported_refresh(refresh_cache, &m.gdi, t.width, t.height);
-        if !supported.iter().any(|&r| r.abs_diff(hz) <= 1) {
+    let mut batched_modes: Vec<(&Active, DISPLAYCONFIG_TARGET_MODE)> = Vec::new();
+    for item in &needing {
+        let approx_hz = item.target_f.round() as u32;
+        let supported = cached_supported_refresh(
+            refresh_cache,
+            &item.active.gdi,
+            item.target.width,
+            item.target.height,
+        );
+        if !supported.iter().any(|&r| r.abs_diff(approx_hz) <= 1) {
             continue;
         }
         let driver_tm = all_cached.as_ref().and_then(|(ap, am)| {
-            find_driver_target_in_all(ap, am, m.target_adapter, m.target_id, t.width, t.height, hz)
-                .map(|dt| dt.target_mode)
+            find_driver_target_for_rate_in_all(
+                ap,
+                am,
+                item.active.target_adapter,
+                item.active.target_id,
+                item.target.width,
+                item.target.height,
+                item.target_f,
+            )
+            .map(|dt| dt.target_mode)
         });
         let tm = driver_tm.or_else(|| {
             base_paths
                 .iter()
-                .find(|p| same_target(p, m.target_adapter, m.target_id))
+                .find(|p| same_target(p, item.active.target_adapter, item.active.target_id))
                 .and_then(target_mode_index)
                 .and_then(|i| base_modes.get(i))
                 .filter(|x| x.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
-                .map(|x| synth_target_mode(unsafe { x.Anonymous.targetMode }, hz, 1))
+                .map(|x| synth_target_mode(unsafe { x.Anonymous.targetMode }, item.num, item.den))
         });
         if let Some(tm) = tm {
-            batched_modes.push((m, t, hz, min_hz, tm));
+            batched_modes.push((item.active, tm));
         }
     }
 
@@ -586,7 +718,7 @@ fn force_exact_rates_batched(
             let mut paths = base_paths.clone();
             let mut modes = base_modes.clone();
             let mut touched_any = false;
-            for &(m, _, _, _, tm) in &batched_modes {
+            for &(m, tm) in &batched_modes {
                 touched_any |= apply_target_mode_to_paths(
                     &mut paths,
                     &mut modes,
@@ -601,19 +733,25 @@ fn force_exact_rates_batched(
             let r = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
             if r == 0 {
                 if let Ok((live_p, live_m)) = query_paths() {
-                    for (idx, &(m, t, _, min_hz)) in needing.iter().enumerate() {
-                        settled[idx] =
-                            active_target_hz(&live_p, &live_m, m.target_adapter, m.target_id)
-                                >= min_hz
-                                && active_target_size(
-                                    &live_p,
-                                    &live_m,
-                                    m.target_adapter,
-                                    m.target_id,
-                                )
-                                .is_some_and(|(w, h)| {
-                                    mode_dimensions_match(w, h, t.width, t.height)
-                                });
+                    for (idx, item) in needing.iter().enumerate() {
+                        settled[idx] = rate_matches(
+                            active_target_hz(
+                                &live_p,
+                                &live_m,
+                                item.active.target_adapter,
+                                item.active.target_id,
+                            ),
+                            item.target_f,
+                            item.has_exact,
+                        ) && active_target_size(
+                            &live_p,
+                            &live_m,
+                            item.active.target_adapter,
+                            item.active.target_id,
+                        )
+                        .is_some_and(|(w, h)| {
+                            mode_dimensions_match(w, h, item.target.width, item.target.height)
+                        });
                     }
                     if settled.iter().all(|&ok| ok) {
                         return;
@@ -624,9 +762,9 @@ fn force_exact_rates_batched(
     }
 
     // Fallback per monitor only for displays that still haven't settled.
-    for (idx, &(m, t, hz, _)) in needing.iter().enumerate() {
+    for (idx, item) in needing.iter().enumerate() {
         if !settled[idx] {
-            force_exact_rate(m, t, hz, refresh_cache);
+            force_exact_rate(item.active, item.target, item.hz, refresh_cache);
         }
     }
 }
@@ -972,16 +1110,20 @@ where
     F: FnMut(&[Active]) -> bool,
 {
     let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 25u64;
     loop {
         if let Ok(active) = enumerate() {
             if predicate(&active) {
                 return;
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return;
         }
-        thread::sleep(Duration::from_millis(25));
+        let wait = Duration::from_millis(sleep_ms).min(deadline.saturating_duration_since(now));
+        thread::sleep(wait);
+        sleep_ms = (sleep_ms * 2).min(100);
     }
 }
 
@@ -1133,6 +1275,103 @@ fn commit_mode_plan(
     Ok(())
 }
 
+fn target_name_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String)> {
+    unsafe {
+        let mut t: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
+        t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        t.header.adapterId = p.targetInfo.adapterId;
+        t.header.id = p.targetInfo.id;
+        if DisplayConfigGetDeviceInfo(&mut t as *mut _ as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+            != 0
+        {
+            return None;
+        }
+        Some((
+            from_wide(&t.monitorDevicePath),
+            from_wide(&t.monitorFriendlyDeviceName),
+        ))
+    }
+}
+
+/// Check physically connected (available) inactive targets against missing wanted monitors.
+/// Returns `Ok(true)` if missing monitors might wake via `enable_all_unlocked()`, `Ok(false)` if
+/// none are connected, or `Err(...)` (when `strict`) identifying the first disconnected monitor.
+fn check_missing_targets_connected(
+    active: &[Active],
+    wanted: &[MonitorState],
+    resolved: &[Option<usize>],
+    strict: bool,
+) -> Result<bool> {
+    let Ok((paths, _)) = query_all_paths() else {
+        return Ok(true);
+    };
+    let mut active_targets = std::collections::HashSet::with_capacity(active.len());
+    for slot in resolved.iter().flatten() {
+        let m = &active[*slot];
+        active_targets.insert((m.target_adapter.LowPart, m.target_adapter.HighPart, m.target_id));
+    }
+    let mut seen_targets = std::collections::HashSet::new();
+    let mut available: Vec<(String, String)> = Vec::new();
+    let mut had_unreadable = false;
+    for p in &paths {
+        if !p.targetInfo.targetAvailable.as_bool() {
+            continue;
+        }
+        let key = (
+            p.targetInfo.adapterId.LowPart,
+            p.targetInfo.adapterId.HighPart,
+            p.targetInfo.id,
+        );
+        if active_targets.contains(&key) || !seen_targets.insert(key) {
+            continue;
+        }
+        if let Some(names) = target_name_for(p) {
+            available.push(names);
+        } else {
+            had_unreadable = true;
+        }
+    }
+    let mut used = vec![false; available.len()];
+    let mut any_match = false;
+    for (t, slot) in wanted.iter().zip(resolved.iter()) {
+        if slot.is_some() {
+            continue;
+        }
+        if t.device_path.is_empty() && t.name.is_empty() {
+            any_match = true;
+            continue;
+        }
+        let found = (!t.device_path.is_empty())
+            .then(|| {
+                available
+                    .iter()
+                    .enumerate()
+                    .find(|(i, (dp, _))| !used[*i] && dp == &t.device_path)
+                    .map(|(i, _)| i)
+            })
+            .flatten()
+            .or_else(|| {
+                (!t.name.is_empty())
+                    .then(|| {
+                        available
+                            .iter()
+                            .enumerate()
+                            .find(|(i, (_, fr))| !used[*i] && fr.eq_ignore_ascii_case(&t.name))
+                            .map(|(i, _)| i)
+                    })
+                    .flatten()
+            });
+        if let Some(i) = found {
+            used[i] = true;
+            any_match = true;
+        } else if strict && !had_unreadable {
+            bail!("monitor not connected: {} ({})", t.name, t.device_path);
+        }
+    }
+    Ok(any_match || had_unreadable)
+}
+
 fn apply_inner(
     profile: &Profile,
     ignore_missing: bool,
@@ -1146,9 +1385,9 @@ fn apply_inner(
         Some(active) => active,
         None => enumerate()?,
     };
-    if resolve_monitors(&cur, &wanted_monitors)
-        .iter()
-        .any(Option::is_none)
+    let initial_resolved = resolve_monitors(&cur, &wanted_monitors);
+    if initial_resolved.iter().any(Option::is_none)
+        && check_missing_targets_connected(&cur, &wanted_monitors, &initial_resolved, false)?
     {
         enable_all_unlocked()?;
         cur = enumerate()?;
@@ -1319,6 +1558,12 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec
     if layout::same_layout(&before, &normalized) {
         return Ok((false, Vec::new()));
     }
+    if !ignore_missing {
+        let initial_resolved = resolve_monitors(&before_active, &normalized);
+        if initial_resolved.iter().any(Option::is_none) {
+            check_missing_targets_connected(&before_active, &normalized, &initial_resolved, true)?;
+        }
+    }
     let mut refresh_cache = RefreshCache::new();
     match apply_inner(
         profile,
@@ -1329,6 +1574,7 @@ fn apply_with_mode(profile: &Profile, ignore_missing: bool) -> Result<(bool, Vec
     ) {
         Ok(missing) => Ok((true, missing)),
         Err(e) => {
+            invalidate_refresh_cache();
             if let Err(rollback) = apply_inner(
                 &Profile {
                     name: "rollback".into(),
@@ -1407,7 +1653,7 @@ pub fn max_refresh_for_monitor(m: &MonitorState) -> Result<(u32, Option<(u32, u3
         .first()
         .and_then(|&slot| slot)
         .ok_or_else(|| anyhow!("monitor not active: {} ({})", m.name, m.device_path))?;
-    let supported = supported_refresh(&active[ai].gdi, m.width, m.height);
+    let supported = supported_refresh_cached(&active[ai].gdi, m.width, m.height);
     let max_hz = supported.last().copied().ok_or_else(|| {
         anyhow!(
             "{}: {}x{} is not a supported resolution",
@@ -1517,7 +1763,7 @@ pub fn sim_triple_max_hz(name: &str, cw: u32, ch: u32, sw: u32, sh: u32) -> Resu
     for (idx, (m, slot)) in wanted_views.iter().zip(resolved.iter()).enumerate() {
         let ai =
             (*slot).ok_or_else(|| anyhow!("monitor not active: {} ({})", m.name, m.device_path))?;
-        let supported = supported_refresh(&active[ai].gdi, m.width, m.height);
+        let supported = supported_refresh_cached(&active[ai].gdi, m.width, m.height);
         let Some(&max_hz) = supported.last() else {
             bail!(
                 "{}: {}x{} is not a supported resolution",
@@ -1569,19 +1815,6 @@ pub fn primary_device_path() -> Result<String> {
     fallback.ok_or_else(|| anyhow!("no active monitors"))
 }
 
-/// Map a GDI name (\.\DISPLAY2) to the stable monitor device path.
-pub fn device_for_gdi(gdi: &str) -> Result<Option<String>> {
-    let (paths, _) = query_paths()?;
-    for (index, p) in paths.iter().enumerate() {
-        let (path_gdi, device_path, _) =
-            names_for(p).with_context(|| format!("reading active display path {index}"))?;
-        if path_gdi.eq_ignore_ascii_case(gdi) {
-            return Ok(Some(device_path));
-        }
-    }
-    Ok(None)
-}
-
 /// Saved desktop mode for the single monitor kept active while isolated.
 #[derive(Clone)]
 pub struct DesktopMode {
@@ -1621,10 +1854,6 @@ pub fn capture_desktop_mode_if_temp_in(active: &[Active], keep: &str) -> Option<
     })
 }
 
-pub fn capture_desktop_mode_if_temp(keep: &str) -> Option<DesktopMode> {
-    let active = enumerate().ok()?;
-    capture_desktop_mode_if_temp_in(&active, keep)
-}
 /// When only the isolated monitor is active, restore its saved desktop resolution (keeping side
 /// monitors off) and save that single-monitor desktop mode to the Windows display database.
 pub fn restore_isolated_desktop_mode(target: &DesktopMode) -> Result<bool> {

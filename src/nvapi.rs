@@ -1701,18 +1701,6 @@ pub fn enable_surround(
     Ok(())
 }
 
-/// Disable any active NVIDIA Surround / Mosaic grid cleanly.
-///
-/// Prefers `NvAPI_Mosaic_EnableCurrentTopo(0)` (the native Control Panel disable path,
-/// avoiding leaving non-native `1x1` Mosaic grids behind that can break NVIDIA App scaling UI),
-/// and falls back to splitting each display into a `1x1` grid (first with each monitor's saved
-/// pre-Surround native mode, then with the active Surround grid's known-valid mode).
-/// Returns `Ok(true)` if Surround was active and disabled.
-pub fn disable_surround() -> Result<bool> {
-    let nv = NvApiSession::open()?;
-    disable_surround_with(&nv)
-}
-
 fn disable_surround_with(nv: &NvApiSession) -> Result<bool> {
     let active_grids = nv.enum_grids()?;
     let has_surround = active_grids.iter().any(|g| g.display_count > 1);
@@ -1867,13 +1855,6 @@ fn disable_surround_with(nv: &NvApiSession) -> Result<bool> {
         "could not disable NVIDIA Surround ({})",
         attempt_errors.join("; ")
     )
-}
-
-/// Wait until NVAPI reports Surround inactive and Windows `QueryDisplayConfig` succeeds.
-/// Returns an error rather than allowing scaling restoration to run on an unconfirmed topology.
-pub fn wait_until_surround_inactive(timeout: std::time::Duration) -> Result<()> {
-    let nv = NvApiSession::open()?;
-    wait_until_surround_inactive_with(&nv, timeout)
 }
 
 /// Check, disable, and confirm Surround teardown using a single `NvApiSession`.

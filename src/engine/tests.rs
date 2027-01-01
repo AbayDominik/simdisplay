@@ -53,6 +53,7 @@ fn active_focus_action_transitions_correctly() {
         since: now,
         applies: 0,
         last_window_attempt: None,
+        last_enforce_check: None,
         entered: true,
         manually_reverted: false,
         window_rule_failed: false,
@@ -62,6 +63,7 @@ fn active_focus_action_transitions_correctly() {
         launch_grace_until: None,
         restore_failures: 0,
         restore_retry_at: None,
+        apply_failures: 0,
     };
     assert_eq!(
         active_focus_action(&a, false, true, now),
@@ -72,6 +74,9 @@ fn active_focus_action_transitions_correctly() {
         active_focus_action(&a, true, true, now),
         Some(ActiveFocusAction::Reapply)
     );
+    a.apply_failures = MAX_APPLY_FAILURES;
+    assert_eq!(active_focus_action(&a, true, true, now), None);
+    a.apply_failures = 0;
     a.manually_reverted = true;
     assert_eq!(active_focus_action(&a, true, true, now), None);
 
@@ -96,27 +101,37 @@ fn effective_process_interval_is_event_only_when_hook_active() {
 
     // Without foreground hook, rule detection still polls.
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, false, false, false, false, false),
+        effective_process_interval_inner(
+            &cfg, true, false, false, false, false, false, false, false
+        ),
         Some(Duration::from_millis(1000))
     );
     // With foreground hook and no title rule, idle sleeps indefinitely.
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        effective_process_interval_inner(
+            &cfg, true, false, false, false, false, false, false, true
+        ),
         None
     );
     // Active game with exit watcher and no pending window rule sleeps indefinitely.
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, true, false, false, false, true, true),
+        effective_process_interval_inner(
+            &cfg, true, false, true, false, false, false, true, true
+        ),
         None
     );
     // Auto-isolated game with exit watcher sleeps even when rules exist if hook is active.
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, true, false, true, false, true),
+        effective_process_interval_inner(
+            &cfg, true, false, false, true, false, true, false, true
+        ),
         None
     );
     // Without foreground hook, auto-isolated game still polls when rules exist.
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, true, false, true, false, false),
+        effective_process_interval_inner(
+            &cfg, true, false, false, true, false, true, false, false
+        ),
         Some(Duration::from_millis(1000))
     );
     // Blank window_title does not disable event-only idle.
@@ -127,13 +142,33 @@ fn effective_process_interval_is_event_only_when_hook_active() {
         ..Default::default()
     });
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        effective_process_interval_inner(
+            &cfg,
+            true,
+            config_has_title_rule(&cfg),
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
         None
     );
     // Non-empty window_title rule keeps process polling active.
     cfg.rules[0].window_title = Some("Session".into());
     assert_eq!(
-        effective_process_interval_inner(&cfg, true, false, false, false, false, false, true),
+        effective_process_interval_inner(
+            &cfg,
+            true,
+            config_has_title_rule(&cfg),
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
         Some(Duration::from_millis(1000))
     );
 }
@@ -152,23 +187,55 @@ fn focus_poll_interval_only_polls_when_needed() {
 
     // Hook inactive -> fallback poll.
     assert_eq!(
-        focus_poll_interval_inner(&cfg, None, false, false, false, false),
+        focus_poll_interval_inner(
+            &cfg,
+            None,
+            false,
+            false,
+            has_enabled_fullscreen_target(&cfg.fullscreen),
+            false,
+            false,
+        ),
         Some(FOCUS_POLL_INTERVAL)
     );
     // Hook active + location hook healthy (or non-game focused) -> zero polling.
     assert_eq!(
-        focus_poll_interval_inner(&cfg, None, false, false, true, false),
+        focus_poll_interval_inner(
+            &cfg,
+            None,
+            false,
+            false,
+            has_enabled_fullscreen_target(&cfg.fullscreen),
+            true,
+            false,
+        ),
         None
     );
     // Hook active + location fallback or title watch needed -> light poll.
     assert_eq!(
-        focus_poll_interval_inner(&cfg, None, false, false, true, true),
+        focus_poll_interval_inner(
+            &cfg,
+            None,
+            false,
+            false,
+            has_enabled_fullscreen_target(&cfg.fullscreen),
+            true,
+            true,
+        ),
         Some(FOCUS_POLL_INTERVAL)
     );
     // only_selected with no enabled rules/include never polls even if hook is unavailable.
     cfg.fullscreen.only_selected = true;
     assert_eq!(
-        focus_poll_interval_inner(&cfg, None, false, false, false, true),
+        focus_poll_interval_inner(
+            &cfg,
+            None,
+            false,
+            false,
+            has_enabled_fullscreen_target(&cfg.fullscreen),
+            false,
+            true,
+        ),
         None
     );
 }
@@ -292,6 +359,7 @@ fn restore_retry_backoff_and_exhaustion() {
         since: now,
         applies: 0,
         last_window_attempt: None,
+        last_enforce_check: None,
         entered: true,
         manually_reverted: false,
         window_rule_failed: false,
@@ -301,6 +369,7 @@ fn restore_retry_backoff_and_exhaustion() {
         launch_grace_until: None,
         restore_failures: 1,
         restore_retry_at: Some(now + Duration::from_secs(5)),
+        apply_failures: 0,
     };
     assert_eq!(active_focus_action(&a, false, true, now), None);
     assert_eq!(
@@ -310,4 +379,53 @@ fn restore_retry_backoff_and_exhaustion() {
     a.restore_failures = 3;
     a.restore_retry_at = None;
     assert_eq!(active_focus_action(&a, false, true, now), None);
+}
+
+#[test]
+fn recovery_layout_match_checks_rule_shape() {
+    let mon = display::MonitorState {
+        device_path: "mon-1".into(),
+        name: "DISPLAY1".into(),
+        width: 1920,
+        height: 1080,
+        refresh: 144,
+        scale: 100,
+        hdr: Some(false),
+        ..Default::default()
+    };
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "Game".into(),
+        Profile {
+            name: "Game".into(),
+            monitors: vec![mon.clone()],
+            confirmed: true,
+        },
+    );
+    let profile_rule = Rule {
+        profile: "Game".into(),
+        ..Default::default()
+    };
+    let single = std::slice::from_ref(&mon);
+    assert!(layout_matches_rule_for_recovery(&profile_rule, &profiles, single));
+    let mut wrong_hz = mon.clone();
+    wrong_hz.refresh = 60;
+    assert!(!layout_matches_rule_for_recovery(&profile_rule, &profiles, &[wrong_hz]));
+
+    let iso_rule = Rule {
+        isolate: true,
+        keep_monitor: Some("mon-1".into()),
+        ..Default::default()
+    };
+    assert!(layout_matches_rule_for_recovery(&iso_rule, &profiles, single));
+    let second = display::MonitorState {
+        device_path: "mon-2".into(),
+        ..mon.clone()
+    };
+    assert!(!layout_matches_rule_for_recovery(&iso_rule, &profiles, &[mon.clone(), second]));
+    let hdr_rule = Rule {
+        hdr: Some(true),
+        ..Default::default()
+    };
+    assert!(!layout_matches_rule_for_recovery(&hdr_rule, &profiles, &[mon]));
 }

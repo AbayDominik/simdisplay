@@ -14,6 +14,7 @@ pub struct UpdateShared {
     pub status: Option<String>,
     pub startup_checked: bool,
     pub auto_failed_version: Option<String>,
+    pub wake_requested: bool,
 }
 
 pub type UpdateHandle = Arc<(Mutex<UpdateShared>, Condvar)>;
@@ -29,6 +30,7 @@ pub fn new_update_handle() -> UpdateHandle {
             status: None,
             startup_checked: false,
             auto_failed_version: None,
+            wake_requested: false,
         }),
         Condvar::new(),
     ))
@@ -155,8 +157,9 @@ pub fn spawn_update_worker(shared: SharedRef, tray_ok: Arc<AtomicBool>, updates:
                 }
             }
 
-            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.install_req.is_some() || st.check_now {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.install_req.is_some() || st.check_now || st.wake_requested {
+                st.wake_requested = false;
                 continue;
             }
             drop(cvar.wait(st).unwrap_or_else(|e| e.into_inner()));

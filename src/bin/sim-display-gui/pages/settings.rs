@@ -169,7 +169,7 @@ impl App {
                                             || config::parse_hotkey(&trimmed).is_some()
                                         {
                                             self.hotkey_error = None;
-                                            self.hotkey_draft = trimmed.clone();
+                                            self.hotkey_draft.clone_from(&trimmed);
                                             modify(&ipc, move |c| c.restore_hotkey = trimmed);
                                         } else {
                                             self.hotkey_error = Some(
@@ -360,7 +360,7 @@ impl App {
                                             match std::fs::read(&src)
                                                 .map_err(anyhow::Error::from)
                                                 .and_then(|bytes| {
-                                                    config::parse_and_normalize(&bytes)
+                                                    config::parse_and_validate_import(&bytes)
                                                 }) {
                                                 Ok(imported) => {
                                                     modify(&ipc, move |c| *c = imported);

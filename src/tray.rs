@@ -992,6 +992,9 @@ pub fn run_on_current_thread(
     };
     TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     unsafe {
+        if taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+        }
         let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_OPEN_GUI_MESSAGE, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(hwnd, TRAY_SYNC_CONFIG_MESSAGE, MSGFLT_ALLOW, None);
     }

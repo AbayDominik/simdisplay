@@ -164,15 +164,6 @@ pub fn sim_triple_mixed_layout(
     sim_triple_custom_layout(base_monitors, cw, ch, sw, sh, [hz, hz, hz])
 }
 
-pub fn sim_triple_layout(
-    base_monitors: &[MonitorState],
-    w: u32,
-    h: u32,
-    hz: u32,
-) -> Result<Vec<MonitorState>> {
-    sim_triple_custom_layout(base_monitors, w, h, w, h, [hz, hz, hz])
-}
-
 pub fn bounding_box(m: &[MonitorState]) -> Option<(i32, i32, i32, i32)> {
     let x0 = m.iter().map(|m| i64::from(m.x)).min()?;
     let y0 = m.iter().map(|m| i64::from(m.y)).min()?;

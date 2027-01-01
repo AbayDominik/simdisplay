@@ -1,3 +1,30 @@
+## [1.4.4] - 2027-01-01
+
+### Fixed
+- Qualify `anyhow::anyhow!` in `src/engine/restore.rs` so the crate compiles without importing the macro.
+- Clear pending exit-restore state when fullscreen automation engages so overdue retry deadlines cannot trigger a 1 ms CPU spin loop while keeping `revert.json` intact.
+- Only adopt an unexpired `revert.json` on rule start when the current display layout already matches the rule instead of skipping profile application on stale recovery files.
+- Stop retrying failing profile applies after 3 consecutive attempts per active rule (resetting on success or config change) and guard countdown wakeups to prevent retry spin loops.
+- Clear or postpone overdue auto-mode `restore_retry_at` deadlines when alt-tab restore is turned off or an ignored overlay holds focus.
+- Validate imported config files require `schema_version`, `profiles`, or `rules` and reject future schema versions so unrelated JSON cannot wipe settings.
+- Strip UTF-8 BOMs before parsing `config.json` and imported configs, and atomically persist normalized configs on load so missing rule IDs are not regenerated every run.
+- Apply exact rational refresh rates from `refresh_exact` when retiming displays (e.g. preserving 239.76 Hz instead of rounding to 240 Hz).
+- Track `last_enforce_check` separately from `last_window_attempt` so window enforcement checks do not delay the second window-rule apply.
+- Allow `TaskbarCreated` through `ChangeWindowMessageFilterEx` so the elevated tray icon recovers after Explorer restarts.
+- Hold `lock_display_seq()` around `display::enable_all()` in `Cmd::Revert`, clear cached `ir_active` state when Instant Replay mode changes, and pass `window_title` when checking if a rule executable is already running.
+- Save and restore foreground focus if restoring a maximized window (`SW_SHOWMAXIMIZED`) steals focus.
+- Track a `wake_requested` flag under the update worker mutex so idle notifications cannot be missed.
+- Stop retrying `ipc_call` on read failures or malformed responses so commands cannot execute twice.
+- Launch `cmd.exe` using the full `%SystemRoot%\System32\cmd.exe` path when spawning de-elevated batches.
+
+### Changed
+- Move `sys::startup_enabled()` into the startup probe thread and move profile capture, triple creation, refresh-rate lookups (`Hz` edits and `Max`), and EDID compatibility checks off the UI thread with per-monitor edit sequencing and async queueing.
+- Check whether missing wanted monitors are physically connected (`targetAvailable`) before calling `enable_all_unlocked()` or rolling back, avoiding unnecessary screen blinks when a monitor is unplugged.
+- Cache `supported_refresh` results across applies and clear the cache automatically when `display_revision` changes or an apply fails.
+- Reuse cached `self.has_title_rule` and `self.has_fs_target` flags, extract `Engine::current_scan_interval()`, try `a.pid` before enumerating other PIDs during window scans, and consolidate idle/fallback process checks into a single snapshot pass per scan.
+- Back off `wait_until_displays` polling from 25 ms up to 100 ms (clamped to the deadline), cache the log path with a single zero-allocation `write_all` syscall, return early in `set_status` when unchanged, compare shell window class names in UTF-16 without allocating per window, keep a newline scan cursor in `OverlappedServerConn::read_line_timeout`, and return `env!("CARGO_PKG_VERSION")` directly from `config::app_version()`.
+- Remove 12 unused helper functions across `sys`, `display`, `dpi`, `nvapi`, and `layout`, and replace redundant `.clone()` assignments in the GUI with `.clone_from()`.
+
 ## [1.4.3] - 2026-12-30
 
 ### Fixed

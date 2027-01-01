@@ -25,6 +25,7 @@ use sim_display::nvapi;
 use sim_display::updater;
 use sim_display::{i18n, sys, tray};
 use std::path::Path;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,8 +117,97 @@ enum BgProbeResult {
     StartupProbes {
         nvapi_available: bool,
         scaling_restore_task_ready: bool,
+        startup_on: bool,
     },
     ScalingTaskReady(bool),
+    ProfileCaptured(Result<Profile, String>),
+    EdidReport {
+        seq: u64,
+        report: edid::SurroundEdidReport,
+    },
+}
+
+struct TripleRequest {
+    name: String,
+    cw: u32,
+    ch: u32,
+    sw: u32,
+    sh: u32,
+    max_hz: bool,
+    mixed: bool,
+    center_hz: u32,
+    side_hz: u32,
+}
+
+type HzEditGenMap = Arc<Mutex<HashMap<(String, usize), u64>>>;
+
+fn next_hz_edit_seq(hz_gen: &HzEditGenMap, key: (String, usize)) -> u64 {
+    let mut map = hz_gen.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = map.entry(key).or_insert(0);
+    *slot = slot.wrapping_add(1);
+    *slot
+}
+
+fn is_latest_hz_edit(hz_gen: &HzEditGenMap, key: &(String, usize), seq: u64) -> bool {
+    hz_gen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+        == Some(seq)
+}
+
+fn spawn_profile_hz_update(
+    ipc: IpcClient,
+    hz_gen: HzEditGenMap,
+    prof_name: String,
+    mon_idx: usize,
+    mon: MonitorState,
+    hz: u32,
+) {
+    let key = (prof_name.clone(), mon_idx);
+    let seq = next_hz_edit_seq(&hz_gen, key.clone());
+    std::thread::spawn(move || {
+        let exact = display::exact_refresh_for_monitor(&mon, hz);
+        if !is_latest_hz_edit(&hz_gen, &key, seq) {
+            return;
+        }
+        modify(&ipc, move |c| {
+            if let Some(prof) = c.profiles.get_mut(&prof_name) {
+                if let Some(m) = prof.monitors.get_mut(mon_idx) {
+                    m.refresh = hz;
+                    m.refresh_exact = exact;
+                }
+            }
+        });
+    });
+}
+
+fn spawn_profile_max_hz(
+    ipc: IpcClient,
+    hz_gen: HzEditGenMap,
+    prof_name: String,
+    mon_idx: usize,
+    mon: MonitorState,
+) {
+    let key = (prof_name.clone(), mon_idx);
+    let seq = next_hz_edit_seq(&hz_gen, key.clone());
+    std::thread::spawn(move || match display::max_refresh_for_monitor(&mon) {
+        Ok((max_hz, exact)) => {
+            if !is_latest_hz_edit(&hz_gen, &key, seq) {
+                return;
+            }
+            modify(&ipc, move |c| {
+                if let Some(prof) = c.profiles.get_mut(&prof_name) {
+                    if let Some(m) = prof.monitors.get_mut(mon_idx) {
+                        m.refresh = max_hz;
+                        m.refresh_exact = exact;
+                    }
+                }
+            });
+        }
+        Err(e) => log_msg(&ipc, format!("max hz failed: {e:#}")),
+    });
 }
 
 type BgProbeSlot = Arc<Mutex<Vec<BgProbeResult>>>;
@@ -148,6 +238,11 @@ struct App {
     startup_probe_busy: bool,
     scaling_task_check_busy: bool,
     pending_edid_report_refresh: bool,
+    edid_check_busy: bool,
+    edid_check_queued: bool,
+    edid_check_seq: u64,
+    profile_op_busy: bool,
+    hz_edit_gen: HzEditGenMap,
     pending_profile_overwrite: Option<Profile>,
     pending_profile_delete: Option<String>,
     profile_warning: Option<&'static str>,
@@ -349,12 +444,14 @@ impl App {
             ctx_tx.request_repaint();
             let nvapi_available = nvapi::is_available();
             let scaling_restore_task_ready = sys::scaling_restore_task_installed();
+            let startup_on = sys::startup_enabled();
             bg_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(BgProbeResult::StartupProbes {
                     nvapi_available,
                     scaling_restore_task_ready,
+                    startup_on,
                 });
             ctx_tx.request_repaint();
         });
@@ -393,10 +490,15 @@ impl App {
             startup_probe_busy: true,
             scaling_task_check_busy: false,
             pending_edid_report_refresh: false,
+            edid_check_busy: false,
+            edid_check_queued: false,
+            edid_check_seq: 0,
+            profile_op_busy: false,
+            hz_edit_gen: Arc::new(Mutex::new(HashMap::new())),
             pending_profile_overwrite: None,
             pending_profile_delete: None,
             profile_warning: None,
-            startup_on: sys::startup_enabled(),
+            startup_on: false,
             hotkey_draft,
             last_synced_hotkey,
             hotkey_error: None,
@@ -477,10 +579,10 @@ impl App {
                     if cfg.restore_hotkey != self.last_synced_hotkey
                         && self.hotkey_draft == self.last_synced_hotkey
                     {
-                        self.hotkey_draft = cfg.restore_hotkey.clone();
+                        self.hotkey_draft.clone_from(&cfg.restore_hotkey);
                     }
-                    self.last_synced_hotkey = cfg.restore_hotkey.clone();
-                    self.cached_cfg = cfg.clone();
+                    self.last_synced_hotkey.clone_from(&cfg.restore_hotkey);
+                    self.cached_cfg.clone_from(&cfg);
                     self.cached_cfg_rev = snap.config_saved_revision;
                     *self
                         .ipc
@@ -581,12 +683,93 @@ impl App {
         });
     }
 
+    fn spawn_capture_profile(&mut self, name: String) {
+        if self.profile_op_busy {
+            return;
+        }
+        self.profile_op_busy = true;
+        let bg_tx = Arc::clone(&self.bg_results);
+        let ctx_tx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = display::capture()
+                .map(|monitors| Profile {
+                    name,
+                    monitors,
+                    confirmed: true,
+                })
+                .map_err(|e| format!("capture failed: {e:#}"));
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::ProfileCaptured(res));
+            ctx_tx.request_repaint();
+        });
+    }
+
+    fn spawn_create_triple(&mut self, req: TripleRequest) {
+        if self.profile_op_busy {
+            return;
+        }
+        self.profile_op_busy = true;
+        let bg_tx = Arc::clone(&self.bg_results);
+        let ctx_tx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = if req.max_hz {
+                display::sim_triple_max_hz(&req.name, req.cw, req.ch, req.sw, req.sh)
+            } else if req.mixed {
+                display::sim_triple_custom(
+                    &req.name,
+                    req.cw,
+                    req.ch,
+                    req.sw,
+                    req.sh,
+                    [req.side_hz, req.center_hz, req.side_hz],
+                )
+            } else {
+                display::sim_triple(&req.name, req.cw, req.ch, req.center_hz)
+            }
+            .map_err(|e| format!("triple failed: {e:#}"));
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::ProfileCaptured(res));
+            ctx_tx.request_repaint();
+        });
+    }
+
+    fn request_edid_check(&mut self) {
+        if self.edid_check_busy {
+            self.edid_check_queued = true;
+            return;
+        }
+        self.edid_check_busy = true;
+        self.edid_check_queued = false;
+        self.edid_check_seq = self.edid_check_seq.wrapping_add(1);
+        let seq = self.edid_check_seq;
+        let monitors = self.monitors.clone();
+        let w = self.surround_w;
+        let h = self.surround_h;
+        let hz = self.surround_hz;
+        let bg_tx = Arc::clone(&self.bg_results);
+        let ctx_tx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let edids = edid::read_connected_edids(&monitors);
+            let report = edid::check_surround_timing_compatibility(&edids, w, h, hz);
+            bg_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgProbeResult::EdidReport { seq, report });
+            ctx_tx.request_repaint();
+        });
+    }
+
     fn drain_bg_results(&mut self) {
         let items: Vec<BgProbeResult> = {
             let mut guard = self.bg_results.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
         let mut requeue_monitors = false;
+        let mut requeue_edid = false;
         for item in items {
             match item {
                 BgProbeResult::Monitors(Ok(monitors)) => {
@@ -603,13 +786,7 @@ impl App {
                     self.pending_monitor_error = None;
                     if self.pending_edid_report_refresh && !self.monitors_refresh_queued {
                         self.pending_edid_report_refresh = false;
-                        let edids = edid::read_connected_edids(&self.monitors);
-                        self.edid_report = Some(edid::check_surround_timing_compatibility(
-                            &edids,
-                            self.surround_w,
-                            self.surround_h,
-                            self.surround_hz,
-                        ));
+                        requeue_edid = true;
                     }
                     if self.monitors_refresh_queued {
                         requeue_monitors = true;
@@ -641,10 +818,31 @@ impl App {
                 BgProbeResult::StartupProbes {
                     nvapi_available,
                     scaling_restore_task_ready,
+                    startup_on,
                 } => {
                     self.startup_probe_busy = false;
                     self.nvapi_available = nvapi_available;
                     self.scaling_restore_task_ready = scaling_restore_task_ready;
+                    self.startup_on = startup_on;
+                }
+                BgProbeResult::ProfileCaptured(res) => {
+                    self.profile_op_busy = false;
+                    match res {
+                        Ok(profile) => {
+                            let ipc = self.ipc.clone();
+                            self.save_or_confirm_profile(&ipc, profile);
+                        }
+                        Err(msg) => log_msg(&self.ipc, msg),
+                    }
+                }
+                BgProbeResult::EdidReport { seq, report } => {
+                    self.edid_check_busy = false;
+                    if seq == self.edid_check_seq {
+                        self.edid_report = Some(report);
+                    }
+                    if self.edid_check_queued {
+                        requeue_edid = true;
+                    }
                 }
                 BgProbeResult::ScalingTaskReady(ready) => {
                     self.scaling_task_check_busy = false;
@@ -668,16 +866,19 @@ impl App {
         if requeue_monitors {
             self.refresh_monitors();
         }
+        if requeue_edid {
+            self.request_edid_check();
+        }
     }
 
     fn load_rule_for_edit(&mut self, index: usize, rule: &Rule) {
         self.edit_rule_index = Some(index);
-        self.rule_id = rule.id.clone();
-        self.rule_exe = rule.exe.clone();
-        self.rule_picked_path = rule.exe_path.clone();
+        self.rule_id.clone_from(&rule.id);
+        self.rule_exe.clone_from(&rule.exe);
+        self.rule_picked_path.clone_from(&rule.exe_path);
         self.rule_match_exact_path = rule.exe_path.is_some();
         self.rule_window_title = rule.window_title.clone().unwrap_or_default();
-        self.rule_profile = rule.profile.clone();
+        self.rule_profile.clone_from(&rule.profile);
         self.rule_launch = rule.launch.clone().unwrap_or_default();
         self.rule_launch_args = rule.launch_args.clone().unwrap_or_default();
         self.rule_pre_launch = rule.pre_launch.clone().unwrap_or_default();
@@ -686,7 +887,7 @@ impl App {
         self.rule_revert = rule.revert_on_exit;
         self.rule_alttab = rule.restore_on_alt_tab;
         self.rule_isolate = rule.isolate;
-        self.rule_keep = rule.keep_monitor.clone();
+        self.rule_keep.clone_from(&rule.keep_monitor);
         if let Some(sr) = &rule.surround {
             self.rule_surround = sr.enabled;
             self.rule_surround_w = sr.width;
@@ -785,15 +986,9 @@ impl App {
             if mon.refresh == hz {
                 return None;
             }
-            let exact = display::exact_refresh_for_monitor(mon, hz);
-            Some((pn, idx, hz, exact))
+            Some((pn, idx, hz, mon.clone()))
         });
-        if poll.is_some()
-            || alt.is_some()
-            || launch.is_some()
-            || fs_delay.is_some()
-            || prof_hz.is_some()
-        {
+        if poll.is_some() || alt.is_some() || launch.is_some() || fs_delay.is_some() {
             modify(&self.ipc, move |c| {
                 if let Some(v) = poll {
                     c.poll_ms = v;
@@ -807,17 +1002,17 @@ impl App {
                 if let Some(v) = fs_delay {
                     c.fullscreen.delay_s = v;
                 }
-                if let Some((pn, idx, hz, exact)) = prof_hz {
-                    if let Some(mon) = c
-                        .profiles
-                        .get_mut(&pn)
-                        .and_then(|p| p.monitors.get_mut(idx))
-                    {
-                        mon.refresh = hz;
-                        mon.refresh_exact = exact;
-                    }
-                }
             });
+        }
+        if let Some((pn, idx, hz, mon)) = prof_hz {
+            spawn_profile_hz_update(
+                self.ipc.clone(),
+                Arc::clone(&self.hz_edit_gen),
+                pn,
+                idx,
+                mon,
+                hz,
+            );
         }
     }
 }
@@ -1009,6 +1204,8 @@ impl eframe::App for App {
         }
 
         let repaint_after = if self.edid_busy
+            || self.edid_check_busy
+            || self.profile_op_busy
             || self.ir_busy
             || self.monitors_busy
             || self.startup_probe_busy
@@ -1494,7 +1691,12 @@ fn run_resident_process(args: &[String]) -> Result<(), eframe::Error> {
 
     let updates_for_idle = updates.clone();
     engine::set_on_idle_hook(move || {
-        updates_for_idle.1.notify_all();
+        let (lock, cvar) = &*updates_for_idle;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.wake_requested = true;
+        }
+        cvar.notify_all();
     });
     sim_display::updater::cleanup_stale_stage_dirs();
     let engine_handle = engine::spawn(shared.clone());

@@ -20,25 +20,16 @@ impl App {
                 ));
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.cap_name);
-                    if ui.button(i18n::text(language, "Capture desktop")).clicked()
+                    if ui
+                        .add_enabled(
+                            !self.profile_op_busy,
+                            egui::Button::new(i18n::text(language, "Capture desktop")),
+                        )
+                        .clicked()
                         && !self.cap_name.trim().is_empty()
                     {
-                        match display::capture() {
-                            Ok(monitors) => {
-                                let name = self.cap_name.trim().to_string();
-                                modify(&ipc, move |c| {
-                                    c.profiles.insert(
-                                        name.clone(),
-                                        Profile {
-                                            name,
-                                            monitors,
-                                            confirmed: true,
-                                        },
-                                    );
-                                });
-                            }
-                            Err(e) => log_msg(&ipc, format!("capture failed: {e:#}")),
-                        }
+                        let name = self.cap_name.trim().to_string();
+                        self.spawn_capture_profile(name);
                     }
                 });
                 if self.monitors.len() == 3 {
@@ -53,35 +44,24 @@ impl App {
                             i18n::text(language, "Max Hz per monitor"),
                         );
                         if ui
-                            .button(i18n::text(language, "Create triple profile"))
+                            .add_enabled(
+                                !self.profile_op_busy,
+                                egui::Button::new(i18n::text(language, "Create triple profile")),
+                            )
                             .clicked()
                             && !self.sim_name.trim().is_empty()
                         {
-                            let res = if self.sim_max_hz {
-                                display::sim_triple_max_hz(
-                                    self.sim_name.trim(),
-                                    self.sim_w,
-                                    self.sim_h,
-                                    self.sim_w,
-                                    self.sim_h,
-                                )
-                            } else {
-                                display::sim_triple(
-                                    self.sim_name.trim(),
-                                    self.sim_w,
-                                    self.sim_h,
-                                    self.sim_hz,
-                                )
-                            };
-                            match res {
-                                Ok(profile) => {
-                                    let name = self.sim_name.trim().to_string();
-                                    modify(&ipc, move |c| {
-                                        c.profiles.insert(name, profile);
-                                    });
-                                }
-                                Err(e) => log_msg(&ipc, format!("triple failed: {e:#}")),
-                            }
+                            self.spawn_create_triple(TripleRequest {
+                                name: self.sim_name.trim().to_string(),
+                                cw: self.sim_w,
+                                ch: self.sim_h,
+                                sw: self.sim_w,
+                                sh: self.sim_h,
+                                max_hz: self.sim_max_hz,
+                                mixed: false,
+                                center_hz: self.sim_hz,
+                                side_hz: self.sim_hz,
+                            });
                         }
                     });
                 }

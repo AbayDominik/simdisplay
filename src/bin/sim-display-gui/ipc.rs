@@ -283,10 +283,16 @@ fn handle_ipc_request(
                 {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.startup_checked = false;
+                    st.wake_requested = true;
                 }
                 cvar.notify_all();
             } else if auto_enabled {
-                updates.1.notify_all();
+                let (lock, cvar) = &**updates;
+                {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.wake_requested = true;
+                }
+                cvar.notify_all();
             }
             IpcResponse::State(Box::new(build_snapshot(
                 shared, tray_ok, updates, false, 0, None,
@@ -459,6 +465,7 @@ struct OverlappedServerConn {
     pipe: HANDLE,
     event: HANDLE,
     buf: Vec<u8>,
+    scan_pos: usize,
 }
 
 impl OverlappedServerConn {
@@ -468,6 +475,7 @@ impl OverlappedServerConn {
             pipe,
             event,
             buf: Vec::with_capacity(4096),
+            scan_pos: 0,
         })
     }
 
@@ -475,13 +483,17 @@ impl OverlappedServerConn {
         let deadline = Instant::now() + timeout;
         let mut chunk = [0u8; 4096];
         loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let search_from = self.scan_pos.min(self.buf.len());
+            if let Some(rel) = self.buf[search_from..].iter().position(|&b| b == b'\n') {
+                let pos = search_from + rel;
+                self.scan_pos = 0;
                 if pos > max_bytes {
                     return None;
                 }
                 let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
                 return String::from_utf8(line_bytes).ok();
             }
+            self.scan_pos = self.buf.len();
             if self.buf.len() > max_bytes {
                 return None;
             }
@@ -909,11 +921,11 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
         match read_res {
             Ok(0) | Err(_) => {
                 *guard = None;
-                continue;
+                return None;
             }
             Ok(n) if n > MAX_IPC_LINE_BYTES || !line.ends_with('\n') => {
                 *guard = None;
-                continue;
+                return None;
             }
             Ok(_) => {}
         }
@@ -921,6 +933,7 @@ pub fn ipc_call(client: &IpcClient, req: &IpcRequest) -> Option<IpcResponse> {
             return Some(resp);
         }
         *guard = None;
+        return None;
     }
     None
 }

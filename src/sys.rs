@@ -172,11 +172,6 @@ pub fn shell_open_with_args(target: &str, args: Option<&str>) -> Result<()> {
     shell_execute("open", t, params, dir)
 }
 
-/// Open an exe / shortcut / URL like double-clicking it.
-pub fn shell_open(target: &str) -> Result<()> {
-    shell_open_with_args(target, None)
-}
-
 /// Relaunch this exe with a UAC prompt. The caller should exit when this returns Ok.
 pub fn restart_as_admin() -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -317,18 +312,8 @@ fn find_ui_window() -> Option<HWND> {
     f.found
 }
 
-pub fn has_main_window() -> bool {
-    find_own_window().is_some()
-}
-
 pub fn has_ui_window() -> bool {
     find_ui_window().is_some()
-}
-
-pub fn main_window_visible() -> bool {
-    find_own_window().is_some_and(|window| unsafe {
-        IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
-    })
 }
 
 pub fn focus_existing_ui_window() {
@@ -472,6 +457,16 @@ fn wait_std_child(child: &mut std::process::Child, wait_timeout: Option<std::tim
     }
 }
 
+fn cmd_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let path = PathBuf::from(root).join("System32").join("cmd.exe");
+        if path.is_file() {
+            return path;
+        }
+    }
+    PathBuf::from("cmd.exe")
+}
+
 pub fn spawn_batch_de_elevated(
     script: &str,
     args: &[&str],
@@ -479,8 +474,9 @@ pub fn spawn_batch_de_elevated(
     wait_timeout: Option<std::time::Duration>,
 ) -> Result<()> {
     let cmd_c = build_cmd_c_args(script, args)?;
+    let cmd_path = cmd_exe();
     if is_elevated() {
-        let cmdline = format!("cmd.exe {cmd_c}");
+        let cmdline = format!("\"{}\" {cmd_c}", cmd_path.display());
         let child =
             spawn_with_shell_token_cmdline(&cmdline, dir, wait_timeout.is_some()).map_err(|e| {
                 anyhow!("refusing to launch '{script}' elevated after de-elevation failed: {e:#}")
@@ -488,7 +484,7 @@ pub fn spawn_batch_de_elevated(
         wait_and_close_child(child, wait_timeout);
         return Ok(());
     }
-    let mut cmd = Command::new("cmd.exe");
+    let mut cmd = Command::new(cmd_path);
     cmd.raw_arg(&cmd_c).env_remove(IPC_TOKEN_ENV);
     if wait_timeout.is_some() {
         cmd.creation_flags(0x0800_0000);
@@ -769,14 +765,6 @@ pub fn restart_explorer_shell() -> Result<()> {
     Ok(())
 }
 
-pub fn spawn_detached(program: &str, args: &[&str]) -> Result<()> {
-    Command::new(program)
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .spawn()?;
-    Ok(())
-}
-
 /// Show + focus the main window. `own` = this process, otherwise wake the running tray instance.
 pub fn show_main_window(own: bool) {
     if own {
@@ -815,29 +803,6 @@ pub fn notify_tray_sync() {
                 WPARAM(0),
                 LPARAM(0),
             );
-        }
-    }
-}
-
-pub fn hide_main_window() {
-    if let Some(h) = find_own_window() {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub fn idle_message_loop() {
-    let mut msg = MSG::default();
-    loop {
-        let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if res.0 <= 0 {
-            break;
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
         }
     }
 }

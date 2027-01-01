@@ -924,13 +924,51 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .context(format!("replacing {}", path.display())))
 }
 
-pub fn parse_and_normalize(bytes: &[u8]) -> Result<Config> {
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+fn parse_and_normalize_with_flag(bytes: &[u8]) -> Result<(Config, bool)> {
+    let bytes = strip_utf8_bom(bytes);
     if let Some(version) = future_schema_version(bytes) {
         anyhow::bail!(
             "config schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
         );
     }
     let mut cfg = serde_json::from_slice::<Config>(bytes)?;
+    let changed = cfg.normalize();
+    Ok((cfg, changed))
+}
+
+pub fn parse_and_normalize(bytes: &[u8]) -> Result<Config> {
+    parse_and_normalize_with_flag(bytes).map(|(cfg, _)| cfg)
+}
+
+pub fn parse_and_validate_import(bytes: &[u8]) -> Result<Config> {
+    let bytes = strip_utf8_bom(bytes);
+    let raw: serde_json::Value =
+        serde_json::from_slice(bytes).context("invalid JSON configuration file")?;
+    let Some(obj) = raw.as_object() else {
+        anyhow::bail!("configuration backup must be a JSON object");
+    };
+    if !obj.contains_key("schema_version")
+        && !obj.contains_key("profiles")
+        && !obj.contains_key("rules")
+    {
+        anyhow::bail!(
+            "file does not look like a Sim Display configuration (expected schema_version, profiles, or rules)"
+        );
+    }
+    if let Some(version) = obj
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&v| v > u64::from(CURRENT_SCHEMA_VERSION))
+    {
+        anyhow::bail!(
+            "config schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        );
+    }
+    let mut cfg: Config = serde_json::from_value(raw)?;
     cfg.normalize();
     Ok(cfg)
 }
@@ -940,7 +978,7 @@ fn future_schema_version(bytes: &[u8]) -> Option<u64> {
     struct SchemaVersionOnly {
         schema_version: Option<u64>,
     }
-    serde_json::from_slice::<SchemaVersionOnly>(bytes)
+    serde_json::from_slice::<SchemaVersionOnly>(strip_utf8_bom(bytes))
         .ok()?
         .schema_version
         .filter(|&version| version > u64::from(CURRENT_SCHEMA_VERSION))
@@ -958,8 +996,13 @@ pub fn load() -> Result<Config> {
             "config schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}; the file was left unchanged"
         );
     }
-    match parse_and_normalize(&bytes) {
-        Ok(cfg) => Ok(cfg),
+    match parse_and_normalize_with_flag(&bytes) {
+        Ok((cfg, changed)) => {
+            if changed {
+                let _ = serde_json::to_vec_pretty(&cfg).map(|body| write_atomic(&p, &body));
+            }
+            Ok(cfg)
+        }
         Err(parse_err) => {
             let dur = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1039,12 +1082,8 @@ pub fn timestamp() -> String {
         format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
     }
 }
-static APP_VERSION: OnceLock<String> = OnceLock::new();
-
-pub fn app_version() -> &'static str {
-    APP_VERSION
-        .get_or_init(|| env!("CARGO_PKG_VERSION").to_string())
-        .as_str()
+pub const fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 
 #[cfg(test)]
@@ -1220,6 +1259,17 @@ mod tests {
     }
 
     #[test]
+    fn utf8_bom_is_stripped_when_parsing_config() {
+        let bom_cfg = b"\xef\xbb\xbf{\"schema_version\":2,\"profiles\":{},\"rules\":[]}";
+        assert!(parse_and_normalize(bom_cfg).is_ok());
+        let newer = format!("\u{feff}{{\"schema_version\":{}}}", CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(
+            future_schema_version(newer.as_bytes()),
+            Some(u64::from(CURRENT_SCHEMA_VERSION + 1))
+        );
+    }
+
+    #[test]
     fn surround_rule_disables_alt_tab_and_forces_revert() {
         let mut cfg = Config::default();
         cfg.rules.push(Rule {
@@ -1244,5 +1294,20 @@ mod tests {
         assert!(cfg.rules[0].keep_monitor.is_none());
         assert!(cfg.rules[0].revert_on_exit);
         assert!(cfg.rules[0].surround_enabled());
+    }
+
+    #[test]
+    fn import_validation_rejects_unrelated_json_and_future_schema() {
+        assert!(parse_and_validate_import(b"{}").is_err());
+        assert!(parse_and_validate_import(br#"{"foo":1}"#).is_err());
+        assert!(parse_and_validate_import(b"[]").is_err());
+        assert!(parse_and_validate_import(b"not json").is_err());
+        let newer = format!(r#"{{"schema_version":{}}}"#, CURRENT_SCHEMA_VERSION + 1);
+        assert!(parse_and_validate_import(newer.as_bytes()).is_err());
+
+        let min_schema = format!(r#"{{"schema_version":{CURRENT_SCHEMA_VERSION}}}"#);
+        assert!(parse_and_validate_import(min_schema.as_bytes()).is_ok());
+        assert!(parse_and_validate_import(br#"{"profiles":{}}"#).is_ok());
+        assert!(parse_and_validate_import(br#"{"rules":[]}"#).is_ok());
     }
 }

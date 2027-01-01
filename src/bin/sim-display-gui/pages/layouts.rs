@@ -180,16 +180,14 @@ impl App {
                                         let mut committed = false;
                                         handle_drag_draft(&hz_resp, hz, current_hz, &mut hz_slot, |next| {
                                             committed = true;
-                                            let exact = display::exact_refresh_for_monitor(m, next);
-                                            let prof_name = name.clone();
-                                            modify(&ipc, move |c| {
-                                                if let Some(prof) = c.profiles.get_mut(&prof_name) {
-                                                    if let Some(mon) = prof.monitors.get_mut(mon_idx) {
-                                                        mon.refresh = next;
-                                                        mon.refresh_exact = exact;
-                                                    }
-                                                }
-                                            });
+                                            spawn_profile_hz_update(
+                                                ipc.clone(),
+                                                Arc::clone(&self.hz_edit_gen),
+                                                name.clone(),
+                                                mon_idx,
+                                                m.clone(),
+                                                next,
+                                            );
                                         });
                                         if let Some(v) = hz_slot {
                                             self.draft_profile_hz = Some((name.clone(), mon_idx, v));
@@ -204,26 +202,13 @@ impl App {
                                             ))
                                             .clicked()
                                         {
-                                            match display::max_refresh_for_monitor(m) {
-                                                Ok((max_hz, exact)) => {
-                                                    let prof_name = name.clone();
-                                                    modify(&ipc, move |c| {
-                                                        if let Some(prof) =
-                                                            c.profiles.get_mut(&prof_name)
-                                                        {
-                                                            if let Some(mon) =
-                                                                prof.monitors.get_mut(mon_idx)
-                                                            {
-                                                                mon.refresh = max_hz;
-                                                                mon.refresh_exact = exact;
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                                Err(e) => {
-                                                    log_msg(&ipc, format!("max hz failed: {e:#}"))
-                                                }
-                                            }
+                                            spawn_profile_max_hz(
+                                                ipc.clone(),
+                                                Arc::clone(&self.hz_edit_gen),
+                                                name.clone(),
+                                                mon_idx,
+                                                m.clone(),
+                                            );
                                         }
                                         ui.monospace(format!("({},{})  {}%", m.x, m.y, m.scale));
                                     });
@@ -234,24 +219,15 @@ impl App {
             ui.label(i18n::text(language, "Save current as"));
             ui.text_edit_singleline(&mut self.cap_name);
             if ui
-                .button(i18n::text(language, "Capture current layout"))
+                .add_enabled(
+                    !self.profile_op_busy,
+                    egui::Button::new(i18n::text(language, "Capture current layout")),
+                )
                 .clicked()
                 && !self.cap_name.trim().is_empty()
             {
-                match display::capture() {
-                    Ok(m) => {
-                        let n = self.cap_name.trim().to_string();
-                        self.save_or_confirm_profile(
-                            &ipc,
-                            Profile {
-                                name: n,
-                                monitors: m,
-                                confirmed: true,
-                            },
-                        );
-                    }
-                    Err(e) => log_msg(&ipc, format!("capture failed: {e:#}")),
-                }
+                let n = self.cap_name.trim().to_string();
+                self.spawn_capture_profile(n);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -300,7 +276,13 @@ impl App {
                                 }
                             }
                             if ui
-                                .button(i18n::text(language, "Create triple from current monitors"))
+                                .add_enabled(
+                                    !self.profile_op_busy,
+                                    egui::Button::new(i18n::text(
+                                        language,
+                                        "Create triple from current monitors",
+                                    )),
+                                )
                                 .clicked()
                                 && !self.sim_name.trim().is_empty()
                             {
@@ -309,29 +291,17 @@ impl App {
                                 } else {
                                     (self.sim_w, self.sim_h, self.sim_w, self.sim_h)
                                 };
-                                let res = if self.sim_max_hz {
-                                    display::sim_triple_max_hz(self.sim_name.trim(), cw, ch, sw, sh)
-                                } else if self.sim_mixed {
-                                    display::sim_triple_custom(
-                                        self.sim_name.trim(),
-                                        cw,
-                                        ch,
-                                        sw,
-                                        sh,
-                                        [self.sim_side_hz, self.sim_hz, self.sim_side_hz],
-                                    )
-                                } else {
-                                    display::sim_triple(
-                                        self.sim_name.trim(),
-                                        cw,
-                                        ch,
-                                        self.sim_hz,
-                                    )
-                                };
-                                match res {
-                                    Ok(p) => self.save_or_confirm_profile(&ipc, p),
-                                    Err(e) => log_msg(&ipc, format!("triple failed: {e:#}")),
-                                }
+                                self.spawn_create_triple(TripleRequest {
+                                    name: self.sim_name.trim().to_string(),
+                                    cw,
+                                    ch,
+                                    sw,
+                                    sh,
+                                    max_hz: self.sim_max_hz,
+                                    mixed: self.sim_mixed,
+                                    center_hz: self.sim_hz,
+                                    side_hz: self.sim_side_hz,
+                                });
                             }
                         });
         ui.label(i18n::text(
@@ -390,19 +360,17 @@ impl App {
                                 );
                                 if params_changed
                                     || ui
-                                        .button(i18n::text(language, "Check EDID timings"))
+                                        .add_enabled(
+                                            !self.edid_check_busy,
+                                            egui::Button::new(i18n::text(
+                                                language,
+                                                "Check EDID timings",
+                                            )),
+                                        )
                                         .clicked()
-                                    || self.edid_report.is_none()
+                                    || (self.edid_report.is_none() && !self.edid_check_busy)
                                 {
-                                    let edids = edid::read_connected_edids(&self.monitors);
-                                    self.edid_report = Some(
-                                        edid::check_surround_timing_compatibility(
-                                            &edids,
-                                            self.surround_w,
-                                            self.surround_h,
-                                            self.surround_hz,
-                                        ),
-                                    );
+                                    self.request_edid_check();
                                 }
                             });
 

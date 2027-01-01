@@ -10,19 +10,34 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowPlacement, GWL_EXSTYLE,
+    EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowPlacement, GWL_EXSTYLE,
     GWL_STYLE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
-fn window_class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+fn window_class_name_buf(hwnd: HWND, buf: &mut [u16; 128]) -> &[u16] {
+    let n = unsafe { GetClassNameW(hwnd, buf) };
     if n <= 0 {
-        return String::new();
+        return &[];
     }
-    String::from_utf16_lossy(&buf[..n as usize])
+    &buf[..n as usize]
+}
+
+fn eq_ascii_utf16(buf: &[u16], ascii: &str) -> bool {
+    buf.len() == ascii.len()
+        && buf
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&unit, byte)| unit == u16::from(byte))
+}
+
+fn is_shell_window_class_utf16(class_name: &[u16]) -> bool {
+    eq_ascii_utf16(class_name, "Shell_TrayWnd")
+        || eq_ascii_utf16(class_name, "Shell_SecondaryTrayWnd")
+        || eq_ascii_utf16(class_name, "Progman")
+        || eq_ascii_utf16(class_name, "WorkerW")
 }
 
 fn is_shell_window_class(class_name: &str) -> bool {
@@ -68,8 +83,9 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if pid == 0 || pid == *self_pid || *exclude_pid == Some(pid) {
         return BOOL(1);
     }
-    let class_name = window_class_name(hwnd);
-    if is_shell_window_class(&class_name) {
+    let mut class_buf = [0u16; 128];
+    let class_utf16 = window_class_name_buf(hwnd, &mut class_buf);
+    if is_shell_window_class_utf16(class_utf16) {
         return BOOL(1);
     }
     let mut wp = WINDOWPLACEMENT {
@@ -82,7 +98,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             list.push(SavedWindow {
                 hwnd: hwnd.0 as isize,
                 pid,
-                class_name,
+                class_name: String::from_utf16_lossy(class_utf16),
                 flags: wp.flags.0,
                 show_cmd: wp.showCmd,
                 normal_rect: [r.left, r.top, r.right, r.bottom],
@@ -131,6 +147,8 @@ fn placement_matches_saved(
 }
 
 pub fn restore_all(saved: &[SavedWindow]) -> usize {
+    let prev_fg = unsafe { GetForegroundWindow() };
+    let mut touched_maximized = false;
     let mut restored = 0usize;
     for item in saved {
         if is_shell_window_class(&item.class_name) {
@@ -148,8 +166,12 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
                     continue;
                 }
             }
-            if !item.class_name.is_empty() && window_class_name(hwnd) != item.class_name {
-                continue;
+            if !item.class_name.is_empty() {
+                let mut class_buf = [0u16; 128];
+                let class_utf16 = window_class_name_buf(hwnd, &mut class_buf);
+                if !class_utf16.iter().copied().eq(item.class_name.encode_utf16()) {
+                    continue;
+                }
             }
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -195,12 +217,20 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             // SW_SHOWMAXIMIZED on a window that is already maximized on a different monitor.
             // Un-maximize without activating first, then re-maximize on the target monitor.
             if target_show == SW_SHOWMAXIMIZED.0 as u32 {
+                touched_maximized = true;
                 wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
                 let _ = SetWindowPlacement(hwnd, &wp);
             }
             wp.showCmd = target_show;
             if SetWindowPlacement(hwnd, &wp).is_ok() {
                 restored += 1;
+            }
+        }
+    }
+    if touched_maximized && !prev_fg.0.is_null() {
+        unsafe {
+            if IsWindow(Some(prev_fg)).as_bool() && GetForegroundWindow() != prev_fg {
+                let _ = SetForegroundWindow(prev_fg);
             }
         }
     }
