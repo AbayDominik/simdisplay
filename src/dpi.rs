@@ -76,4 +76,3 @@ pub fn set_scale(adapter: LUID, source_id: u32, percent: u32) -> Result<()> {
 pub fn try_get_scale(adapter: LUID, source_id: u32) -> Option<u32> {
     get_scale(adapter, source_id).ok()
 }
-

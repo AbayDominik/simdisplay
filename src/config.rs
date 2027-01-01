@@ -1262,7 +1262,10 @@ mod tests {
     fn utf8_bom_is_stripped_when_parsing_config() {
         let bom_cfg = b"\xef\xbb\xbf{\"schema_version\":2,\"profiles\":{},\"rules\":[]}";
         assert!(parse_and_normalize(bom_cfg).is_ok());
-        let newer = format!("\u{feff}{{\"schema_version\":{}}}", CURRENT_SCHEMA_VERSION + 1);
+        let newer = format!(
+            "\u{feff}{{\"schema_version\":{}}}",
+            CURRENT_SCHEMA_VERSION + 1
+        );
         assert_eq!(
             future_schema_version(newer.as_bytes()),
             Some(u64::from(CURRENT_SCHEMA_VERSION + 1))

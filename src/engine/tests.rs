@@ -115,23 +115,17 @@ fn effective_process_interval_is_event_only_when_hook_active() {
     );
     // Active game with exit watcher and no pending window rule sleeps indefinitely.
     assert_eq!(
-        effective_process_interval_inner(
-            &cfg, true, false, true, false, false, false, true, true
-        ),
+        effective_process_interval_inner(&cfg, true, false, true, false, false, false, true, true),
         None
     );
     // Auto-isolated game with exit watcher sleeps even when rules exist if hook is active.
     assert_eq!(
-        effective_process_interval_inner(
-            &cfg, true, false, false, true, false, true, false, true
-        ),
+        effective_process_interval_inner(&cfg, true, false, false, true, false, true, false, true),
         None
     );
     // Without foreground hook, auto-isolated game still polls when rules exist.
     assert_eq!(
-        effective_process_interval_inner(
-            &cfg, true, false, false, true, false, true, false, false
-        ),
+        effective_process_interval_inner(&cfg, true, false, false, true, false, true, false, false),
         Some(Duration::from_millis(1000))
     );
     // Blank window_title does not disable event-only idle.
@@ -407,25 +401,43 @@ fn recovery_layout_match_checks_rule_shape() {
         ..Default::default()
     };
     let single = std::slice::from_ref(&mon);
-    assert!(layout_matches_rule_for_recovery(&profile_rule, &profiles, single));
+    assert!(layout_matches_rule_for_recovery(
+        &profile_rule,
+        &profiles,
+        single
+    ));
     let mut wrong_hz = mon.clone();
     wrong_hz.refresh = 60;
-    assert!(!layout_matches_rule_for_recovery(&profile_rule, &profiles, &[wrong_hz]));
+    assert!(!layout_matches_rule_for_recovery(
+        &profile_rule,
+        &profiles,
+        &[wrong_hz]
+    ));
 
     let iso_rule = Rule {
         isolate: true,
         keep_monitor: Some("mon-1".into()),
         ..Default::default()
     };
-    assert!(layout_matches_rule_for_recovery(&iso_rule, &profiles, single));
+    assert!(layout_matches_rule_for_recovery(
+        &iso_rule, &profiles, single
+    ));
     let second = display::MonitorState {
         device_path: "mon-2".into(),
         ..mon.clone()
     };
-    assert!(!layout_matches_rule_for_recovery(&iso_rule, &profiles, &[mon.clone(), second]));
+    assert!(!layout_matches_rule_for_recovery(
+        &iso_rule,
+        &profiles,
+        &[mon.clone(), second]
+    ));
     let hdr_rule = Rule {
         hdr: Some(true),
         ..Default::default()
     };
-    assert!(!layout_matches_rule_for_recovery(&hdr_rule, &profiles, &[mon]));
+    assert!(!layout_matches_rule_for_recovery(
+        &hdr_rule,
+        &profiles,
+        &[mon]
+    ));
 }

@@ -299,9 +299,12 @@ fn target_is_exact(m: &Active, target_f: f64, has_exact: bool, w: u32, h: u32) -
     let Ok((p, md)) = query_paths() else {
         return false;
     };
-    rate_matches(active_target_hz(&p, &md, m.target_adapter, m.target_id), target_f, has_exact)
-        && active_target_size(&p, &md, m.target_adapter, m.target_id)
-            .is_none_or(|(aw, ah)| mode_dimensions_match(aw, ah, w, h))
+    rate_matches(
+        active_target_hz(&p, &md, m.target_adapter, m.target_id),
+        target_f,
+        has_exact,
+    ) && active_target_size(&p, &md, m.target_adapter, m.target_id)
+        .is_none_or(|(aw, ah)| mode_dimensions_match(aw, ah, w, h))
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -477,7 +480,11 @@ fn supported_refresh_cached(gdi: &str, w: u32, h: u32) -> Vec<u32> {
         if guard.0 != cache_gen {
             guard.1.clear();
             guard.0 = cache_gen;
-        } else if let Some(entry) = guard.1.iter().find(|e| e.w == w && e.h == h && e.gdi == gdi) {
+        } else if let Some(entry) = guard
+            .1
+            .iter()
+            .find(|e| e.w == w && e.h == h && e.gdi == gdi)
+        {
             return entry.rates.clone();
         }
     }
@@ -487,7 +494,11 @@ fn supported_refresh_cached(gdi: &str, w: u32, h: u32) -> Vec<u32> {
         guard.1.clear();
         guard.0 = cache_gen;
     }
-    if let Some(entry) = guard.1.iter_mut().find(|e| e.w == w && e.h == h && e.gdi == gdi) {
+    if let Some(entry) = guard
+        .1
+        .iter_mut()
+        .find(|e| e.w == w && e.h == h && e.gdi == gdi)
+    {
         entry.rates.clone_from(&rates);
     } else {
         guard.1.push(RefreshCacheEntry {
@@ -644,12 +655,13 @@ fn force_exact_rates_batched(
         };
         let target_f = rational_hz(num, den);
         let has_exact = t.refresh_exact.is_some_and(|(n, d)| n > 0 && d > 0);
-        let already_exact = rate_matches(
-            active_target_hz(&base_paths, &base_modes, m.target_adapter, m.target_id),
-            target_f,
-            has_exact,
-        ) && active_target_size(&base_paths, &base_modes, m.target_adapter, m.target_id)
-            .is_some_and(|(w, h)| mode_dimensions_match(w, h, t.width, t.height));
+        let already_exact =
+            rate_matches(
+                active_target_hz(&base_paths, &base_modes, m.target_adapter, m.target_id),
+                target_f,
+                has_exact,
+            ) && active_target_size(&base_paths, &base_modes, m.target_adapter, m.target_id)
+                .is_some_and(|(w, h)| mode_dimensions_match(w, h, t.width, t.height));
         if !already_exact {
             needing.push(RetimeItem {
                 active: m,
@@ -1309,7 +1321,11 @@ fn check_missing_targets_connected(
     let mut active_targets = std::collections::HashSet::with_capacity(active.len());
     for slot in resolved.iter().flatten() {
         let m = &active[*slot];
-        active_targets.insert((m.target_adapter.LowPart, m.target_adapter.HighPart, m.target_id));
+        active_targets.insert((
+            m.target_adapter.LowPart,
+            m.target_adapter.HighPart,
+            m.target_id,
+        ));
     }
     let mut seen_targets = std::collections::HashSet::new();
     let mut available: Vec<(String, String)> = Vec::new();

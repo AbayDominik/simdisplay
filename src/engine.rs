@@ -691,7 +691,10 @@ fn layout_matches_rule_for_recovery(
     if current.is_empty() {
         return false;
     }
-    if rule.hdr.is_some_and(|want| current.iter().filter_map(|m| m.hdr).any(|h| h != want)) {
+    if rule
+        .hdr
+        .is_some_and(|want| current.iter().filter_map(|m| m.hdr).any(|h| h != want))
+    {
         return false;
     }
     if rule.isolate {

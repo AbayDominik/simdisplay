@@ -12,9 +12,9 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    SetForegroundWindow, SetWindowPlacement, GWL_EXSTYLE,
-    GWL_STYLE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 fn window_class_name_buf(hwnd: HWND, buf: &mut [u16; 128]) -> &[u16] {
@@ -169,7 +169,11 @@ pub fn restore_all(saved: &[SavedWindow]) -> usize {
             if !item.class_name.is_empty() {
                 let mut class_buf = [0u16; 128];
                 let class_utf16 = window_class_name_buf(hwnd, &mut class_buf);
-                if !class_utf16.iter().copied().eq(item.class_name.encode_utf16()) {
+                if !class_utf16
+                    .iter()
+                    .copied()
+                    .eq(item.class_name.encode_utf16())
+                {
                     continue;
                 }
             }
