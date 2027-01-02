@@ -380,7 +380,7 @@ fn restore_nvapi_display_scaling(
             }
         }
     }
-    finish_scaling_restore(sh, true, scaling_config_restored, false)
+    finish_scaling_restore(sh, true, true, scaling_config_restored, false)
 }
 
 /// Restores NVIDIA display scaling mode and reports adapter restart and completion separately.
