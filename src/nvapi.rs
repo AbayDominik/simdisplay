@@ -15,8 +15,9 @@ use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
-    REG_BINARY, REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE,
+    REG_VALUE_TYPE,
 };
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,15 @@ struct SavedDisplayMode {
 struct SavedScalingConfig {
     key: String,
     data: Vec<u8>,
+}
+
+/// Result of restoring pre-Surround `ScalingConfig` registry values.
+/// `restarted_adapter` stays `true` even if post-restart verification or cleanup fails, so
+/// callers always wait for displays to return before touching display modes.
+pub struct ScalingConfigRestore {
+    pub restored: bool,
+    pub restarted_adapter: bool,
+    pub error: Option<anyhow::Error>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -175,6 +185,71 @@ fn monitor_registry_hardware_id(device_path: &str) -> Option<&str> {
     (parts.next()?.eq_ignore_ascii_case("DISPLAY"))
         .then(|| parts.next())
         .flatten()
+}
+
+fn read_scaling_config_value_direct(key: &str) -> Option<Vec<u8>> {
+    let subkey = format!(r"{DISPLAY_DATABASE_SUBKEY}\{key}");
+    let wsub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wsub.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return None;
+    }
+    let mut typ = REG_VALUE_TYPE(0);
+    let mut len = 0u32;
+    let size_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("ScalingConfig"),
+            None,
+            Some(&mut typ),
+            None,
+            Some(&mut len),
+        )
+    };
+    if size_res.is_err() || typ != REG_BINARY || len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let read_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("ScalingConfig"),
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if read_res.is_err() || typ != REG_BINARY {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(buf)
+}
+
+fn first_mismatched_scaling_key<'a>(
+    saved: &'a [SavedScalingConfig],
+    mut read_value: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<&'a str> {
+    saved
+        .iter()
+        .find(|entry| read_value(&entry.key).as_deref() != Some(entry.data.as_slice()))
+        .map(|entry| entry.key.as_str())
 }
 
 fn read_scaling_config_values(hardware_ids: &[String]) -> Result<Vec<SavedScalingConfig>> {
@@ -452,10 +527,40 @@ fn ensure_surround_inactive() -> Result<()> {
 /// Restore the exact NVIDIA scaling-processor registry values captured before Surround.
 /// The saved blobs are replayed unchanged; Sim Display never interprets or edits their format.
 pub fn restore_scaling_config() -> Result<bool> {
-    restore_scaling_config_with_check(true)
+    let outcome = restore_scaling_config_detailed();
+    match outcome.error {
+        Some(e) => Err(e),
+        None => Ok(outcome.restored),
+    }
+}
+
+/// Like `restore_scaling_config`, but preserves `restarted_adapter` even when post-restart
+/// verification or cleanup fails.
+pub fn restore_scaling_config_detailed() -> ScalingConfigRestore {
+    let mut restarted_adapter = false;
+    match restore_scaling_config_with_check_inner(true, &mut restarted_adapter) {
+        Ok(restored) => ScalingConfigRestore {
+            restored,
+            restarted_adapter,
+            error: None,
+        },
+        Err(error) => ScalingConfigRestore {
+            restored: false,
+            restarted_adapter,
+            error: Some(error),
+        },
+    }
 }
 
 fn restore_scaling_config_with_check(check_surround_inactive: bool) -> Result<bool> {
+    let mut restarted_adapter = false;
+    restore_scaling_config_with_check_inner(check_surround_inactive, &mut restarted_adapter)
+}
+
+fn restore_scaling_config_with_check_inner(
+    check_surround_inactive: bool,
+    restarted_adapter: &mut bool,
+) -> Result<bool> {
     let mut protected_snapshot: Option<(std::path::PathBuf, Vec<u8>)> = None;
     match crate::sys::scaling_snapshot_path() {
         Ok(snapshot_path) => {
@@ -548,8 +653,13 @@ fn restore_scaling_config_with_check(check_surround_inactive: bool) -> Result<bo
             ensure_surround_inactive()?;
         }
         let pending_path = crate::sys::create_scaling_result_dir()?.join("restart-pending");
-        let restarted =
-            restore_scaling_config_entries_elevated(&saved, &pending_path, legacy_pending, true)?;
+        let restarted = restore_scaling_config_entries_elevated(
+            &saved,
+            &pending_path,
+            legacy_pending,
+            true,
+            restarted_adapter,
+        )?;
         if !has_legacy_snapshot || !is_protected || restarted {
             if let Some(old_pending) = scaling_restore_pending_path() {
                 if is_regular_non_reparse_path(&old_pending) {
@@ -590,16 +700,20 @@ fn restore_scaling_config_with_check(check_surround_inactive: bool) -> Result<bo
     let expected_monitors = crate::display::enumerate()
         .map_or(0, |active| active.len())
         .max(1);
-    let result = request_scaling_helper(ScalingHelperRequest::Restore {
+    let result = request_scaling_helper_raw(ScalingHelperRequest::Restore {
         request_id: scaling_helper_request_id(),
         saved: Vec::new(),
         force_restart: legacy_pending,
     })?;
     if result.restarted_adapter {
+        *restarted_adapter = true;
         let _ = crate::display::wait_for_active_monitor_count(
             expected_monitors,
             std::time::Duration::from_secs(15),
         );
+    }
+    if let Some(error) = result.error {
+        bail!("automatic NVIDIA scaling helper failed: {error}");
     }
     if legacy_path.is_none() || result.restarted_adapter {
         if let Some(old_pending) = scaling_restore_pending_path() {
@@ -620,7 +734,7 @@ fn restore_scaling_config_with_check(check_surround_inactive: bool) -> Result<bo
     Ok(result.restarted_adapter)
 }
 
-fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
+fn request_scaling_helper_raw(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
     let request_id = request.request_id().to_string();
     let response = crate::sys::run_scaling_helper_task(&serde_json::to_vec(&request)?)?;
     let result: ScalingRestoreTaskResult = serde_json::from_str(&response)
@@ -628,6 +742,11 @@ fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestor
     if result.request_id != request_id {
         bail!("automatic NVIDIA scaling helper returned a stale result");
     }
+    Ok(result)
+}
+
+fn request_scaling_helper(request: ScalingHelperRequest) -> Result<ScalingRestoreTaskResult> {
+    let result = request_scaling_helper_raw(request)?;
     if let Some(error) = result.error {
         bail!("automatic NVIDIA scaling helper failed: {error}");
     }
@@ -755,17 +874,23 @@ fn run_scaling_helper_operation(request: ScalingHelperRequest) -> Result<Scaling
             }
             validate_scaling_config_entries(&saved)?;
             let pending_path = crate::sys::scaling_restore_task_pending_path()?;
-            let restarted_adapter = restore_scaling_config_entries_elevated(
+            let mut restarted_adapter = false;
+            let error = match restore_scaling_config_entries_elevated(
                 &saved,
                 &pending_path,
                 force_restart,
                 false,
-            )?;
-            crate::sys::remove_scaling_state_file(&snapshot_path)?;
+                &mut restarted_adapter,
+            ) {
+                Ok(_) => crate::sys::remove_scaling_state_file(&snapshot_path)
+                    .err()
+                    .map(|e| format!("{e:#}")),
+                Err(e) => Some(format!("{e:#}")),
+            };
             Ok(ScalingRestoreTaskResult {
                 request_id,
                 restarted_adapter,
-                error: None,
+                error,
                 captured_scaling_config: None,
             })
         }
@@ -777,6 +902,7 @@ fn restore_scaling_config_entries_elevated(
     pending_path: &std::path::Path,
     force_restart: bool,
     wait_for_displays: bool,
+    restarted_adapter: &mut bool,
 ) -> Result<bool> {
     if !crate::sys::is_elevated() {
         bail!("administrator privileges are required to restore NVIDIA scaling");
@@ -786,26 +912,15 @@ fn restore_scaling_config_entries_elevated(
     }
     validate_scaling_config_entries(saved)?;
 
-    let mut all_hardware_ids: Vec<String> = saved
-        .iter()
-        .filter_map(|entry| entry.key.split('\\').next())
-        .map(str::to_ascii_uppercase)
-        .collect();
-    all_hardware_ids.sort_unstable();
-    all_hardware_ids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let current = read_scaling_config_values(&all_hardware_ids)?;
     let mut changed = Vec::new();
     for entry in saved {
-        let Some(current_entry) = current
-            .iter()
-            .find(|current_entry| current_entry.key.eq_ignore_ascii_case(&entry.key))
-        else {
+        let Some(current_data) = read_scaling_config_value_direct(&entry.key) else {
             bail!(
                 "NVIDIA scaling registry entry '{}' disappeared; recovery snapshot retained",
                 entry.key
             );
         };
-        if current_entry.data != entry.data {
+        if current_data != entry.data {
             changed.push(entry);
         }
     }
@@ -889,12 +1004,20 @@ fn restore_scaling_config_entries_elevated(
         if active_count > 0 {
             active_count
         } else {
-            all_hardware_ids.len().max(1)
+            let mut hw_ids: Vec<String> = saved
+                .iter()
+                .filter_map(|entry| entry.key.split('\\').next())
+                .map(str::to_ascii_uppercase)
+                .collect();
+            hw_ids.sort_unstable();
+            hw_ids.dedup();
+            hw_ids.len().max(1)
         }
     } else {
         0
     };
     crate::edid::restart_nvidia_display_adapters()?;
+    *restarted_adapter = true;
     if wait_for_displays
         && !crate::display::wait_for_active_monitor_count(
             expected_monitors,
@@ -905,17 +1028,23 @@ fn restore_scaling_config_entries_elevated(
             "timed out waiting for displays to return after restarting the NVIDIA adapter",
         );
     }
-    let restored = read_scaling_config_values(&all_hardware_ids)?;
-    for entry in saved {
-        if !restored
-            .iter()
-            .any(|actual| actual.key.eq_ignore_ascii_case(&entry.key) && actual.data == entry.data)
-        {
-            bail!(
-                "NVIDIA scaling registry value '{}' did not remain restored after adapter restart; recovery snapshot retained",
-                entry.key
-            );
+    // Poll the registry directly with short backoff (0 ms when already settled, up to 4.0 s max)
+    // instead of spawning reg.exe immediately while the driver is still re-initializing.
+    const VERIFY_DELAYS_MS: &[u64] = &[0, 50, 100, 150, 250, 400, 500, 500, 500, 500, 500, 500];
+    let mut mismatched_key = None;
+    for &delay_ms in VERIFY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
+        mismatched_key = first_mismatched_scaling_key(saved, read_scaling_config_value_direct);
+        if mismatched_key.is_none() {
+            break;
+        }
+    }
+    if let Some(key) = mismatched_key {
+        bail!(
+            "NVIDIA scaling registry value '{key}' did not remain restored after adapter restart; recovery snapshot retained"
+        );
     }
     crate::sys::remove_scaling_state_file(pending_path)
         .map_err(|e| anyhow!("could not clear NVIDIA scaling restart marker: {e:#}"))?;
@@ -1559,7 +1688,7 @@ impl NvApiSession {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 }
@@ -1902,7 +2031,7 @@ fn wait_until_surround_inactive_with(
                     bail!("timed out waiting for NVIDIA Surround to become inactive");
                 }
                 std::thread::sleep(
-                    std::time::Duration::from_millis(100)
+                    std::time::Duration::from_millis(50)
                         .min(deadline.saturating_duration_since(now)),
                 );
                 continue;
@@ -1919,7 +2048,7 @@ fn wait_until_surround_inactive_with(
             bail!("timed out waiting for NVIDIA Surround to become inactive ({error})");
         }
         std::thread::sleep(
-            std::time::Duration::from_millis(100).min(deadline.saturating_duration_since(now)),
+            std::time::Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
         );
     }
 }
@@ -2226,6 +2355,43 @@ mod tests {
             Some("AUS271DW6LMAS030323")
         );
         assert_eq!(monitor_registry_hardware_id(r"\\?\OTHER#DISPLAY#id"), None);
+    }
+
+    #[test]
+    fn first_mismatched_scaling_key_reports_mismatch_or_missing() {
+        let saved = vec![
+            SavedScalingConfig {
+                key: "MON_A".into(),
+                data: vec![1, 2, 3],
+            },
+            SavedScalingConfig {
+                key: "MON_B".into(),
+                data: vec![4, 5, 6],
+            },
+        ];
+        assert_eq!(
+            first_mismatched_scaling_key(&saved, |k| match k {
+                "MON_A" => Some(vec![1, 2, 3]),
+                "MON_B" => Some(vec![4, 5, 6]),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            first_mismatched_scaling_key(&saved, |k| match k {
+                "MON_A" => Some(vec![1, 2, 3]),
+                "MON_B" => Some(vec![9, 9, 9]),
+                _ => None,
+            }),
+            Some("MON_B")
+        );
+        assert_eq!(
+            first_mismatched_scaling_key(&saved, |k| match k {
+                "MON_A" => Some(vec![1, 2, 3]),
+                _ => None,
+            }),
+            Some("MON_B")
+        );
     }
 
     #[test]

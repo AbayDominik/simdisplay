@@ -169,59 +169,61 @@ pub fn save_revert_for_cli() -> Result<bool> {
 #[derive(Clone, Copy)]
 struct ScalingRestoreOutcome {
     restarted_adapter: bool,
+    restarted_after_apply: bool,
     complete: bool,
 }
 
 fn finish_scaling_restore(
     sh: &SharedRef,
     restarted_adapter: bool,
+    mut restarted_after_apply: bool,
     scaling_config_restored: bool,
     display_scaling_restored: bool,
 ) -> ScalingRestoreOutcome {
-    let config_restored = if scaling_config_restored || !restarted_adapter {
-        scaling_config_restored
+    let (extra_restart, config_restored) = if scaling_config_restored || !restarted_adapter {
+        (false, scaling_config_restored)
     } else {
-        match crate::nvapi::restore_scaling_config() {
-            Ok(true) => {
-                log(
-                    sh,
-                    "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
-                );
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                log(
-                    sh,
-                    format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
-                );
-                false
-            }
+        let outcome = crate::nvapi::restore_scaling_config_detailed();
+        if let Some(e) = outcome.error {
+            log(
+                sh,
+                format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
+            );
+            (outcome.restarted_adapter, false)
+        } else if outcome.restored {
+            log(
+                sh,
+                "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
+            );
+            (outcome.restarted_adapter, true)
+        } else {
+            (outcome.restarted_adapter, false)
         }
     };
+    restarted_after_apply |= extra_restart;
     ScalingRestoreOutcome {
-        restarted_adapter,
+        restarted_adapter: restarted_adapter || extra_restart,
+        restarted_after_apply,
         complete: display_scaling_restored && config_restored,
     }
 }
 
 fn restore_nvapi_scaling_config(sh: &SharedRef) -> (bool, bool) {
-    match crate::nvapi::restore_scaling_config() {
-        Ok(true) => {
-            log(
-                sh,
-                "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
-            );
-            (true, true)
-        }
-        Ok(false) => (false, true),
-        Err(e) => {
-            log(
-                sh,
-                format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
-            );
-            (false, false)
-        }
+    let outcome = crate::nvapi::restore_scaling_config_detailed();
+    if let Some(e) = outcome.error {
+        log(
+            sh,
+            format!("could not restore NVIDIA Display/GPU scaling selection: {e:#}"),
+        );
+        (outcome.restarted_adapter, false)
+    } else if outcome.restored {
+        log(
+            sh,
+            "restored NVIDIA Display/GPU scaling selection from the pre-Surround snapshot",
+        );
+        (outcome.restarted_adapter, true)
+    } else {
+        (outcome.restarted_adapter, true)
     }
 }
 
@@ -238,12 +240,19 @@ fn restore_nvapi_display_scaling(
                 return finish_scaling_restore(
                     sh,
                     restarted_adapter,
+                    false,
                     scaling_config_restored,
                     true,
                 );
             }
             Ok(crate::nvapi::DisplayScalingRestore::NoChange) => {
-                return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, true)
+                return finish_scaling_restore(
+                    sh,
+                    restarted_adapter,
+                    false,
+                    scaling_config_restored,
+                    true,
+                )
             }
             Ok(crate::nvapi::DisplayScalingRestore::MissingDisplay(detail)) => {
                 log(
@@ -255,6 +264,7 @@ fn restore_nvapi_display_scaling(
                 return finish_scaling_restore(
                     sh,
                     restarted_adapter,
+                    false,
                     scaling_config_restored,
                     false,
                 );
@@ -276,7 +286,7 @@ fn restore_nvapi_display_scaling(
         }
     }
     let Some(e) = last_err else {
-        return finish_scaling_restore(sh, restarted_adapter, scaling_config_restored, false);
+        return finish_scaling_restore(sh, restarted_adapter, false, scaling_config_restored, false);
     };
     log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
 
@@ -288,7 +298,7 @@ fn restore_nvapi_display_scaling(
             sh,
             "NVIDIA scaling mode is still stuck after restoring the saved scaling state and restarting the adapter",
         );
-        return finish_scaling_restore(sh, true, scaling_config_restored, false);
+        return finish_scaling_restore(sh, true, false, scaling_config_restored, false);
     }
     if !sys::is_elevated() {
         if !scaling_config_restored {
@@ -302,7 +312,7 @@ fn restore_nvapi_display_scaling(
                 "scaling stuck on GPU; run elevated so Sim Display can restart the display adapter",
             );
         }
-        return finish_scaling_restore(sh, false, scaling_config_restored, false);
+        return finish_scaling_restore(sh, false, false, scaling_config_restored, false);
     }
     let expected_monitors = display::enumerate().map(|v| v.len()).unwrap_or(1).max(1);
     log(
@@ -311,7 +321,7 @@ fn restore_nvapi_display_scaling(
     );
     if let Err(e) = crate::edid::restart_nvidia_display_adapters() {
         log(sh, format!("display adapter restart failed: {e:#}"));
-        return finish_scaling_restore(sh, false, scaling_config_restored, false);
+        return finish_scaling_restore(sh, false, false, scaling_config_restored, false);
     }
     // Wait for displays to return and stabilize before touching scaling again.
     if !display::wait_for_active_monitor_count(expected_monitors, Duration::from_secs(15)) {
@@ -327,17 +337,17 @@ fn restore_nvapi_display_scaling(
                     sh,
                     "restored NVIDIA display scaling mode (after adapter restart)",
                 );
-                return finish_scaling_restore(sh, true, scaling_config_restored, true);
+                return finish_scaling_restore(sh, true, true, scaling_config_restored, true);
             }
             Ok(crate::nvapi::DisplayScalingRestore::NoChange) => {
-                return finish_scaling_restore(sh, true, scaling_config_restored, true)
+                return finish_scaling_restore(sh, true, true, scaling_config_restored, true)
             }
             Ok(crate::nvapi::DisplayScalingRestore::MissingDisplay(detail)) => {
                 log(
                     sh,
                     format!("{detail}; keeping scaling snapshot after adapter restart"),
                 );
-                return finish_scaling_restore(sh, true, scaling_config_restored, false);
+                return finish_scaling_restore(sh, true, true, scaling_config_restored, false);
             }
             Ok(crate::nvapi::DisplayScalingRestore::Unsupported) => {
                 if attempt == 3 {
@@ -500,6 +510,9 @@ fn restore(
             } else {
                 (false, true)
             };
+            if restarted_adapter {
+                display::invalidate_refresh_cache();
+            }
             let mut apply_res = apply_best_effort_for_restore(&rf.profile);
             log_display_warnings(sh);
             if let Err(e) = &apply_res {
@@ -510,10 +523,12 @@ fn restore(
             } else {
                 ScalingRestoreOutcome {
                     restarted_adapter: false,
+                    restarted_after_apply: false,
                     complete: !scaling_deferred,
                 }
             };
-            if scaling_outcome.restarted_adapter && !restarted_adapter {
+            if scaling_outcome.restarted_after_apply {
+                display::invalidate_refresh_cache();
                 apply_res = apply_best_effort_for_restore(&rf.profile);
                 log_display_warnings(sh);
                 if let Err(e) = &apply_res {

@@ -2280,6 +2280,7 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
         );
     }
     let deadline = std::time::Instant::now() + SCALING_IPC_CLIENT_TIMEOUT;
+    let mut poll_ms = 25u64;
     loop {
         let maybe_bytes = match read_scaling_state_file(&result_path) {
             Ok(bytes) => bytes,
@@ -2289,7 +2290,8 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
                     .is_some_and(|io| matches!(io.raw_os_error(), Some(32 | 33)))
                     && std::time::Instant::now() < deadline =>
             {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms + 15).min(100);
                 continue;
             }
             Err(e) => {
@@ -2314,7 +2316,8 @@ pub fn run_scaling_helper_task(request: &[u8]) -> Result<String> {
             let _ = cleanup_request_file(&request_path);
             bail!("timed out waiting for automatic scaling recovery task");
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 15).min(100);
     }
 }
 

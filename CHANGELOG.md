@@ -1,3 +1,16 @@
+## [1.4.5] - 2027-01-01
+
+### Fixed
+- Preserve `restarted_adapter: true` when NVIDIA scaling registry verification or state cleanup fails after restarting the display adapter (both elevated and via the scheduled scaling helper), so Sim Display waits for monitors to return before applying the saved layout instead of hitting `SetDisplayConfig`/`QueryDisplayConfig` errors (`31` / `0x80070057`), blind scaling retries, and the 5-second retry backoff.
+- Poll `ScalingConfig` registry verification briefly with direct Win32 reads (`0, 50, 100, 150, 250, 400, 500×6` ms, up to 4.0 s max) after `pnputil /restart-device` so transient driver re-initialization no longer fails verification at 0 ms and triggers a second unnecessary adapter restart.
+- Keep `wait_for_displays = false` inside the elevated Session 0 scaling helper so it never stalls waiting on desktop monitor enumeration.
+- Track `restarted_after_apply` in `ScalingRestoreOutcome` and invalidate the refresh-rate cache after adapter restarts so the previous layout is always re-applied if an immediate scaling retry performs a second restart.
+
+### Changed
+- Read saved `ScalingConfig` values directly with `RegOpenKeyExW` / `RegQueryValueExW` during restore instead of spawning `reg.exe query /s` twice.
+- Tighten one-shot teardown/restore wait intervals (no background polling): monitor stabilization wait `100 → 40 ms` (keeping the 3-sample stability check), Surround teardown wait `100 → 50 ms` (keeping the 4 s timeout), and scaling-helper result wait `100 → 25–100 ms` backoff.
+- Add unit test coverage for `first_mismatched_scaling_key` (match, mismatch, and missing key).
+
 ## [1.4.4] - 2027-01-01
 
 ### Fixed
