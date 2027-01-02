@@ -242,10 +242,10 @@ fn read_scaling_config_value_direct(key: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn first_mismatched_scaling_key<'a>(
-    saved: &'a [SavedScalingConfig],
+fn first_mismatched_scaling_key(
+    saved: &[SavedScalingConfig],
     mut read_value: impl FnMut(&str) -> Option<Vec<u8>>,
-) -> Option<&'a str> {
+) -> Option<&str> {
     saved
         .iter()
         .find(|entry| read_value(&entry.key).as_deref() != Some(entry.data.as_slice()))
