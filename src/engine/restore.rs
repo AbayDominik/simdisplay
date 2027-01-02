@@ -286,7 +286,13 @@ fn restore_nvapi_display_scaling(
         }
     }
     let Some(e) = last_err else {
-        return finish_scaling_restore(sh, restarted_adapter, false, scaling_config_restored, false);
+        return finish_scaling_restore(
+            sh,
+            restarted_adapter,
+            false,
+            scaling_config_restored,
+            false,
+        );
     };
     log(sh, format!("could not restore NVIDIA scaling mode: {e:#}"));
 
